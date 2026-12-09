@@ -1,0 +1,12 @@
+{
+  // Тесты компилируются в CommonJS. Сгенерированный Prisma-клиент загружает
+  // wasm-компилятор запросов через динамический import(), а Jest исполняет
+  // модули в vm-контексте и без --experimental-vm-modules динамический import
+  // не поддерживает. С module=commonjs TypeScript превращает import() в
+  // require(), поведение клиента при этом не меняется.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "module": "commonjs",
+    "moduleResolution": "bundler"
+  }
+}

@@ -1,0 +1,273 @@
+# Локальное окружение Tournament Betting Service (раздел 14 и 22 документации).
+#
+#   docker compose up -d postgres rabbitmq     # только инфраструктура
+#   docker compose up --build                  # полное окружение с мониторингом
+#   docker compose --profile test up -d postgres-test rabbitmq-test   # инфраструктура для тестов
+#
+# Значения по умолчанию подходят только для локальной разработки;
+# переопределяются через .env (см. .env.example).
+
+name: tournament-betting
+
+x-app-environment: &app-environment
+  NODE_ENV: production
+  SERVICE_NAME: tournament-betting
+  PORT: "3000"
+  METRICS_PORT: "9464"
+  LOG_LEVEL: ${LOG_LEVEL:-info}
+  DATABASE_URL: postgresql://${POSTGRES_USER:-tournament}:${POSTGRES_PASSWORD:-tournament}@postgres:5432/${POSTGRES_DB:-tournament_betting}?schema=public
+  DATABASE_POOL_MAX: ${DATABASE_POOL_MAX:-10}
+  DATABASE_TRANSACTION_MAX_RETRIES: ${DATABASE_TRANSACTION_MAX_RETRIES:-3}
+  RABBITMQ_URL: amqp://${RABBITMQ_DEFAULT_USER:-tournament}:${RABBITMQ_DEFAULT_PASS:-tournament}@rabbitmq:5672
+  RABBITMQ_PREFETCH: ${RABBITMQ_PREFETCH:-10}
+  RABBITMQ_MAX_RETRIES: ${RABBITMQ_MAX_RETRIES:-5}
+  RABBITMQ_RETRY_DELAY_MS: ${RABBITMQ_RETRY_DELAY_MS:-10000}
+  CURRENCY_RATES_USD: ${CURRENCY_RATES_USD:-USD:1,EUR:1.08,THB:0.031,BTC:95000}
+  SHUTDOWN_TIMEOUT_MS: ${SHUTDOWN_TIMEOUT_MS:-15000}
+
+services:
+  app:
+    build:
+      context: .
+      target: runtime
+    image: tournament-betting:local
+    environment: *app-environment
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    ports:
+      - "${APP_PORT:-3000}:3000"
+    # Порт метрик 9464 не публикуется на хост: его читает только Prometheus во внутренней сети.
+    expose:
+      - "9464"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/health/ready >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 20s
+    stop_grace_period: 30s
+    restart: unless-stopped
+    networks:
+      - backend
+
+  migrate:
+    build:
+      context: .
+      target: migrator
+    image: tournament-betting-migrator:local
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-tournament}:${POSTGRES_PASSWORD:-tournament}@postgres:5432/${POSTGRES_DB:-tournament_betting}?schema=public
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+    networks:
+      - backend
+
+  postgres:
+    image: postgres:18.7-alpine3.25
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-tournament_betting}
+      POSTGRES_USER: ${POSTGRES_USER:-tournament}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-tournament}
+      # Используется скриптом docker/init для роли мониторинга postgres_exporter.
+      POSTGRES_EXPORTER_PASSWORD: ${POSTGRES_EXPORTER_PASSWORD:-exporter}
+    command:
+      - postgres
+      - -c
+      - log_lock_waits=on
+      - -c
+      - deadlock_timeout=1s
+    volumes:
+      - postgres_data:/var/lib/postgresql
+      - ./docker/init:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+    networks:
+      - backend
+
+  rabbitmq:
+    image: rabbitmq:4.3.8-management-alpine
+    # Стабильное имя узла: иначе после пересоздания контейнера данные в volume не найдутся.
+    hostname: rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER:-tournament}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS:-tournament}
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+      - ./docker/rabbitmq/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
+      - ./docker/rabbitmq/rabbitmq.conf:/etc/rabbitmq/conf.d/20-tournament.conf:ro
+    ports:
+      - "${RABBITMQ_PORT:-5672}:5672"
+      - "${RABBITMQ_MANAGEMENT_PORT:-15672}:15672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 20s
+    restart: unless-stopped
+    networks:
+      - backend
+
+  postgres-exporter:
+    image: prometheuscommunity/postgres-exporter:v0.21.1
+    # Ожидания блокировок считает свой запрос: встроенных коллекторов для них нет.
+    command:
+      - --datasource.uri=postgres:5432/${POSTGRES_DB:-tournament_betting}?sslmode=disable
+      - --extend.query-path=/etc/postgres-exporter/queries.yml
+    volumes:
+      - ./docker/postgres-exporter/queries.yml:/etc/postgres-exporter/queries.yml:ro
+    environment:
+      DATA_SOURCE_USER: postgres_exporter
+      DATA_SOURCE_PASS: ${POSTGRES_EXPORTER_PASSWORD:-exporter}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - backend
+
+  prometheus:
+    image: prom/prometheus:v3.16.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+      - --web.enable-lifecycle
+    volumes:
+      # prometheus.yml, alerts.yml и alerts.test.yml (тесты правил для promtool).
+      - ./docker/prometheus:/etc/prometheus:ro
+      - prometheus_data:/prometheus
+    ports:
+      - "${PROMETHEUS_PORT:-9090}:9090"
+    depends_on:
+      - alertmanager
+    restart: unless-stopped
+    networks:
+      - backend
+
+  alertmanager:
+    image: prom/alertmanager:v0.35.1
+    # Адрес получателя приходит из переменной окружения и пишется в файл,
+    # который читает webhook_configs.url_file: в конфиге адреса нет.
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        printf '%s' "$$ALERT_WEBHOOK_URL" > /tmp/alert_webhook_url &&
+        exec /bin/alertmanager
+        --config.file=/etc/alertmanager/alertmanager.yml
+        --storage.path=/alertmanager
+    environment:
+      ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-http://alert-receiver:8080/alerts}
+    volumes:
+      - ./docker/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanager_data:/alertmanager
+    ports:
+      - "${ALERTMANAGER_PORT:-9093}:9093"
+    depends_on:
+      - alert-receiver
+    restart: unless-stopped
+    networks:
+      - backend
+
+  # Демонстрационный получатель уведомлений Alertmanager: пишет алерты в свой лог.
+  alert-receiver:
+    image: node:22.24.0-alpine3.25
+    command: ["node", "/srv/server.mjs"]
+    volumes:
+      - ./docker/alert-receiver/server.mjs:/srv/server.mjs:ro
+    restart: unless-stopped
+    networks:
+      - backend
+
+  grafana:
+    image: grafana/grafana:13.3.3
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      # Цвета дашборда проверены на тёмной поверхности Grafana.
+      GF_USERS_DEFAULT_THEME: dark
+      # Дополнительные плагины не нужны: окружение не ходит на grafana.com при старте.
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+    volumes:
+      - ./docker/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./docker/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    ports:
+      - "${GRAFANA_PORT:-3001}:3000"
+    depends_on:
+      - prometheus
+    restart: unless-stopped
+    networks:
+      - backend
+
+  # --- Отдельная инфраструктура для integration и E2E тестов (профиль test) ---
+  # Данные на tmpfs: тесты никогда не видят данных основного окружения.
+
+  postgres-test:
+    profiles: ["test"]
+    image: postgres:18.7-alpine3.25
+    environment:
+      POSTGRES_DB: tournament_betting_test
+      POSTGRES_USER: tournament_test
+      POSTGRES_PASSWORD: tournament_test
+    tmpfs:
+      - /var/lib/postgresql
+    ports:
+      - "55432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tournament_test -d tournament_betting_test"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+    networks:
+      - backend
+
+  rabbitmq-test:
+    profiles: ["test"]
+    image: rabbitmq:4.3.8-management-alpine
+    hostname: rabbitmq-test
+    environment:
+      RABBITMQ_DEFAULT_USER: tournament_test
+      RABBITMQ_DEFAULT_PASS: tournament_test
+    tmpfs:
+      - /var/lib/rabbitmq
+    ports:
+      - "55672:5672"
+      - "55673:15672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 5s
+      timeout: 10s
+      retries: 24
+      start_period: 15s
+    networks:
+      - backend
+
+volumes:
+  postgres_data:
+  rabbitmq_data:
+  prometheus_data:
+  alertmanager_data:
+  grafana_data:
+
+networks:
+  # Без фиксированного name: Compose добавляет имя проекта (tournament-betting_backend),
+  # поэтому стек, запущенный с другим именем проекта (docker compose -p), изолирован
+  # от этого: имена сервисов postgres и rabbitmq не разрешаются в чужие контейнеры.
+  backend: {}

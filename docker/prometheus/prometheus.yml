@@ -1,0 +1,41 @@
+# Сбор метрик (§22.1, §22.10): приложение, RabbitMQ, PostgreSQL, сам мониторинг.
+global:
+  scrape_interval: 15s
+  scrape_timeout: 10s
+  evaluation_interval: 15s
+  external_labels:
+    environment: local
+
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
+scrape_configs:
+  # Приложение: /metrics на отдельном порту 9464, доступном только во внутренней сети.
+  - job_name: tournament-betting
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["app:9464"]
+
+  # RabbitMQ Prometheus plugin. /metrics/per-object отдаёт метрики по каждой очереди
+  # (rabbitmq_queue_messages_ready{queue=...}) независимо от настройки агрегации.
+  - job_name: rabbitmq
+    metrics_path: /metrics/per-object
+    static_configs:
+      - targets: ["rabbitmq:15692"]
+
+  - job_name: postgres
+    static_configs:
+      - targets: ["postgres-exporter:9187"]
+
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  - job_name: alertmanager
+    static_configs:
+      - targets: ["alertmanager:9093"]

@@ -1,0 +1,111 @@
+# CI Tournament Betting Service (§16, этап 8). Рассчитан на репозиторий, корнем которого
+# является этот проект.
+#
+#   quality         — форматирование, ESLint, typecheck, сборка, unit-тесты с покрытием;
+#   integration-e2e — integration- и E2E-тесты на PostgreSQL и RabbitMQ (service containers
+#                     с теми же базой, пользователями и портами, что в .env.test);
+#   monitoring      — конфигурация Prometheus и Alertmanager, тесты правил и маршрутизации;
+#   docker          — сборка образов приложения и миграций.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: 22.24.0
+
+jobs:
+  quality:
+    name: Lint, typecheck, build, unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      - run: npm run format:check
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm run build
+      - run: npm run test:cov
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: unit-coverage
+          path: coverage/unit
+          if-no-files-found: ignore
+
+  integration-e2e:
+    name: Integration and E2E tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:18.7-alpine3.25
+        env:
+          POSTGRES_DB: tournament_betting_test
+          POSTGRES_USER: tournament_test
+          POSTGRES_PASSWORD: tournament_test
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd "pg_isready -U tournament_test -d tournament_betting_test"
+          --health-interval 3s
+          --health-timeout 3s
+          --health-retries 30
+      rabbitmq:
+        image: rabbitmq:4.3.8-management-alpine
+        env:
+          RABBITMQ_DEFAULT_USER: tournament_test
+          RABBITMQ_DEFAULT_PASS: tournament_test
+        ports:
+          - 55672:5672
+        options: >-
+          --health-cmd "rabbitmq-diagnostics -q check_port_connectivity"
+          --health-interval 5s
+          --health-timeout 10s
+          --health-retries 24
+          --health-start-period 15s
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      # Тесты сами применяют миграции к тестовой базе (test/support/global-setup.ts).
+      - run: npm run test:integration
+      - run: npm run test:e2e
+
+  monitoring:
+    name: Monitoring configuration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      # Скрипты запускают promtool и amtool из образов docker-compose.yml; npm ci не нужен.
+      - run: npm run check:monitoring
+      - run: npm run test:alerts
+      - run: npm run test:alert-routing
+
+  docker:
+    name: Docker images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - run: docker build --target runtime -t tournament-betting:ci .
+      - run: docker build --target migrator -t tournament-betting-migrator:ci .

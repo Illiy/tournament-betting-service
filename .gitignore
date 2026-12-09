@@ -1,0 +1,21 @@
+# Зависимости и сборка
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+
+# Сгенерированный Prisma Client (создаётся `npx prisma generate`)
+src/infrastructure/database/generated/
+
+# Локальные переменные окружения и секреты
+.env
+.env.*
+!.env.example
+!.env.test
+
+# Логи и системные файлы
+*.log
+npm-debug.log*
+.DS_Store
+.idea/
+.vscode/

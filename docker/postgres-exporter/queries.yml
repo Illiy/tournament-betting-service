@@ -1,0 +1,31 @@
+# Дополнительные запросы postgres_exporter (флаг --extend.query-path).
+#
+# Ожидания блокировок (lock waits, §22.4): встроенные коллекторы считают взятые блокировки
+# (pg_locks_count), но не сессии, которые ждут чужую блокировку. Ожидание строки
+# (SELECT ... FOR UPDATE) в pg_locks выглядит как ожидание transactionid без поля database,
+# поэтому база берётся из pg_stat_activity. Роль postgres_exporter (pg_monitor) видит все сессии.
+pg_lock_waits:
+  query: |
+    SELECT d.datname,
+           count(w.pid) AS waiting_sessions,
+           COALESCE(EXTRACT(EPOCH FROM max(clock_timestamp() - w.wait_started)), 0) AS max_wait_seconds
+    FROM pg_database d
+    LEFT JOIN (
+      SELECT a.datid, l.pid, min(COALESCE(l.waitstart, clock_timestamp())) AS wait_started
+      FROM pg_locks l
+      JOIN pg_stat_activity a ON a.pid = l.pid
+      WHERE NOT l.granted
+      GROUP BY a.datid, l.pid
+    ) w ON w.datid = d.oid
+    WHERE NOT d.datistemplate
+    GROUP BY d.datname
+  metrics:
+    - datname:
+        usage: LABEL
+        description: Name of the database
+    - waiting_sessions:
+        usage: GAUGE
+        description: Sessions currently waiting to acquire a lock
+    - max_wait_seconds:
+        usage: GAUGE
+        description: Longest current lock wait in seconds

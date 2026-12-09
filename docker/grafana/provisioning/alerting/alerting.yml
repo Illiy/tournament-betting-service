@@ -1,0 +1,4 @@
+# Алерты Grafana не используются: правила живут в Prometheus (docker/prometheus/alerts.yml),
+# уведомления маршрутизирует Alertmanager. Каталог нужен, чтобы Grafana не писала в лог
+# ошибку об отсутствующем пути provisioning.
+apiVersion: 1

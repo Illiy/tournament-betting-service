@@ -1,0 +1,36 @@
+#!/bin/sh
+# Проверка маршрутизации уведомлений (§22.7): какой receiver получит алерт с данными labels.
+# Severity у каждого случая — та же, что у правила в docker/prometheus/alerts.yml.
+# Запуск: npm run test:alert-routing (внутри образа prom/alertmanager, команда amtool).
+set -eu
+
+CONFIG=/etc/alertmanager/alertmanager.yml
+
+route() {
+  expected="$1"
+  shift
+  amtool config routes test --config.file="$CONFIG" --verify.receivers="$expected" "$@" >/dev/null
+  echo "ok: $* -> $expected"
+}
+
+# Critical — немедленное уведомление.
+route critical-notifications alertname=ApplicationDown severity=critical service=tournament-betting
+route critical-notifications alertname=PostgresDown severity=critical service=tournament-betting
+route critical-notifications alertname=RabbitMQDown severity=critical service=tournament-betting
+route critical-notifications alertname=ConsumerUnavailable severity=critical service=tournament-betting
+route critical-notifications alertname=DatabasePoolExhausted severity=critical service=tournament-betting
+route critical-notifications alertname=QueueBacklogHigh severity=critical service=tournament-betting queue=bet.settled.queue
+
+# Warning — рабочий канал.
+route warning-notifications alertname=QueueBacklogHigh severity=warning service=tournament-betting queue=bet.settled.queue
+route warning-notifications alertname=DLQMessagesDetected severity=warning service=tournament-betting
+route warning-notifications alertname=EventProcessingLatencyHigh severity=warning service=tournament-betting
+route warning-notifications alertname=DatabaseDeadlocksDetected severity=warning service=tournament-betting
+route warning-notifications alertname=HighApiLatency severity=warning service=tournament-betting
+
+# Info — только мониторинг, без push. В alerts.yml сейчас нет info-алертов: маршрут проверяется
+# синтетическим набором labels, чтобы новый info-алерт не начал слать уведомления.
+route dashboard-only alertname=InfoOnly severity=info service=tournament-betting
+
+# Алерт без severity не теряется: уходит в канал по умолчанию.
+route warning-notifications alertname=Unclassified service=tournament-betting

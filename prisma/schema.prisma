@@ -1,0 +1,95 @@
+// Схема БД Tournament Betting Service (раздел 6 технической документации).
+// CHECK-ограничения Prisma не описывает: они добавлены SQL-кодом в миграции
+// src/infrastructure/database/migrations.
+
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/infrastructure/database/generated/prisma"
+  moduleFormat        = "cjs"
+  importFileExtension = ""
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+/// Состояние ставки. PENDING существует только внутри транзакции settlement (§21.3).
+enum BetStatus {
+  PENDING
+  SETTLED
+  ROLLED_BACK
+
+  @@map("bet_status")
+}
+
+/// Направление записи журнала очков (§6.2).
+enum LedgerEntryType {
+  CREDIT
+  DEBIT
+
+  @@map("ledger_entry_type")
+}
+
+/// Текущее состояние ставки и данные, необходимые для компенсации (§6.1).
+model Bet {
+  betId           String    @id @map("bet_id") @db.Uuid
+  playerId        String    @map("player_id") @db.Uuid
+  currency        String    @db.VarChar(3)
+  stake           Decimal   @db.Decimal(20, 8)
+  winAmount       Decimal   @map("win_amount") @db.Decimal(20, 8)
+  /// Курс, применённый при settlement.
+  exchangeRateUsd Decimal?  @map("exchange_rate_usd") @db.Decimal(20, 10)
+  /// Фактически начисленные очки.
+  scoreAwarded    Decimal?  @map("score_awarded") @db.Decimal(20, 6)
+  status          BetStatus
+  /// Версия последнего применённого события ставки (§8.5).
+  eventVersion    Int       @map("event_version")
+  settledAt       DateTime? @map("settled_at") @db.Timestamptz(6)
+  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt       DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+
+  ledgerEntries ScoreLedgerEntry[]
+
+  @@index([playerId], map: "idx_bets_player_id")
+  @@map("bets")
+}
+
+/// Неизменяемый журнал начислений и списаний (§6.2).
+model ScoreLedgerEntry {
+  id        String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  playerId  String          @map("player_id") @db.Uuid
+  betId     String          @map("bet_id") @db.Uuid
+  eventId   String          @unique @map("event_id") @db.Uuid
+  type      LedgerEntryType
+  /// Положительная величина операции; направление задаёт type.
+  amount    Decimal         @db.Decimal(20, 6)
+  createdAt DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  bet            Bet            @relation(fields: [betId], references: [betId], onDelete: Restrict, onUpdate: Restrict)
+  processedEvent ProcessedEvent @relation(fields: [eventId], references: [eventId], onDelete: Restrict, onUpdate: Restrict)
+
+  @@unique([betId, type], map: "uq_score_ledger_bet_type")
+  @@index([playerId, createdAt], map: "idx_score_ledger_player_history")
+  @@map("score_ledger")
+}
+
+/// Денормализованная проекция текущих баллов для лидерборда (§6.3).
+model PlayerScore {
+  playerId   String   @id @map("player_id") @db.Uuid
+  totalScore Decimal  @default(0) @map("total_score") @db.Decimal(20, 6)
+  updatedAt  DateTime @map("updated_at") @db.Timestamptz(6)
+
+  @@index([totalScore(sort: Desc), playerId(sort: Asc)], map: "idx_player_scores_leaderboard")
+  @@map("player_scores")
+}
+
+/// Inbox: реестр событий, бизнес-эффект которых зафиксирован (§6.4, §21.2).
+model ProcessedEvent {
+  eventId     String   @id @map("event_id") @db.Uuid
+  eventType   String   @map("event_type") @db.VarChar(50)
+  processedAt DateTime @default(now()) @map("processed_at") @db.Timestamptz(6)
+
+  ledgerEntry ScoreLedgerEntry?
+
+  @@map("processed_events")
+}

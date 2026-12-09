@@ -1,0 +1,35 @@
+import { BadRequestException } from '@nestjs/common';
+
+import { PlayerIdHeaderPipe } from '../../../src/common/pipes/player-id-header.pipe';
+
+/** §10.1: X-Player-Id обязателен и должен быть UUID. */
+describe('PlayerIdHeaderPipe', () => {
+  const pipe = new PlayerIdHeaderPipe();
+
+  it.each([
+    '550e8400-e29b-41d4-a716-446655440000',
+    '550E8400-E29B-41D4-A716-446655440000',
+    '01890a5d-ac96-774b-bcce-b302099a8057',
+  ])('accepts %s', (value) => {
+    expect(pipe.transform(value)).toBe(value);
+  });
+
+  it.each([undefined, ''])('requires the header (%p)', (value) => {
+    expect(() => pipe.transform(value)).toThrow(
+      new BadRequestException('X-Player-Id header is required'),
+    );
+  });
+
+  it.each([
+    'player-1',
+    '550e8400-e29b-41d4-a716-44665544000',
+    '550e8400e29b41d4a716446655440000x',
+    ' 550e8400-e29b-41d4-a716-446655440000',
+    ['550e8400-e29b-41d4-a716-446655440000', '550e8400-e29b-41d4-a716-446655440001'],
+    42,
+  ])('rejects %p', (value) => {
+    expect(() => pipe.transform(value)).toThrow(
+      new BadRequestException('X-Player-Id header must be a UUID'),
+    );
+  });
+});

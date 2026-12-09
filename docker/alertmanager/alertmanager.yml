@@ -1,0 +1,66 @@
+# Маршрутизация уведомлений (§22.7).
+#
+#   critical — немедленно: короткий group_wait, повтор раз в час;
+#   warning  — в рабочий канал: группировка дольше, повтор раз в 4 часа;
+#   info     — без push-уведомлений, только в Alertmanager UI и Grafana.
+#
+# Адрес webhook не хранится в конфиге: docker-compose записывает ALERT_WEBHOOK_URL
+# в /tmp/alert_webhook_url, который читает url_file. Для демонстрации уведомления
+# получает сервис alert-receiver.
+global:
+  resolve_timeout: 5m
+
+route:
+  receiver: warning-notifications
+  group_by: ["alertname", "severity", "service"]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    - matchers: ['severity="critical"']
+      receiver: critical-notifications
+      group_wait: 10s
+      group_interval: 1m
+      repeat_interval: 1h
+    - matchers: ['severity="warning"']
+      receiver: warning-notifications
+    - matchers: ['severity="info"']
+      receiver: dashboard-only
+
+receivers:
+  - name: critical-notifications
+    webhook_configs:
+      - url_file: /tmp/alert_webhook_url
+        send_resolved: true
+  - name: warning-notifications
+    webhook_configs:
+      - url_file: /tmp/alert_webhook_url
+        send_resolved: true
+  # Без интеграций: алерт виден в мониторинге, уведомление не отправляется.
+  - name: dashboard-only
+
+# Подавление вторичных алертов (§22.7).
+inhibit_rules:
+  # Критичный алерт заглушает предупреждение с тем же именем (например, QueueBacklogHigh
+  # уровня warning, когда тот же порог уже превышен на уровне critical).
+  - source_matchers: ['severity="critical"']
+    target_matchers: ['severity="warning"']
+    equal: ["alertname", "service", "queue"]
+
+  # Приложение недоступно: его собственные симптомы — следствие, а не причина.
+  - source_matchers: ['alertname="ApplicationDown"']
+    target_matchers:
+      - alertname=~"ConsumerUnavailable|QueueBacklogHigh|EventProcessingErrorsHigh|EventProcessingLatencyHigh|DatabasePoolExhausted|HighApiErrorRate|HighApiLatency"
+    equal: ["service"]
+
+  # PostgreSQL недоступен: ошибки и задержки обработки, API и пула соединений вторичны.
+  - source_matchers: ['alertname="PostgresDown"']
+    target_matchers:
+      - alertname=~"QueueBacklogHigh|EventProcessingErrorsHigh|EventProcessingLatencyHigh|DatabasePoolExhausted|DatabaseDeadlocksDetected|HighApiErrorRate|HighApiLatency"
+    equal: ["service"]
+
+  # RabbitMQ недоступен: отсутствие consumers и проблемы обработки вторичны.
+  - source_matchers: ['alertname="RabbitMQDown"']
+    target_matchers:
+      - alertname=~"ConsumerUnavailable|QueueBacklogHigh|DLQMessagesDetected|EventProcessingErrorsHigh|EventProcessingLatencyHigh"
+    equal: ["service"]

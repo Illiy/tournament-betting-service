@@ -1,0 +1,3 @@
+# Плагины не устанавливаются (GF_PLUGINS_PREINSTALL_DISABLED). Каталог нужен, чтобы Grafana
+# не писала в лог ошибку об отсутствующем пути provisioning.
+apiVersion: 1

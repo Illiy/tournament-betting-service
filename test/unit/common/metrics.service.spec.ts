@@ -1,0 +1,129 @@
+import { MetricsService } from '../../../src/infrastructure/metrics/metrics.service';
+import { metricValue } from '../../support/metrics';
+
+/** Имена серий приложения: стандартные метрики Node.js и process_* не входят. */
+function applicationSeries(output: string): string[] {
+  return output
+    .split('\n')
+    .filter((line) => line && !line.startsWith('#') && !/^(nodejs|process)_/.test(line));
+}
+
+/** §22.3: обязательные метрики, ограниченная cardinality, серии с нулём с момента старта. */
+describe('MetricsService', () => {
+  it('exposes the required application metrics from the start', async () => {
+    const output = await new MetricsService().render();
+
+    for (const name of [
+      'bet_events_received_total',
+      'bet_events_processed_total',
+      'bet_events_failed_total',
+      'bet_events_duplicate_total',
+      'bet_event_processing_duration_seconds',
+      'bet_event_retry_total',
+      'bet_event_dlq_total',
+      'bet_settlement_score_total',
+      'bet_rollback_score_total',
+      'leaderboard_request_total',
+      'leaderboard_request_duration_seconds',
+      'leaderboard_request_errors_total',
+      'database_transaction_duration_seconds',
+      'database_transaction_failures_total',
+      'database_connection_errors_total',
+      'rabbitmq_errors_total',
+      'app_ready',
+      'app_dependency_up',
+    ]) {
+      expect(output).toContain(`# TYPE ${name} `);
+    }
+  });
+
+  it('starts the known series at zero so rate() and alerts see them before the first event', async () => {
+    const output = await new MetricsService().render();
+
+    for (const eventType of ['bet.settled', 'bet.rollback']) {
+      expect(metricValue(output, 'bet_events_processed_total', { event_type: eventType })).toBe(0);
+      expect(metricValue(output, 'bet_events_duplicate_total', { event_type: eventType })).toBe(0);
+      for (const outcome of ['processed', 'duplicate', 'retry', 'dead_lettered', 'requeued']) {
+        expect(
+          metricValue(output, 'bet_event_processing_duration_seconds_count', {
+            event_type: eventType,
+            outcome,
+          }),
+        ).toBe(0);
+      }
+    }
+    for (const kind of [
+      'connection_lost',
+      'connect_failed',
+      'channel_error',
+      'publish_failed',
+      'ack_failed',
+    ]) {
+      expect(metricValue(output, 'rabbitmq_errors_total', { kind })).toBe(0);
+    }
+    expect(metricValue(output, 'database_connection_errors_total')).toBe(0);
+    expect(
+      metricValue(output, 'database_transaction_duration_seconds_count', {
+        operation: 'leaderboard',
+        outcome: 'commit',
+      }),
+    ).toBe(0);
+  });
+
+  it('uses only bounded labels: no player, bet or event identifiers', async () => {
+    const metrics = new MetricsService();
+    metrics.betEventsFailed.inc({ event_type: 'bet.settled', error_code: 'VALIDATION_FAILED' });
+    metrics.leaderboardRequests.inc({ status_code: '200' });
+
+    const labels = new Set(
+      applicationSeries(await metrics.render()).flatMap((line) =>
+        [...line.matchAll(/([a-z_]+)="/g)].map((match) => match[1]),
+      ),
+    );
+
+    expect([...labels].sort()).toEqual(
+      [
+        'dependency',
+        'error_code',
+        'event_type',
+        'kind',
+        'le',
+        'operation',
+        'outcome',
+        'source',
+        'state',
+        'status_code',
+      ].filter((label) => labels.has(label)),
+    );
+    for (const forbidden of ['player_id', 'bet_id', 'event_id', 'playerId', 'betId', 'eventId']) {
+      expect(labels.has(forbidden)).toBe(false);
+    }
+  });
+
+  it('keeps each application in its own registry', async () => {
+    const first = new MetricsService();
+    const second = new MetricsService();
+    first.betEventsProcessed.inc({ event_type: 'bet.settled' });
+
+    expect(
+      metricValue(await first.render(), 'bet_events_processed_total', {
+        event_type: 'bet.settled',
+      }),
+    ).toBe(1);
+    expect(
+      metricValue(await second.render(), 'bet_events_processed_total', {
+        event_type: 'bet.settled',
+      }),
+    ).toBe(0);
+  });
+
+  it('refreshes gauges before each scrape and survives a failing hook', async () => {
+    const metrics = new MetricsService();
+    metrics.onScrape(() => {
+      throw new Error('pool is gone');
+    });
+    metrics.onScrape(() => metrics.ready.set(1));
+
+    expect(metricValue(await metrics.render(), 'app_ready')).toBe(1);
+  });
+});

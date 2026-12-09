@@ -1,0 +1,232 @@
+# Правила алертов Tournament Betting Service (§22.6).
+#
+# Пороговые значения — стартовые, демонстрационные, а не универсальные production-нормы:
+# их нужно подбирать под фактическую нагрузку. Имена метрик сверены с реальными
+# сериями приложения, RabbitMQ Prometheus plugin (/metrics/per-object) и postgres_exporter.
+# Тесты правил: docker/prometheus/alerts.test.yml (npm run test:alerts).
+#
+# Метка service используется в inhibit_rules Alertmanager.
+
+groups:
+  - name: availability
+    rules:
+      - alert: ApplicationDown
+        expr: up{job="tournament-betting"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          service: tournament-betting
+        annotations:
+          summary: "Tournament Betting application is down"
+          description: "Prometheus cannot scrape {{ $labels.instance }} for more than 1 minute."
+
+      - alert: PostgresDown
+        expr: >-
+          pg_up{job="postgres"} == 0
+          or up{job="postgres"} == 0
+          or app_dependency_up{job="tournament-betting", dependency="postgres"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          service: tournament-betting
+        annotations:
+          summary: "PostgreSQL is unavailable"
+          description: "PostgreSQL is not reachable from {{ $labels.job }} ({{ $labels.instance }}) for more than 1 minute."
+
+      - alert: RabbitMQDown
+        expr: >-
+          up{job="rabbitmq"} == 0
+          or app_dependency_up{job="tournament-betting", dependency="rabbitmq"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          service: tournament-betting
+        annotations:
+          summary: "RabbitMQ is unavailable"
+          description: "RabbitMQ is not reachable from {{ $labels.job }} ({{ $labels.instance }}) for more than 1 minute."
+
+      - alert: ConsumerUnavailable
+        expr: rabbitmq_queue_consumers{queue=~"bet\\.settled\\.queue|bet\\.rollback\\.queue"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          service: tournament-betting
+        annotations:
+          summary: "No active consumers on {{ $labels.queue }}"
+          description: "Queue {{ $labels.queue }} has had no consumers for more than 2 minutes; bet events are not processed."
+
+  - name: queues
+    rules:
+      - alert: QueueBacklogHigh
+        expr: rabbitmq_queue_messages_ready{queue=~"bet\\.settled\\.queue|bet\\.rollback\\.queue"} > 1000
+        for: 5m
+        labels:
+          severity: warning
+          service: tournament-betting
+        annotations:
+          summary: "Backlog is growing in {{ $labels.queue }}"
+          description: "{{ $labels.queue }} has {{ $value }} ready messages (threshold 1000) for more than 5 minutes."
+
+      - alert: QueueBacklogHigh
+        expr: rabbitmq_queue_messages_ready{queue=~"bet\\.settled\\.queue|bet\\.rollback\\.queue"} > 10000
+        for: 5m
+        labels:
+          severity: critical
+          service: tournament-betting
+        annotations:
+          summary: "Backlog is critical in {{ $labels.queue }}"
+          description: "{{ $labels.queue }} has {{ $value }} ready messages (threshold 10000) for more than 5 minutes."
+
+      - alert: DLQMessagesDetected
+        expr: rabbitmq_queue_messages{queue="bet.events.dlq"} > 0
+        for: 1m
+        labels:
+          severity: warning
+          service: tournament-betting
+        annotations:
+          summary: "Messages detected in the dead-letter queue"
+          description: "{{ $value }} message(s) in bet.events.dlq need investigation (see errorCode in the application logs)."
+
+  - name: event-processing
+    rules:
+      # BET_NOT_FOUND — штатная ситуация: rollback пришёл раньше settlement и ушёл в retry.
+      # Если ставка так и не появится, событие попадёт в DLQ и сработает DLQMessagesDetected.
+      - alert: EventProcessingErrorsHigh
+        expr: >-
+          sum by (event_type) (rate(bet_events_failed_total{error_code!="BET_NOT_FOUND"}[5m]))
+          / sum by (event_type) (rate(bet_events_received_total[5m]))
+          > 0.05
+        for: 5m
+        labels:
+          severity: warning
+          service: tournament-betting
+        annotations:
+          summary: "Event processing errors are elevated for {{ $labels.event_type }}"
+          description: "{{ $value | humanizePercentage }} of {{ $labels.event_type }} events fail (threshold 5%)."
+
+      - alert: EventProcessingErrorsHigh
+        expr: >-
+          sum by (event_type) (rate(bet_events_failed_total{error_code!="BET_NOT_FOUND"}[5m]))
+          / sum by (event_type) (rate(bet_events_received_total[5m]))
+          > 0.25
+        for: 5m
+        labels:
+          severity: critical
+          service: tournament-betting
+        annotations:
+          summary: "Event processing errors are critical for {{ $labels.event_type }}"
+          description: "{{ $value | humanizePercentage }} of {{ $labels.event_type }} events fail (threshold 25%)."
+
+      - alert: EventProcessingLatencyHigh
+        expr: >-
+          histogram_quantile(0.95, sum by (le) (rate(bet_event_processing_duration_seconds_bucket[5m])))
+          > 1
+        for: 5m
+        labels:
+          severity: warning
+          service: tournament-betting
+          quantile: "0.95"
+        annotations:
+          summary: "Event processing p95 latency is above 1 second"
+          description: "p95 bet event processing time is {{ $value | humanizeDuration }} (SLO 1s)."
+
+      - alert: EventProcessingLatencyHigh
+        expr: >-
+          histogram_quantile(0.99, sum by (le) (rate(bet_event_processing_duration_seconds_bucket[5m])))
+          > 2.5
+        for: 5m
+        labels:
+          severity: warning
+          service: tournament-betting
+          quantile: "0.99"
+        annotations:
+          summary: "Event processing p99 latency is above 2.5 seconds"
+          description: "p99 bet event processing time is {{ $value | humanizeDuration }} (SLO 2.5s)."
+
+  - name: database
+    rules:
+      - alert: DatabaseDeadlocksDetected
+        expr: increase(pg_stat_database_deadlocks[5m]) > 0
+        labels:
+          severity: warning
+          service: tournament-betting
+        annotations:
+          summary: "Deadlocks detected in database {{ $labels.datname }}"
+          description: "New deadlocks in the last 5 minutes. Transactions are retried as a whole, but the lock order should be reviewed."
+
+      - alert: DatabasePoolExhausted
+        expr: >-
+          database_pool_connections{state="waiting"} > 0
+          and on (job, instance)
+          database_pool_connections{state="total"} >= on (job, instance) database_pool_max_connections
+        for: 1m
+        labels:
+          severity: critical
+          service: tournament-betting
+        annotations:
+          summary: "Database connection pool is exhausted"
+          description: "All pool connections of {{ $labels.instance }} are busy and requests are waiting for more than 1 minute."
+
+  - name: leaderboard-api
+    rules:
+      - alert: HighApiErrorRate
+        expr: >-
+          sum(rate(leaderboard_request_total{status_code=~"5.."}[5m]))
+          / sum(rate(leaderboard_request_total[5m]))
+          > 0.01
+        for: 5m
+        labels:
+          severity: warning
+          service: tournament-betting
+        annotations:
+          summary: "Leaderboard API 5xx rate is above 1%"
+          description: "{{ $value | humanizePercentage }} of leaderboard requests fail with 5xx."
+
+      - alert: HighApiErrorRate
+        expr: >-
+          sum(rate(leaderboard_request_total{status_code=~"5.."}[5m]))
+          / sum(rate(leaderboard_request_total[5m]))
+          > 0.05
+        for: 5m
+        labels:
+          severity: critical
+          service: tournament-betting
+        annotations:
+          summary: "Leaderboard API 5xx rate is above 5%"
+          description: "{{ $value | humanizePercentage }} of leaderboard requests fail with 5xx."
+
+      - alert: HighApiLatency
+        expr: >-
+          histogram_quantile(0.95, sum by (le) (rate(leaderboard_request_duration_seconds_bucket[5m])))
+          > 0.5
+        for: 5m
+        labels:
+          severity: warning
+          service: tournament-betting
+        annotations:
+          summary: "Leaderboard API p95 latency is above 500 ms"
+          description: "p95 leaderboard response time is {{ $value | humanizeDuration }} (SLO 500ms)."
+
+  - name: infrastructure
+    rules:
+      # Свободное место файловой системы с данными (тома Docker) по метрикам RabbitMQ:
+      # брокер блокирует публикацию, когда места меньше disk_free_limit (1 GB, rabbitmq.conf).
+      - alert: DiskSpaceLow
+        expr: rabbitmq_disk_space_available_bytes < 3 * rabbitmq_disk_space_available_limit_bytes
+        for: 5m
+        labels:
+          severity: warning
+          service: tournament-betting
+        annotations:
+          summary: "Free disk space is low"
+          description: "{{ $value | humanize1024 }}B free on the data volume (warning below 3x the RabbitMQ disk_free_limit)."
+
+      - alert: DiskSpaceLow
+        expr: rabbitmq_disk_space_available_bytes < 1.5 * rabbitmq_disk_space_available_limit_bytes
+        for: 1m
+        labels:
+          severity: critical
+          service: tournament-betting
+        annotations:
+          summary: "Free disk space is critically low"
+          description: "{{ $value | humanize1024 }}B free on the data volume; RabbitMQ blocks publishers below its disk_free_limit."
