@@ -11,23 +11,29 @@
 
 Документы репозитория:
 
-- `README.md` — этот файл: запуск, контракты, API, тесты;
-- [`AGENTS.md`](AGENTS.md) — правила для разработчиков и AI coding agents;
-- [`DECISIONS.md`](DECISIONS.md) — принятые решения, допущения по открытым вопросам
-  и их обоснование.
+- `README.md` — этот файл, справочник: что делает сервис, как его запустить и
+  эксплуатировать, контракты, API, команды, таблицы ошибок, алертов и переменных;
+- [`DECISIONS.md`](DECISIONS.md) — почему сделано так: контекст, выбор, отвергнутые варианты,
+  последствия и как решение проверено;
+- [`AGENTS.md`](AGENTS.md) — правила для разработчиков и AI coding agents.
+
+Каждый факт описан в одном месте. README говорит, что происходит и что видит оператор, и
+ссылается на запись DEC за устройством и причинами; запись DEC не повторяет таблицы и
+команды README, а ссылается на его раздел.
 
 ## Быстрый старт
 
-Нужны Docker и Docker Compose v2. Первая сборка образа занимает несколько минут.
+Нужны Docker и Docker Compose v2. Первая сборка образа занимает несколько минут; `--wait`
+возвращает управление, когда сервисы здоровы, а миграции применены.
 
 ```bash
-docker compose up --build -d
+docker compose up --build -d --wait
 ```
 
 Опубликовать тестовое событие и посмотреть рейтинг:
 
 ```bash
-docker compose exec app node dist/scripts/publish-settled.js --currency EUR --win 100.00 2>/dev/null
+docker compose exec -T app node dist/scripts/publish-settled.js --currency EUR --win 100.00
 ```
 
 ```bash
@@ -43,6 +49,9 @@ curl -H 'X-Player-Id: <playerId из вывода команды>' http://localh
 | http://localhost:3001                    | Grafana, дашборд «Tournament Betting Service» (`admin` / `admin`) |
 | http://localhost:9090                    | Prometheus                                                        |
 | http://localhost:9093                    | Alertmanager                                                      |
+
+Порты опубликованы только на 127.0.0.1, поэтому пароли по умолчанию не видны из сети
+(DEC-042). Приложение работает в PostgreSQL под пользователем с правами только на DML.
 
 ## Содержание
 
@@ -207,14 +216,19 @@ postgres_exporter :9187 ───────────┘        │
 
 - **Логи**: JSON в stdout (Pino) с `timestamp`, `level`, `service`, `environment`,
   `context`; для событий — `eventId`, `eventType`, `betId`, `playerId`, `correlationId`,
-  `traceId`, `retryAttempt`, `durationMs`, `errorCode`; для HTTP — `requestId`.
+  `traceId`, `retryAttempt`, `durationMs`, `errorCode`; для HTTP — `req.id` и
+  `correlationId` (оба равны `X-Request-Id`), `req.method`, `req.url`, `res.statusCode`,
+  `durationMs`.
 - **Метрики**: `GET /metrics` на внутреннем порту 9464 (в Docker Compose не публикуется на
   хост): события, retry, DLQ, длительность обработки, HTTP API, транзакции, пул соединений,
   доступность зависимостей, метрики Node.js.
-- **Prometheus** собирает приложение, RabbitMQ (`rabbitmq_prometheus`) и PostgreSQL
-  (postgres_exporter); 20 правил алертов (`docker/prometheus/alerts.yml`).
+- **Prometheus** собирает приложение, RabbitMQ (`rabbitmq_prometheus`), PostgreSQL
+  (postgres_exporter), себя и Alertmanager; 27 правил алертов, включая мета-алерты о самом
+  мониторинге (`docker/prometheus/alerts.yml`).
 - **Alertmanager** маршрутизирует по severity: `critical` и `warning` — в webhook
-  (демонстрационный получатель `alert-receiver`), `info` — только в интерфейсе.
+  (демонстрационный получатель `alert-receiver`), `info` — только в интерфейсе. Всегда
+  активный `Watchdog` раз в минуту отправляет сердцебиение в dead man's switch: локально его
+  роль играет тот же `alert-receiver`.
 - **Grafana**: дашборд «Tournament Betting Service» с разделами Application health, RabbitMQ,
   Event processing, PostgreSQL, Leaderboard API, Business overview и Alerts.
 
@@ -312,8 +326,8 @@ score = winAmount × exchangeRateUsd
   списывает сохранённое значение — изменение курсов после settlement на него не влияет.
 - Курс USD обязан быть равен 1; курсы проверяются при старте, с некорректной конфигурацией
   приложение не запускается.
-- Очки хранятся с 6 знаками (`NUMERIC(20,6)`); результат, который туда не помещается
-  (≥ 10^14), отклоняется как `SCORE_OUT_OF_RANGE`.
+- Очки хранятся с 6 знаками (`NUMERIC(20,6)`); очки ставки или итог игрока, которые туда
+  не помещаются (≥ 10^14), отклоняются как `SCORE_OUT_OF_RANGE`.
 
 **Состояния ставки:**
 
@@ -370,18 +384,18 @@ score = winAmount × exchangeRateUsd
 }
 ```
 
-| Поле           | Тип     | Правило                                                          |
-| -------------- | ------- | ---------------------------------------------------------------- |
-| `eventId`      | string  | UUID любой версии; идентификатор события, ключ идемпотентности   |
-| `eventType`    | string  | Ровно `bet.settled` (и совпадает с очередью)                     |
-| `eventVersion` | integer | 1 … 2147483647; версия события в рамках ставки                   |
-| `occurredAt`   | string  | ISO 8601 с временем и часовым поясом                             |
-| `betId`        | string  | UUID                                                             |
-| `playerId`     | string  | UUID                                                             |
-| `currency`     | string  | Три заглавные буквы; валюта есть в `CURRENCY_RATES_USD`          |
-| `stake`        | string  | Десятичная строка > 0: до 12 цифр целой части и до 8 после точки |
-| `winAmount`    | string  | Десятичная строка ≥ 0, тот же формат                             |
-| `settledAt`    | string  | ISO 8601 с временем и часовым поясом                             |
+| Поле           | Тип     | Правило                                                                    |
+| -------------- | ------- | -------------------------------------------------------------------------- |
+| `eventId`      | string  | UUID любой версии, кроме Nil и Max; ключ идемпотентности                   |
+| `eventType`    | string  | Ровно `bet.settled` (и совпадает с очередью)                               |
+| `eventVersion` | integer | 1 … 2147483647; версия события в рамках ставки                             |
+| `occurredAt`   | string  | ISO 8601 со смещением до ±15:59; не позже момента получения (допуск 5 мин) |
+| `betId`        | string  | UUID                                                                       |
+| `playerId`     | string  | UUID                                                                       |
+| `currency`     | string  | Три заглавные буквы; валюта есть в `CURRENCY_RATES_USD`                    |
+| `stake`        | string  | Десятичная строка > 0 без ведущих нулей: до 12 цифр до точки и до 8 после  |
+| `winAmount`    | string  | Десятичная строка ≥ 0, тот же формат                                       |
+| `settledAt`    | string  | ISO 8601 со смещением до ±15:59; не позже `occurredAt` (допуск 5 мин)      |
 
 ### `bet.rollback`
 
@@ -398,10 +412,10 @@ score = winAmount × exchangeRateUsd
 
 | Поле           | Тип     | Правило                                         |
 | -------------- | ------- | ----------------------------------------------- |
-| `eventId`      | string  | UUID; ключ идемпотентности                      |
+| `eventId`      | string  | UUID, кроме Nil и Max; ключ идемпотентности     |
 | `eventType`    | string  | Ровно `bet.rollback`                            |
 | `eventVersion` | integer | Больше версии settlement этой ставки (обычно 2) |
-| `occurredAt`   | string  | ISO 8601 с временем и часовым поясом            |
+| `occurredAt`   | string  | ISO 8601 со смещением до ±15:59; не в будущем   |
 | `betId`        | string  | UUID рассчитанной ставки                        |
 | `playerId`     | string  | UUID; должен совпадать с игроком ставки         |
 
@@ -455,12 +469,12 @@ rollback), а повтор rollback с тем же `betId` был бы неот�
 
 Заголовки, которые ставит сервис:
 
-| Заголовок           | Когда                                                                                  |
-| ------------------- | -------------------------------------------------------------------------------------- |
-| `x-retry-attempt`   | При повторе: номер попытки                                                             |
-| `x-last-error-code` | При повторе: код ошибки, из-за которой сообщение ушло на повтор                        |
-| `x-publish-id`      | При каждой публикации: новый UUID, связывает возврат брокера с публикацией (DEC-038)   |
-| `x-redrive-count`   | При возврате из DLQ командой `dlq:redrive`: сколько раз сообщение возвращали (DEC-041) |
+| Заголовок           | Когда                                                                                          |
+| ------------------- | ---------------------------------------------------------------------------------------------- |
+| `x-retry-attempt`   | При повторе: номер попытки; учитывается, только если копия пришла из retry-очереди (`x-death`) |
+| `x-last-error-code` | При повторе: код ошибки, из-за которой сообщение ушло на повтор                                |
+| `x-publish-id`      | При каждой публикации: новый UUID, связывает возврат брокера с публикацией (DEC-038)           |
+| `x-redrive-count`   | При возврате из DLQ командой `dlq:redrive`: сколько раз сообщение возвращали (DEC-041)         |
 
 ## 6. Database Schema
 
@@ -571,11 +585,8 @@ PostgreSQL или публикация недоступны
   exchange прямо в очередь (DEC-038). Оригинал подтверждается только после подтверждения
   копии брокером;
 - не больше `RABBITMQ_MAX_RETRIES` повторов (по умолчанию 5 с задержкой 10 с), затем DLQ;
-- PostgreSQL недоступен — попытка не расходуется: consumers встают на паузу (basic.cancel),
-  сообщение возвращается в свою очередь, сервис проверяет базу (`SELECT 1` каждые 1–5 с) и
-  снимает паузу, когда она отвечает. Так же при сбое публикации копии для повтора: пауза до
-  восстановления публикации и топологии (DEC-037). Причина паузы — в метрике
-  `app_consumers_paused{reason}`;
+- PostgreSQL или публикация копии для повтора недоступны — попытка не расходуется,
+  consumers на паузе до восстановления ([раздел 15](#ошибки-обработки-событий), DEC-037);
 - брокер отменил подписку (очередь удалена или стала недоступна) — сервис объявляет
   топологию заново и подписывается снова с задержкой 1–30 с (DEC-039);
 - переподключение каждые 2 с с восстановлением топологии и подписок;
@@ -637,49 +648,61 @@ Swagger UI: http://localhost:3000/api/docs, OpenAPI JSON: http://localhost:3000/
 ## 9. Environment Variables
 
 Конфигурация проверяется при старте (Joi): с некорректными значениями приложение не
-запускается. Локально значения читаются из `.env` (`cp .env.example .env`), в тестах —
-из `.env.test`; заданные переменные окружения имеют приоритет над файлом.
+запускается — пишет в stderr одну строку JSON (`"level":"fatal"`,
+`"message":"Application failed to start"`, в `errorMessage` — все неверные переменные) и
+завершается с кодом 1; CLI-скрипты пишут строку `Error: …`. Локально значения читаются из
+`.env` (`cp .env.example .env`), в тестах — из `.env.test`; заданные переменные окружения
+имеют приоритет над файлом.
 
 ### Приложение
 
-| Переменная                         | По умолчанию         | Описание                                                                                                                                          |
-| ---------------------------------- | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `NODE_ENV`                         | `development`        | `development`, `production` или `test`                                                                                                            |
-| `SERVICE_NAME`                     | `tournament-betting` | Поле `service` в логах                                                                                                                            |
-| `PORT`                             | `3000`               | Порт HTTP API и health checks                                                                                                                     |
-| `METRICS_PORT`                     | `9464`               | Порт `GET /metrics`                                                                                                                               |
-| `LOG_LEVEL`                        | `info`               | `trace`, `debug`, `info`, `warn`, `error`, `fatal`, `silent`                                                                                      |
-| `SHUTDOWN_TIMEOUT_MS`              | `15000`              | Сколько ждать завершения начатой обработки при остановке, мс                                                                                      |
-| `DATABASE_URL`                     | — (обязательна)      | `postgresql://user:password@host:5432/db?schema=public`                                                                                           |
-| `DATABASE_POOL_MAX`                | `20`                 | Пул соединений обработки событий (1–200); не меньше 2 × `RABBITMQ_PREFETCH`: у каждого сообщения в обработке своё соединение (DEC-036)            |
-| `DATABASE_API_POOL_MAX`            | `10`                 | Отдельный пул HTTP API и readiness (1–200): обработка событий не занимает его соединения                                                          |
-| `DATABASE_LOCK_TIMEOUT_MS`         | `5000`               | `lock_timeout` соединений: сколько запрос ждёт чужую блокировку строки, мс; 0 — без ограничения                                                   |
-| `DATABASE_STATEMENT_TIMEOUT_MS`    | `10000`              | `statement_timeout` соединений: максимальная длительность одного запроса, мс; 0 — без ограничения                                                 |
-| `DATABASE_TRANSACTION_MAX_RETRIES` | `3`                  | Повторы всей транзакции при deadlock и serialization failure (0–10)                                                                               |
-| `RABBITMQ_URL`                     | — (обязательна)      | `amqp://user:password@host:5672`                                                                                                                  |
-| `RABBITMQ_PREFETCH`                | `10`                 | Сообщений в обработке на consumer (1–1000)                                                                                                        |
-| `RABBITMQ_MAX_RETRIES`             | `5`                  | Повторов временной ошибки до отправки в DLQ (0–100)                                                                                               |
-| `RABBITMQ_RETRY_DELAY_MS`          | `10000`              | Задержка перед повтором, мс                                                                                                                       |
-| `CURRENCY_RATES_USD`               | — (обязательна)      | Курсы `CODE:RATE` через запятую, например `USD:1,EUR:1.08,THB:0.031,BTC:95000`. Курс — сколько USD стоит единица валюты; USD обязателен и равен 1 |
+| Переменная                         | По умолчанию                                | Описание                                                                                                                                          |
+| ---------------------------------- | ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `NODE_ENV`                         | `development`                               | `development`, `production` или `test`                                                                                                            |
+| `SERVICE_NAME`                     | `tournament-betting`                        | Поле `service` в логах                                                                                                                            |
+| `PORT`                             | `3000`                                      | Порт HTTP API и health checks                                                                                                                     |
+| `METRICS_PORT`                     | `9464`                                      | Порт `GET /metrics`                                                                                                                               |
+| `LOG_LEVEL`                        | `info`                                      | `trace`, `debug`, `info`, `warn`, `error`, `fatal`, `silent`                                                                                      |
+| `SHUTDOWN_TIMEOUT_MS`              | `15000`                                     | Сколько ждать завершения начатой обработки при остановке, мс                                                                                      |
+| `SWAGGER_ENABLED`                  | `true`; при `NODE_ENV=production` — `false` | Публиковать Swagger UI (`/api/docs`) и OpenAPI JSON (`/api/docs-json`)                                                                            |
+| `DATABASE_URL`                     | — (обязательна)                             | `postgresql://user:password@host:5432/db?schema=public`                                                                                           |
+| `DATABASE_POOL_MAX`                | `20`                                        | Пул соединений обработки событий (1–200); не меньше 2 × `RABBITMQ_PREFETCH`: у каждого сообщения в обработке своё соединение (DEC-036)            |
+| `DATABASE_API_POOL_MAX`            | `10`                                        | Отдельный пул HTTP API и readiness (1–200): обработка событий не занимает его соединения                                                          |
+| `DATABASE_LOCK_TIMEOUT_MS`         | `5000`                                      | `lock_timeout` соединений: сколько запрос ждёт чужую блокировку строки, мс; 0 — без ограничения                                                   |
+| `DATABASE_STATEMENT_TIMEOUT_MS`    | `10000`                                     | `statement_timeout` соединений: максимальная длительность одного запроса, мс; 0 — без ограничения                                                 |
+| `DATABASE_TRANSACTION_MAX_RETRIES` | `3`                                         | Повторы всей транзакции при deadlock и serialization failure (0–10)                                                                               |
+| `RABBITMQ_URL`                     | — (обязательна)                             | `amqp://user:password@host:5672`                                                                                                                  |
+| `RABBITMQ_PREFETCH`                | `10`                                        | Сообщений в обработке на consumer (1–1000)                                                                                                        |
+| `RABBITMQ_MAX_RETRIES`             | `5`                                         | Повторов временной ошибки до отправки в DLQ (0–100)                                                                                               |
+| `RABBITMQ_RETRY_DELAY_MS`          | `10000`                                     | Задержка перед повтором, мс                                                                                                                       |
+| `CURRENCY_RATES_USD`               | — (обязательна)                             | Курсы `CODE:RATE` через запятую, например `USD:1,EUR:1.08,THB:0.031,BTC:95000`. Курс — сколько USD стоит единица валюты; USD обязателен и равен 1 |
+| `CLI_LOG_LEVEL`                    | `warn`                                      | Уровень логов CLI-скриптов (`publish:*`, `seed`, `dlq:redrive`); задаётся для команды, `LOG_LEVEL` на CLI не влияет                               |
 
 ### Только Docker Compose
 
-| Переменная                                             | По умолчанию                                     | Описание                                                   |
-| ------------------------------------------------------ | ------------------------------------------------ | ---------------------------------------------------------- |
-| `APP_PORT`                                             | `3000`                                           | Порт API на хосте                                          |
-| `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`    | `tournament_betting`, `tournament`, `tournament` | База и пользователь PostgreSQL                             |
-| `POSTGRES_PORT`                                        | `5432`                                           | Порт PostgreSQL на хосте                                   |
-| `POSTGRES_EXPORTER_PASSWORD`                           | `exporter`                                       | Пароль роли `postgres_exporter` (только чтение статистики) |
-| `RABBITMQ_DEFAULT_USER`, `RABBITMQ_DEFAULT_PASS`       | `tournament`, `tournament`                       | Пользователь RabbitMQ                                      |
-| `RABBITMQ_PORT`, `RABBITMQ_MANAGEMENT_PORT`            | `5672`, `15672`                                  | AMQP и management UI на хосте                              |
-| `PROMETHEUS_PORT`, `ALERTMANAGER_PORT`, `GRAFANA_PORT` | `9090`, `9093`, `3001`                           | Порты мониторинга на хосте                                 |
-| `GRAFANA_ADMIN_USER`, `GRAFANA_ADMIN_PASSWORD`         | `admin`, `admin`                                 | Вход в Grafana                                             |
-| `ALERT_WEBHOOK_URL`                                    | `http://alert-receiver:8080/alerts`              | Куда Alertmanager отправляет уведомления                   |
+| Переменная                                             | По умолчанию                                     | Описание                                                             |
+| ------------------------------------------------------ | ------------------------------------------------ | -------------------------------------------------------------------- |
+| `BIND_ADDRESS`                                         | `127.0.0.1`                                      | Адрес хоста, на котором публикуются все порты (DEC-042)              |
+| `APP_PORT`                                             | `3000`                                           | Порт API на хосте                                                    |
+| `APP_STOP_GRACE_PERIOD`                                | `30s`                                            | Ожидание остановки `app` до SIGKILL; больше `SHUTDOWN_TIMEOUT_MS`    |
+| `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`    | `tournament_betting`, `tournament`, `tournament` | База и владелец схемы: применяет миграции                            |
+| `APP_DATABASE_USER`, `APP_DATABASE_PASSWORD`           | `tournament_app`, `tournament_app`               | Пользователь приложения: только DML (DEC-042)                        |
+| `POSTGRES_PORT`                                        | `5432`                                           | Порт PostgreSQL на хосте                                             |
+| `POSTGRES_EXPORTER_PASSWORD`                           | `exporter`                                       | Пароль роли `postgres_exporter` (только чтение статистики)           |
+| `RABBITMQ_DEFAULT_USER`, `RABBITMQ_DEFAULT_PASS`       | `tournament`, `tournament`                       | Пользователь RabbitMQ                                                |
+| `RABBITMQ_PORT`, `RABBITMQ_MANAGEMENT_PORT`            | `5672`, `15672`                                  | AMQP и management UI на хосте                                        |
+| `PROMETHEUS_PORT`, `ALERTMANAGER_PORT`, `GRAFANA_PORT` | `9090`, `9093`, `3001`                           | Порты мониторинга на хосте                                           |
+| `GRAFANA_ADMIN_USER`, `GRAFANA_ADMIN_PASSWORD`         | `admin`, `admin`                                 | Вход в Grafana                                                       |
+| `ALERT_WEBHOOK_URL`                                    | `http://alert-receiver:8080/alerts`              | Куда Alertmanager отправляет уведомления                             |
+| `ALERT_HEARTBEAT_URL`                                  | `http://alert-receiver:8080/heartbeat`           | Куда отправляется сердцебиение `Watchdog` (dead man's switch)        |
+| `ALERT_HEARTBEAT_TIMEOUT_SECONDS`                      | `300`                                            | Через сколько секунд без сердцебиения `alert-receiver` пишет тревогу |
 
-В контейнере `app` строки подключения собираются из переменных PostgreSQL и RabbitMQ,
-`NODE_ENV=production`; `LOG_LEVEL`, размеры пула, параметры retry и курсы берутся из `.env`.
-Значения по умолчанию годятся только для локального окружения: реальные секреты в
-репозиторий не попадают (`.env` в `.gitignore`).
+В контейнере `app` строки подключения собираются из переменных PostgreSQL и RabbitMQ
+(приложение подключается как `APP_DATABASE_USER`), `NODE_ENV=production`,
+`SWAGGER_ENABLED=true`; `LOG_LEVEL`, размеры пула, параметры retry и курсы берутся из `.env`.
+Значения по умолчанию годятся только для локального окружения: порты опубликованы на
+127.0.0.1, реальные секреты в репозиторий не попадают (`.env` в `.gitignore`). Чтобы открыть
+сервисы в сеть (`BIND_ADDRESS=0.0.0.0`), сначала смените все пароли в `.env`.
 
 ## 10. Local Development
 
@@ -688,12 +711,14 @@ Swagger UI: http://localhost:3000/api/docs, OpenAPI JSON: http://localhost:3000/
 ### Вариант 1: всё в Docker Compose
 
 ```bash
-docker compose up --build
+docker compose up --build -d --wait
 ```
 
-Поднимаются PostgreSQL, RabbitMQ, однократный `migrate` (применяет миграции), приложение,
-postgres_exporter, Prometheus, Alertmanager, `alert-receiver` и Grafana. Приложение
-стартует после того, как PostgreSQL и RabbitMQ здоровы и миграции применены.
+Поднимаются PostgreSQL, RabbitMQ, однократные `migrate` (применяет миграции) и `db-users`
+(пользователи приложения и postgres_exporter, DEC-042), приложение, postgres_exporter,
+Prometheus, Alertmanager, `alert-receiver` и Grafana. Приложение стартует после того, как
+PostgreSQL и RabbitMQ здоровы, а `migrate` и `db-users` завершились успешно. Все порты
+опубликованы только на 127.0.0.1 (`BIND_ADDRESS`).
 
 ### Вариант 2: инфраструктура в Docker, приложение локально
 
@@ -705,7 +730,7 @@ npm ci
 cp .env.example .env
 
 # Запуск инфраструктуры
-docker compose up -d postgres rabbitmq
+docker compose up -d --wait postgres rabbitmq
 
 # Применение миграций
 npm run prisma:migrate:deploy
@@ -720,18 +745,18 @@ npm run start:dev
 
 ### Адреса
 
-| Сервис              | Адрес                                                                 | Учётные данные              |
-| ------------------- | --------------------------------------------------------------------- | --------------------------- |
-| Leaderboard API     | http://localhost:3000/api/v1/leaderboard                              | —                           |
-| Swagger             | http://localhost:3000/api/docs                                        | —                           |
-| Health              | http://localhost:3000/health/live, http://localhost:3000/health/ready | —                           |
-| PostgreSQL          | `localhost:5432`, база `tournament_betting`                           | `tournament` / `tournament` |
-| RabbitMQ AMQP       | `localhost:5672`                                                      | `tournament` / `tournament` |
-| RabbitMQ management | http://localhost:15672                                                | `tournament` / `tournament` |
-| Grafana             | http://localhost:3001                                                 | `admin` / `admin`           |
-| Prometheus          | http://localhost:9090 (Status → Targets, Alerts)                      | —                           |
-| Alertmanager        | http://localhost:9093                                                 | —                           |
-| Уведомления алертов | `docker compose logs -f alert-receiver`                               | —                           |
+| Сервис              | Адрес                                                                 | Учётные данные                                                                                 |
+| ------------------- | --------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| Leaderboard API     | http://localhost:3000/api/v1/leaderboard                              | —                                                                                              |
+| Swagger             | http://localhost:3000/api/docs                                        | —                                                                                              |
+| Health              | http://localhost:3000/health/live, http://localhost:3000/health/ready | —                                                                                              |
+| PostgreSQL          | `localhost:5432`, база `tournament_betting`                           | `tournament` / `tournament` — владелец схемы; приложение — `tournament_app` / `tournament_app` |
+| RabbitMQ AMQP       | `localhost:5672`                                                      | `tournament` / `tournament`                                                                    |
+| RabbitMQ management | http://localhost:15672                                                | `tournament` / `tournament`                                                                    |
+| Grafana             | http://localhost:3001                                                 | `admin` / `admin`                                                                              |
+| Prometheus          | http://localhost:9090 (Status → Targets, Alerts)                      | —                                                                                              |
+| Alertmanager        | http://localhost:9093                                                 | —                                                                                              |
+| Уведомления алертов | `docker compose logs -f alert-receiver`                               | —                                                                                              |
 
 ### Полезные команды
 
@@ -764,6 +789,13 @@ npm run typecheck      # tsc --noEmit
 создания миграции проверьте SQL-файл: CHECK-ограничения и данные, которых нет в схеме Prisma,
 добавляются вручную. Применённые миграции не редактируются.
 
+Миграции применяет владелец схемы, приложение работает под ролью `tournament_app_access`
+(DEC-042). Её права задаёт миграция `20261210150000_application_role`: новая таблица или новый
+вид запроса к таблице получает `GRANT` в той же миграции, иначе приложение получит
+`permission denied`. Пользователей окружения Docker Compose (`APP_DATABASE_USER`,
+`postgres_exporter`) создаёт и обновляет одноразовый сервис `db-users` при каждом
+`docker compose up`.
+
 ## 12. Running Tests
 
 ### Unit
@@ -778,10 +810,13 @@ npm run test:cov   # с отчётом покрытия в coverage/unit
 Расчёт очков, конвертация и округление, конфигурация курсов, валидация событий обоих
 форматов, переходы состояний ставки, сумма компенсации, политика ACK/retry/DLQ consumer'а,
 пауза consumers и проверка зависимостей, отпечаток события, классификация ошибок БД
-(в том числе таймауты), повтор транзакций, RabbitMQService (подтверждение каждого сообщения
-ровно один раз, возврат немаршрутизируемой публикации, отмена подписки брокером) на
-заглушке amqp-connection-manager, возврат из DLQ, readiness, Producer, фильтр ошибок HTTP,
-метрики, очистка секретов.
+(в том числе таймауты), повтор транзакций, RabbitMQService на заглушке amqp-connection-manager
+(подтверждение каждого сообщения ровно один раз, сбой ACK на закрытом канале, возврат
+немаршрутизируемой публикации, ошибки соединения и каналов без учётных данных в логах, отмена
+подписки брокером и ошибка отмены, пауза через переподключение, подписка, завершившаяся уже во
+время паузы, ожидание сообщений в обработке при остановке и таймаут остановки, служебный канал
+`dlq:redrive`), возврат из DLQ, readiness, Producer, фильтр ошибок HTTP, метрики, очистка
+секретов.
 
 ### Integration и E2E
 
@@ -789,7 +824,7 @@ npm run test:cov   # с отчётом покрытия в coverage/unit
 с данными в памяти (tmpfs), профиль `test` Docker Compose:
 
 ```bash
-docker compose --profile test up -d postgres-test rabbitmq-test
+docker compose --profile test up -d --wait postgres-test rabbitmq-test
 ```
 
 ```bash
@@ -803,7 +838,10 @@ npm run test:all   # unit, integration и E2E подряд
 
 Перед запуском тесты применяют миграции к тестовой базе и отказываются работать, если имя
 базы или пользователь RabbitMQ не оканчиваются на `_test`: тесты очищают таблицы и очереди.
-Настройки — в `.env.test` (короткие задержки retry: 3 повтора по 500 мс).
+По той же причине файлы integration и E2E идут строго по одному: `maxWorkers: 1` задан в
+конфигурациях Jest, а запуск с `--maxWorkers` больше 1 останавливается с ошибкой
+(`assertSerialRun` в `test/support/test-env.ts`). Настройки — в `.env.test` (короткие
+задержки retry: 3 повтора по 500 мс).
 
 - **Integration** (реальный PostgreSQL): settlement и rollback, журнал, агрегат счёта,
   повторная доставка, уникальность `eventId` и `betId`, повторно использованный `eventId`
@@ -818,7 +856,8 @@ npm run test:all   # unit, integration и E2E подряд
   удалённая retry-очередь, повтор после `lock_timeout`, возврат из DLQ, ошибки клиента в
   API, Swagger, изменение курса между settlement и rollback (перезапуск приложения с новым
   курсом), observability: логи, метрики, отказ и восстановление PostgreSQL (пауза consumers
-  без расхода попыток) и RabbitMQ через TCP-прокси.
+  без расхода попыток) и RabbitMQ через TCP-прокси, graceful shutdown посреди потока событий
+  (начатая обработка завершается, остальное дообрабатывает следующий экземпляр).
 
 Обязательные сценарии §12.4 и где они проверены:
 
@@ -853,15 +892,17 @@ observability §22.11 — `test/e2e/observability.e2e-spec.ts`.
 | Брокер отменил подписку (очередь удалена)                 | `test/e2e/event-delivery.e2e-spec.ts`, `test/unit/rabbitmq/rabbitmq.service.spec.ts`    |
 | Возврат событий из DLQ                                    | `test/e2e/recovery.e2e-spec.ts`, `test/unit/events/dead-letter-redrive.spec.ts`         |
 | Слишком большое тело запроса, неподдерживаемая кодировка  | `test/e2e/event-delivery.e2e-spec.ts`, `test/unit/common/all-exceptions.filter.spec.ts` |
+| Остановка процесса посреди потока событий                 | `test/e2e/shutdown.e2e-spec.ts`, `test/unit/rabbitmq/rabbitmq.service.spec.ts`          |
 
 ### Конфигурация мониторинга
 
 Нужен Docker (используются образы Prometheus и Alertmanager из `docker-compose.yml`):
 
 ```bash
-npm run check:monitoring     # promtool check config, amtool check-config
-npm run test:alerts          # unit-тесты правил алертов (promtool test rules)
-npm run test:alert-routing   # маршрутизация уведомлений (amtool config routes test)
+npm run check:monitoring       # promtool check config, amtool check-config
+npm run test:alerts            # unit-тесты правил алертов (promtool test rules)
+npm run test:alert-routing     # маршрутизация уведомлений (amtool config routes test)
+npm run test:alert-inhibition  # подавление уведомлений: отдельный Alertmanager с тем же конфигом
 ```
 
 ### Статические проверки
@@ -870,12 +911,30 @@ npm run test:alert-routing   # маршрутизация уведомлений
 npm run lint && npm run format:check && npm run typecheck && npm run build
 ```
 
+### Аудит зависимостей
+
+Те же проверки, что в job `audit` CI (DEC-043); читают `package-lock.json`:
+
+```bash
+# зависимости образа приложения: известных уязвимостей уровня moderate и выше нет
+npm audit --omit=dev --omit=optional --audit-level=moderate
+# всё дерево, включая Prisma CLI из образа миграций: уровня high и critical нет
+npm audit --audit-level=high
+```
+
+Уязвимости в транзитивных зависимостях закрыты через `overrides` в `package.json`: `effect`
+3.22.6 вместо 3.20.0 из `@prisma/config` (ReDoS, high), `glob` 14.0.9 и `minimatch` 11.0.12
+для Jest, Nest CLI и `test-exclude` (moderate). Почему не обновление пакетов и как проверено,
+что поведение не изменилось, — DEC-043.
+
 ## 13. Publishing Test Events
 
 Producer — `BetEventProducer` (`src/modules/events/producers`). CLI-скрипты используют его:
 публикуют в `bet.events` с publisher confirm и печатают опубликованные события в stdout
-в виде JSON. Логи CLI идут в stderr, по умолчанию только `warn` и выше. Ошибка, включая
-неизвестную опцию, печатается в stderr одной строкой `Error: …`, код выхода — 1.
+в виде JSON. Логи CLI идут в stderr, по умолчанию только `warn` и выше: уровень задаёт
+`CLI_LOG_LEVEL` (например, `CLI_LOG_LEVEL=info`), а `LOG_LEVEL` сервиса на CLI не влияет.
+Ошибка, включая неизвестную опцию, печатается в stderr одной строкой `Error: …`, код выхода
+— 1.
 
 С хоста (нужны `npm ci` и `.env`):
 
@@ -884,11 +943,12 @@ npm run publish:settled -- --currency EUR --stake 50.00 --win 120.50
 npm run publish:rollback -- --bet <betId> --player <playerId>
 ```
 
-В контейнере приложения (`npm` не нужен):
+В контейнере приложения (`npm` не нужен). Флаг `-T` отключает псевдотерминал: без него
+Docker сливает stderr контейнера с stdout, и лог попал бы в JSON результата.
 
 ```bash
-docker compose exec app node dist/scripts/publish-settled.js --currency EUR --win 120.50
-docker compose exec app node dist/scripts/publish-rollback.js --bet <betId> --player <playerId>
+docker compose exec -T app node dist/scripts/publish-settled.js --currency EUR --win 120.50
+docker compose exec -T app node dist/scripts/publish-rollback.js --bet <betId> --player <playerId>
 ```
 
 Параметры `publish:settled`:
@@ -953,7 +1013,17 @@ npm run seed -- --mode database --players 100000
 режим включается явно:
 
 ```bash
-docker compose exec -e NODE_ENV=development app node dist/scripts/seed.js --mode database --players 100000
+docker compose exec -T -e NODE_ENV=development app node dist/scripts/seed.js --mode database --players 100000
+```
+
+В контейнере seed работает под пользователем приложения (DEC-042): вставка разрешена, а
+`ANALYZE` в конце — право владельца таблиц (привилегия `MAINTAIN`). Seed проверяет её
+заранее и без неё пропускает `ANALYZE`: в stderr — `Warning: ANALYZE skipped`, в результате —
+`"analyzed": false`. Статистику обновит autovacuum; чтобы обновить её сразу (например, перед
+`EXPLAIN`):
+
+```bash
+docker compose exec -T postgres psql -U tournament -d tournament_betting -c ANALYZE
 ```
 
 ## 14. Example Requests and Responses
@@ -1109,7 +1179,9 @@ curl -H 'X-Player-Id: not-a-uuid' -H 'X-Request-Id: demo-request-1' http://local
 }
 ```
 
-Игрок без очков — `currentPlayer: null`, `top` при этом содержит игроков, если они есть:
+Игрок, у которого не было ни одного settlement, — `currentPlayer: null`; `top` при этом
+содержит игроков, если они есть. Игрок с нулём после отмены ставки остаётся в рейтинге
+и получает позицию (DEC-018).
 
 ```json
 { "top": [], "currentPlayer": null }
@@ -1137,9 +1209,9 @@ curl http://localhost:3000/health/ready
 | — (дубликат `eventId`)          | Дубликат        | ACK без бизнес-эффекта, `bet_events_duplicate_total`                                                                                 | `info`                               |
 | `MALFORMED_MESSAGE`             | Постоянная      | Тело не JSON-объект → DLQ                                                                                                            | `error`                              |
 | `EVENT_TYPE_MISMATCH`           | Постоянная      | `eventType` не совпадает с очередью → DLQ                                                                                            | `error`                              |
-| `VALIDATION_FAILED`             | Постоянная      | Нарушены формат или обязательность полей → DLQ                                                                                       | `error`                              |
+| `VALIDATION_FAILED`             | Постоянная      | Нарушены формат или обязательность полей, время события из будущего или расчёт позже события → DLQ                                   | `error`                              |
 | `UNSUPPORTED_CURRENCY`          | Постоянная      | Валюты нет в `CURRENCY_RATES_USD` → DLQ                                                                                              | `error`                              |
-| `SCORE_OUT_OF_RANGE`            | Постоянная      | Очки не помещаются в `NUMERIC(20,6)` → DLQ                                                                                           | `error`                              |
+| `SCORE_OUT_OF_RANGE`            | Постоянная      | Очки ставки или итог игрока не помещаются в `NUMERIC(20,6)`: транзакция откатывается → DLQ                                           | `error`                              |
 | `SCORE_INVARIANT_VIOLATION`     | Постоянная      | Счёт игрока меньше списания: транзакция откатывается → DLQ                                                                           | `error`                              |
 | `DATABASE_CONSTRAINT_VIOLATION` | Постоянная      | Нарушено ограничение БД → DLQ                                                                                                        | `error`                              |
 | `INVALID_STATE_TRANSITION`      | Бизнес-конфликт | Переход состояния недопустим → DLQ                                                                                                   | `warn`                               |
@@ -1157,14 +1229,13 @@ curl http://localhost:3000/health/ready
 повторяются внутри процесса (`DATABASE_TRANSACTION_MAX_RETRIES` раз, вся транзакция), и
 только потом сообщение уходит на retry через очередь.
 
-Недоступность PostgreSQL — свойство окружения, а не события, поэтому попытки на неё не
-тратятся: первый же отказ ставит consumers на паузу (basic.cancel — брокер больше не
-присылает сообщения), полученные сообщения возвращаются в свои очереди, сервис проверяет
-базу через `SELECT 1` (через 1, 2, 4, затем каждые 5 с) и снимает паузу, когда она отвечает.
-Так отказ любой длительности не отправляет события в DLQ. Так же сервис поступает, если не
-удалось опубликовать копию для повтора: пауза снимается, когда канал публикации снова
-работает и топология объявлена заново (DEC-037). Во время паузы в логе раз в минуту —
+Недоступность PostgreSQL попыток не тратит: первый же отказ ставит consumers на паузу,
+полученные сообщения возвращаются в свои очереди, и обработка продолжается, когда база
+снова отвечает (проверка через 1, 2, 4, затем каждые 5 с). Отказ любой длительности не
+отправляет события в DLQ. Так же — если не удалось опубликовать копию для повтора: пауза
+длится, пока публикация не заработает снова. Во время паузы в логе раз в минуту —
 `Consumers are still paused`, в метриках — `app_consumers_paused{reason="database"|"publisher"}`.
+Устройство паузы и почему попытки не расходуются — DEC-037.
 
 ### Как разобрать сообщение в DLQ
 
@@ -1190,7 +1261,7 @@ npm run dlq:redrive -- --error-code BET_NOT_FOUND    # только с этим 
 npm run dlq:redrive -- --queue rollback --limit 10   # только из bet.rollback.queue, не больше 10
 ```
 
-В контейнере: `docker compose exec app node dist/scripts/redrive-dlq.js [опции]`.
+В контейнере: `docker compose exec -T app node dist/scripts/redrive-dlq.js [опции]`.
 
 | Параметр       | По умолчанию | Описание                                                                        |
 | -------------- | ------------ | ------------------------------------------------------------------------------- |
@@ -1200,15 +1271,13 @@ npm run dlq:redrive -- --queue rollback --limit 10   # только из bet.rol
 | `--queue`      | все          | `settled` или `rollback` — исходная очередь                                     |
 | `--error-code` | все          | Код из заголовка `x-last-error-code` (есть у событий, которые уходили на retry) |
 
-Команда читает DLQ с ручным подтверждением, публикует каждое подходящее событие в
-`bet.events` с routing key его очереди и только после подтверждения брокером удаляет его из
-DLQ. Счётчик повторов сбрасывается, заголовок `x-redrive-count` увеличивается. Исходная
-очередь определяется по `x-death` (самая свежая запись с причиной `rejected`): у события,
-прошедшего повторы, `x-first-death-queue` указывает на retry-очередь. Неподходящие под
-фильтры события и события с неизвестной очередью остаются в DLQ. Отчёт печатается в stdout в
-виде JSON: сколько просмотрено, возвращено и оставлено, и по строке на каждое сообщение
-(без payload). Повтор безопасен: уже применённое событие распознаётся по `eventId` и
-подтверждается как дубликат.
+Событие удаляется из DLQ только после того, как брокер подтвердил его копию в исходной
+очереди; копия снова получает все попытки, а заголовок `x-redrive-count` увеличивается.
+Неподходящие под фильтры события и события с неизвестной исходной очередью остаются в DLQ.
+Отчёт печатается в stdout в виде JSON: сколько просмотрено, возвращено и оставлено, и по
+строке на каждое сообщение (без payload). Повторный запуск безопасен: уже применённое
+событие распознаётся по `eventId` и подтверждается как дубликат. Как определяется исходная
+очередь и почему не подходят средства management UI — DEC-041.
 
 ### Ошибки HTTP
 
@@ -1224,12 +1293,15 @@ DLQ. Счётчик повторов сбрасывается, заголово�
 Ошибки разбора тела запроса — ошибки клиента: они получают свой статус 4xx и не считаются
 необработанными (`app_unhandled_errors_total`), в лог как ошибки сервиса не пишутся (DEC-026).
 
-`requestId` совпадает с заголовком `X-Request-Id` ответа и полем `requestId` в логе запроса.
+`requestId` совпадает с заголовком `X-Request-Id` ответа и с полями `req.id` и
+`correlationId` в логе запроса (поля `requestId` в логе нет).
 
 ### Алерты
 
 Правила — `docker/prometheus/alerts.yml`, тесты — `docker/prometheus/alerts.test.yml`.
-Пороги стартовые, демонстрационные.
+Пороги стартовые, демонстрационные. Доли и квантили считаются только при минимальном объёме
+за 5 минут: 20 наблюдений при порогах 5% и p95, 100 при 1% и p99; единичные сбои при малом
+трафике видны по `DLQMessagesDetected` и в логах. Почему правила устроены так — DEC-030.
 
 | Алерт                        | Severity           | Условие                                                                                           |
 | ---------------------------- | ------------------ | ------------------------------------------------------------------------------------------------- |
@@ -1241,29 +1313,62 @@ DLQ. Счётчик повторов сбрасывается, заголово�
 | `QueueBacklogHigh`           | warning / critical | Больше 1 000 / 10 000 ready-сообщений 5 мин                                                       |
 | `DLQMessagesDetected`        | warning            | В DLQ отправлены новые события за 5 мин; метки `event_type`, `error_code`                         |
 | `DLQNotEmpty`                | info               | В `bet.events.dlq` остаются сообщения больше часа                                                 |
-| `EventProcessingErrorsHigh`  | warning / critical | Больше 5% / 25% событий с ошибкой 5 мин (без `BET_NOT_FOUND`)                                     |
-| `EventProcessingLatencyHigh` | warning            | p95 > 1 с или p99 > 2.5 с 5 мин                                                                   |
+| `EventProcessingErrorsHigh`  | warning / critical | Больше 5% / 25% событий с ошибкой 5 мин (без `BET_NOT_FOUND`), не меньше 20 событий               |
+| `EventProcessingLatencyHigh` | warning            | p95 > 1 с (не меньше 20 событий) или p99 > 2.5 с (не меньше 100) 5 мин                            |
 | `DatabaseDeadlocksDetected`  | warning            | Новые deadlocks за 5 мин                                                                          |
 | `DatabasePoolExhausted`      | critical           | Пул (`events` или `api`) заполнен и есть ожидающие запросы 1 мин                                  |
-| `HighApiErrorRate`           | warning / critical | Больше 1% / 5% ответов 5xx 5 мин                                                                  |
-| `HighApiLatency`             | warning            | p95 ответа API > 500 мс 5 мин                                                                     |
+| `HighApiErrorRate`           | warning / critical | Больше 1% / 5% ответов 5xx 5 мин, не меньше 100 запросов                                          |
+| `HighApiLatency`             | warning            | p95 ответа API > 500 мс 5 мин, не меньше 20 запросов                                              |
 | `DiskSpaceLow`               | warning / critical | Свободного места меньше 3× / 1.5× `disk_free_limit` RabbitMQ                                      |
+
+Мета-алерты — о самом мониторинге: сломанный путь уведомлений иначе выглядел бы как тишина.
+
+| Алерт                              | Severity | Условие                                                                               |
+| ---------------------------------- | -------- | ------------------------------------------------------------------------------------- |
+| `Watchdog`                         | none     | Срабатывает всегда: сердцебиение пути Prometheus → Alertmanager → получатель          |
+| `MonitoringTargetDown`             | warning  | Prometheus не может собрать метрики себя или Alertmanager 5 мин                       |
+| `PrometheusRuleEvaluationFailures` | critical | Правила группы не вычисляются: их алерты не сработают                                 |
+| `PrometheusRuleEvaluationsMissed`  | warning  | Группа правил не успевает за интервалом вычисления и пропускает вычисления            |
+| `PrometheusNotificationsFailing`   | critical | Больше 1% алертов не доходят от Prometheus до Alertmanager 10 мин                     |
+| `AlertmanagerNotificationsFailing` | critical | Больше 1% уведомлений интеграции (`integration`) не доставлены 5 мин                  |
+| `MonitoringConfigReloadFailed`     | warning  | Prometheus или Alertmanager не применил новую конфигурацию и работает со старой 5 мин |
 
 Alertmanager группирует уведомления по `alertname`, `severity`, `service`, подавляет
 вторичные алерты при отказе приложения, PostgreSQL или RabbitMQ и warning при critical того
-же алерта. При отказе PostgreSQL подавляется и `ConsumerUnavailable`: consumers на это время
-сами встают на паузу. `DLQNotEmpty` (info) показывается только в интерфейсе Alertmanager.
+же алерта о том же объекте: метки `job`, `instance`, `vhost`, `queue`, `event_type`, `pool`
+должны совпадать, поэтому critical по `bet.settled` не глушит warning по `bet.rollback`.
+При отказе PostgreSQL подавляется и `ConsumerUnavailable`: consumers на это время сами
+встают на паузу. `DLQNotEmpty` (info) показывается только в интерфейсе Alertmanager.
 Демонстрационный получатель пишет уведомления в лог: `docker compose logs -f alert-receiver`.
 Адрес получателя задаётся `ALERT_WEBHOOK_URL`.
+
+`Watchdog` уходит отдельным маршрутом раз в минуту на `ALERT_HEARTBEAT_URL`. Получатель
+работает как dead man's switch: если сердцебиения нет дольше
+`ALERT_HEARTBEAT_TIMEOUT_SECONDS` (5 минут), он пишет в лог ошибку
+`Alerting pipeline heartbeat lost`, когда сердцебиение вернётся — `... restored`; состояние —
+`GET /heartbeat` внутри сети Docker. Так видно отказ, о котором мониторинг сам сообщить не
+может: остановлен Prometheus или Alertmanager. В production `ALERT_HEARTBEAT_URL` указывает
+на внешний сервис того же назначения.
 
 ## 16. Known Limitations
 
 - **Стоимость запроса позиции.** Запрос §10.4 считает игроков выше текущего: для лидеров
-  он идёт по индексу (0.1–0.3 мс), для середины и конца рейтинга на 100 000 игроков — Seq Scan
-  около 30 мс (замеры — DEC-025). При росте рейтинга на порядки нужен предрасчёт рангов.
-- **Inbox растёт без ограничений.** `processed_events` хранит каждое событие; очистки по
-  сроку нет. Её можно добавить, если источник гарантирует, что старые события не
-  доставляются повторно.
+  он идёт по индексу (0.1–0.5 мс при любом размере), для середины и конца рейтинга — Seq Scan
+  всей таблицы, время растёт линейно: около 20 мс на 100 000 игроков, 75–85 мс на 1 млн,
+  150–180 мс на 2 млн. Топ-100 — 0.1 мс при любом размере. На стенде с 4 vCPU API выдерживает
+  на случайных игроках 148 запросов в секунду при 100 000 игроков, 20 — при 1 млн (p95 около
+  1 с), 9 — при 2 млн. Замеры и путь масштабирования (реплики, кэш позиции, предрасчёт рангов,
+  агрегаты по диапазонам очков) — DEC-025.
+- **Inbox растёт без ограничений.** `processed_events` хранит каждое событие, как и журнал
+  `score_ledger`, — по строке на событие. Очистить inbox отдельно от журнала нельзя: каждая
+  запись журнала ссылается на своё событие (`score_ledger_event_id_fkey`,
+  `ON DELETE RESTRICT`), и PostgreSQL не удалит такую строку. Очистка по сроку потребует
+  выбора для журнала: переносить старые записи журнала и inbox в архив вместе (в рабочей БД
+  журнал перестанет быть полным) или убрать внешний ключ. Без ключа повтор старого события
+  счёт не изменит — его остановит машина состояний ставки (`STALE_EVENT_VERSION`), — но
+  событие уйдёт в DLQ как конфликт, а не подтвердится как дубликат. После переноса в архив
+  повтор и вовсе применился бы заново. Поэтому оба варианта допустимы, только если источник
+  гарантирует, что старые события не доставляются повторно.
 - **Окно ожидания rollback ограничено.** Rollback, пришедший раньше settlement, ждёт
   `RABBITMQ_MAX_RETRIES × RABBITMQ_RETRY_DELAY_MS` (по умолчанию ~50 с), затем уходит в DLQ;
   вернуть его можно командой `npm run dlq:redrive -- --error-code BET_NOT_FOUND`. Таблицы
@@ -1295,8 +1400,12 @@ Alertmanager группирует уведомления по `alertname`, `seve
 - **Observability.** Трассировка ограничена передачей W3C `traceparent` и `traceId` в логах,
   OpenTelemetry не развёрнут; CPU и память контейнеров (в том числе PostgreSQL) не собираются;
   `DiskSpaceLow` считается по метрикам диска RabbitMQ (DEC-030, DEC-031).
-- **Покрытие `npm run test:cov`** считает только unit-тесты: инфраструктурный код
-  (репозитории, RabbitMQ, health) проверяется integration- и E2E-тестами, которые в отчёт
-  покрытия не входят.
+- **Покрытие считается отдельно для каждого набора**: `npm run test:cov` — unit-тесты
+  (`coverage/unit`), `npm run test:integration -- --coverage` и `npm run test:e2e -- --coverage`
+  — в `coverage/integration` и `coverage/e2e`; общий отчёт проект не собирает. Объединение
+  трёх `coverage-final.json` на момент сдачи: 98,4% строк и 88,1% ветвей;
+  `rabbitmq.service.ts` — 100% строк и 96,6% ветвей уже в unit-тестах.
 - **CI** (`.github/workflows/ci.yml`) рассчитан на репозиторий, корнем которого является этот
-  проект.
+  проект: GitHub читает workflow только из корневого `.github/workflows`. Если проект лежит в
+  подкаталоге, файл переносится в корень репозитория, а подкаталог указывается в переменной
+  `PROJECT_DIR` (DEC-035). Actions закреплены тегами мажорных версий, а не SHA коммитов.

@@ -21,8 +21,8 @@ export const LOG_DESTINATION = Symbol('LOG_DESTINATION');
 /**
  * Структурированные JSON-логи через Pino (§22.2):
  * timestamp (UTC, ISO), level (текстом), message, service, environment, context;
- * для HTTP — requestId, он же correlationId; для сообщений RabbitMQ поля
- * eventId/eventType/betId/playerId/correlationId добавляет consumer.
+ * для HTTP — req.id и correlationId (оба — значение X-Request-Id); для сообщений RabbitMQ
+ * поля eventId/eventType/betId/playerId/correlationId добавляет consumer.
  */
 @Module({})
 export class LoggerModule {

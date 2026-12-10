@@ -94,6 +94,10 @@
 - Схема — `prisma/schema.prisma`. Изменение схемы — только новой миграцией
   (`npm run prisma:migrate:dev -- --name <name>`); применённые миграции не редактируются.
 - CHECK-ограничения Prisma не описывает: добавляйте их SQL-кодом в файл миграции.
+- Приложение работает под ролью `tournament_app_access` с минимальными правами (DEC-042).
+  Новая таблица или новый вид запроса к таблице получает `GRANT` в той же миграции; журналу
+  и inbox — только `INSERT` (и `SELECT`, если он действительно нужен), никогда `UPDATE`
+  и `DELETE`. Сценарий добавляется в `test/integration/database-privileges.spec.ts`.
 - `src/infrastructure/database/generated` создаётся `prisma generate`; не редактируйте его
   и не добавляйте в Git.
 - Запросы, от которых зависят идемпотентность и конкурентность (`ON CONFLICT … RETURNING`,
@@ -114,8 +118,9 @@
   фиксируйте её отдельной транзакцией.
 - Порядок блокировок одинаков везде: `processed_events` → строка ставки (`SELECT … FOR UPDATE`)
   → строка счёта игрока. Новая операция должна соблюдать его.
-- Счёт игрока меняется только атомарным SQL (upsert для `CREDIT`, `UPDATE … WHERE total_score
-  > = amount RETURNING`для`DEBIT`). Никаких «прочитать — посчитать в Node.js — записать».
+- Счёт игрока меняется только атомарным SQL: для `CREDIT` — upsert с проверкой границы
+  `NUMERIC(20,6)` в `WHERE`, для `DEBIT` — `UPDATE … WHERE total_score >= amount RETURNING`.
+  Никаких «прочитать — посчитать в Node.js — записать».
 - `score_ledger` только дополняется: `UPDATE` и `DELETE` журнала запрещены. Отмена — новая
   запись `DEBIT`.
 - Уровень изоляции бизнес-транзакций — READ COMMITTED; SERIALIZABLE не включается без
@@ -160,7 +165,9 @@
   - временная — копия в retry exchange с `x-retry-attempt` и каноническим routing key типа
     события (`ROUTING_KEY_BY_QUEUE`, не `message.fields.routingKey`, DEC-038); оригинал
     подтверждается только после publisher confirm копии; попыток не больше
-    `RABBITMQ_MAX_RETRIES`;
+    `RABBITMQ_MAX_RETRIES`. Номер попытки читается только у сообщения, вернувшегося из
+    retry-очереди своего типа (`x-death` с причиной `expired`): заголовку продюсера не
+    доверяйте (DEC-007);
   - постоянная и бизнес-конфликт — `nack` без requeue → DLQ;
   - `DATABASE_UNAVAILABLE` — не ошибка события: пауза consumers
     (`ConsumptionGuard.pauseUntilDatabaseAvailable`) и возврат в очередь без расхода попытки
@@ -194,9 +201,12 @@
   а не задержками `sleep`.
 - Тесты работают только с инфраструктурой `*_test` (профиль `test` Docker Compose,
   `.env.test`) и никогда не трогают данные разработки.
+- Integration и E2E идут строго по одному файлу (`maxWorkers: 1` в конфигурациях Jest): не
+  передавайте `--maxWorkers` — такой запуск останавливается с ошибкой.
 - Не отключайте и не пропускайте тесты, чтобы получить зелёный результат.
-- Изменили правила алертов — обновите `docker/prometheus/alerts.test.yml` и
-  `docker/alertmanager/routes.test.sh`.
+- Изменили правила алертов — обновите `docker/prometheus/alerts.test.yml`,
+  `docker/alertmanager/routes.test.sh` и, если меняются метки или подавление,
+  `docker/alertmanager/inhibit.test.sh`.
 
 ## Команды
 
@@ -207,12 +217,14 @@ npm run format:check      # Prettier
 npm run typecheck         # TypeScript без сборки
 npm run build             # сборка в dist/
 npm test                  # unit-тесты
-docker compose --profile test up -d postgres-test rabbitmq-test
+docker compose --profile test up -d --wait postgres-test rabbitmq-test
 npm run test:integration  # integration-тесты
 npm run test:e2e          # E2E-тесты
 npm run test:alerts       # тесты правил алертов
 npm run test:alert-routing
+npm run test:alert-inhibition   # подавление warning при critical (Alertmanager)
 npm run check:monitoring  # promtool check config и amtool check-config
+npm audit --omit=dev --omit=optional --audit-level=moderate   # зависимости образа (DEC-043)
 npm run dlq:redrive -- --dry-run   # какие события вернулись бы из DLQ
 ```
 
@@ -227,3 +239,6 @@ npm run dlq:redrive -- --dry-run   # какие события вернулис�
 - Секреты, строки подключения и полные payload не попадают в логи, метрики, ответы API
   и тексты ошибок: используйте `describeError` для ошибок, не логируйте конфигурацию.
 - Health endpoints отдают только статусы, без адресов и текстов ошибок.
+- Порты Docker Compose публикуются только на `BIND_ADDRESS` (по умолчанию 127.0.0.1); новый
+  сервис с портом на хосте следует тому же правилу. Swagger в production включается только
+  явно (`SWAGGER_ENABLED`).
