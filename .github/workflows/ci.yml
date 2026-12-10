@@ -1,5 +1,10 @@
-# CI Tournament Betting Service (§16, этап 8). Рассчитан на репозиторий, корнем которого
-# является этот проект.
+# CI Tournament Betting Service (§16, этап 8).
+#
+# Рассчитан на репозиторий, корнем которого является этот проект: GitHub читает workflow только
+# из .github/workflows в корне репозитория. Если проект лежит в подкаталоге большого
+# репозитория, перенесите этот файл в его корневой .github/workflows и укажите подкаталог
+# в PROJECT_DIR: от него зависят рабочий каталог шагов, ключ кэша npm, контекст сборки образов
+# и путь к отчёту о покрытии.
 #
 #   quality         — форматирование, ESLint, typecheck, сборка, unit-тесты с покрытием;
 #   integration-e2e — integration- и E2E-тесты на PostgreSQL и RabbitMQ (service containers
@@ -23,18 +28,24 @@ concurrency:
 
 env:
   NODE_VERSION: 22.24.0
+  # Каталог проекта относительно корня репозитория.
+  PROJECT_DIR: .
 
 jobs:
   quality:
     name: Lint, typecheck, build, unit tests
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: ${{ env.PROJECT_DIR }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
+          cache-dependency-path: ${{ env.PROJECT_DIR }}/package-lock.json
       - run: npm ci
       - run: npm run format:check
       - run: npm run lint
@@ -45,13 +56,16 @@ jobs:
         if: always()
         with:
           name: unit-coverage
-          path: coverage/unit
+          path: ${{ env.PROJECT_DIR }}/coverage/unit
           if-no-files-found: ignore
 
   integration-e2e:
     name: Integration and E2E tests
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: ${{ env.PROJECT_DIR }}
     services:
       postgres:
         image: postgres:18.7-alpine3.25
@@ -87,6 +101,7 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
+          cache-dependency-path: ${{ env.PROJECT_DIR }}/package-lock.json
       - run: npm ci
       # Тесты сами применяют миграции к тестовой базе (test/support/global-setup.ts).
       - run: npm run test:integration
@@ -96,6 +111,9 @@ jobs:
     name: Monitoring configuration
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: ${{ env.PROJECT_DIR }}
     steps:
       - uses: actions/checkout@v5
       # Скрипты запускают promtool и amtool из образов docker-compose.yml; npm ci не нужен.
@@ -107,6 +125,9 @@ jobs:
     name: Docker images
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: ${{ env.PROJECT_DIR }}
     steps:
       - uses: actions/checkout@v5
       - run: docker build --target runtime -t tournament-betting:ci .
