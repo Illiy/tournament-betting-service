@@ -2,8 +2,8 @@ import {
   classifyDatabaseError,
   isRetryableTransactionError,
   sqlStateOf,
-} from '../../../src/infrastructure/database/database-errors';
-import { Prisma } from '../../../src/infrastructure/database/generated/prisma/client';
+} from '../../../apps/api/src/infrastructure/database/database-errors';
+import { Prisma } from '../../../apps/api/src/infrastructure/database/generated/prisma/client';
 
 /** Ошибка драйвера в том виде, в каком её возвращает Prisma 7 с @prisma/adapter-pg. */
 function adapterError(cause: Record<string, unknown>, code = 'P2010'): Error {

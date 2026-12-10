@@ -8,11 +8,11 @@ import tseslint from 'typescript-eslint';
 export default defineConfig(
   {
     ignores: [
-      'dist/**',
+      '**/dist/**',
       'coverage/**',
       'node_modules/**',
-      'src/infrastructure/database/generated/**',
-      'docker/**',
+      'apps/api/src/infrastructure/database/generated/**',
+      'infrastructure/**',
     ],
   },
   eslint.configs.recommended,

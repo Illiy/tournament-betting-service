@@ -1,8 +1,10 @@
-import { BadRequestException } from '@nestjs/common';
+import { ApiException } from '../../../apps/api/src/common/filters/api-exception';
+import { PlayerIdHeaderPipe } from '../../../apps/api/src/common/pipes/player-id-header.pipe';
 
-import { PlayerIdHeaderPipe } from '../../../src/common/pipes/player-id-header.pipe';
-
-/** §10.1: X-Player-Id обязателен и должен быть UUID. */
+/**
+ * §10.1, §23.10: X-Player-Id — не identity. Пайп проверяет только формат; обязательность и
+ * совпадение с JWT sub решает контроллер.
+ */
 describe('PlayerIdHeaderPipe', () => {
   const pipe = new PlayerIdHeaderPipe();
 
@@ -20,10 +22,8 @@ describe('PlayerIdHeaderPipe', () => {
     );
   });
 
-  it.each([undefined, ''])('requires the header (%p)', (value) => {
-    expect(() => pipe.transform(value)).toThrow(
-      new BadRequestException('X-Player-Id header is required'),
-    );
+  it.each([undefined, ''])('treats a missing header (%p) as absent', (value) => {
+    expect(pipe.transform(value)).toBeUndefined();
   });
 
   it.each([
@@ -36,9 +36,18 @@ describe('PlayerIdHeaderPipe', () => {
     // Nil и Max UUID (RFC 9562) — не идентификаторы игроков.
     '00000000-0000-0000-0000-000000000000',
     'ffffffff-ffff-ffff-ffff-ffffffffffff',
-  ])('rejects %p', (value) => {
-    expect(() => pipe.transform(value)).toThrow(
-      new BadRequestException('X-Player-Id header must be a UUID'),
-    );
+  ])('rejects %p with 400 VALIDATION_ERROR', (value) => {
+    let thrown: unknown;
+    try {
+      pipe.transform(value);
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(ApiException);
+    const exception = thrown as ApiException;
+    expect(exception.getStatus()).toBe(400);
+    expect(exception.code).toBe('VALIDATION_ERROR');
+    expect(exception.message).toBe('X-Player-Id header must be a UUID');
+    expect(exception.details).toEqual([{ field: 'X-Player-Id', reason: 'INVALID_UUID' }]);
   });
 });

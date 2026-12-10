@@ -1,6 +1,6 @@
-import { ErrorCode } from '../../../src/common/exceptions/error-codes';
-import type { TransactionClient } from '../../../src/infrastructure/database/transaction-runner.service';
-import { PlayerScoresRepository } from '../../../src/modules/bets/player-scores.repository';
+import { ErrorCode } from '../../../apps/api/src/common/exceptions/error-codes';
+import type { TransactionClient } from '../../../apps/api/src/infrastructure/database/transaction-runner.service';
+import { PlayerScoresRepository } from '../../../apps/api/src/modules/bets/player-scores.repository';
 
 /** Транзакция-заглушка: `$executeRaw` возвращает заданное число затронутых строк. */
 function transactionAffecting(rows: number): {

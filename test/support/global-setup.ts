@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 
-import { redactCredentials } from '../../src/common/utils/sanitize.util';
+import { redactCredentials } from '../../apps/api/src/common/utils/sanitize.util';
 import { assertTestInfrastructure, loadTestEnv, PROJECT_ROOT } from './test-env';
 
 /**

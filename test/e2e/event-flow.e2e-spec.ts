@@ -1,10 +1,12 @@
-import { ErrorCode } from '../../src/common/exceptions/error-codes';
-import { HEADERS } from '../../src/infrastructure/rabbitmq/rabbitmq.constants';
+import { ErrorCode } from '../../apps/api/src/common/exceptions/error-codes';
+import { HEADERS } from '../../apps/api/src/infrastructure/rabbitmq/rabbitmq.constants';
 import { BrokerProbe } from '../support/broker';
 import { findBet, ledgerEntries, resetDatabase } from '../support/database';
 import { createE2eApp, type E2eApp } from '../support/e2e';
-import { settledEvent, rollbackEvent, uuid } from '../support/events';
+import { registerPlayersOf, rollbackEvent, settledEvent } from '../support/events';
+import { accessTokenFor } from '../support/iam';
 import { metricValue } from '../support/metrics';
+import { createTestUser } from '../support/players';
 import { eventually } from '../support/wait';
 
 /**
@@ -31,8 +33,9 @@ describe('Event flow through RabbitMQ to the Leaderboard API', () => {
     await resetDatabase(e2e.prisma);
   });
 
+  /** Метрики обработки событий — у Worker-а. */
   async function metric(name: string, labels: Record<string, string>): Promise<number> {
-    return metricValue(await e2e.metrics(), name, labels) ?? 0;
+    return metricValue(await e2e.workerMetrics(), name, labels) ?? 0;
   }
 
   /** Ждёт, пока счётчик вырастет на `delta` относительно значения до действия. */
@@ -52,14 +55,16 @@ describe('Event flow through RabbitMQ to the Leaderboard API', () => {
 
   describe('settlement', () => {
     it('awards 1 point per 1 USD and shows it in the API', async () => {
+      const playerId = await createTestUser(e2e.prisma);
       const event = await e2e.producer.publishSettled({
+        playerId,
         currency: 'USD',
         stake: '50.00',
         winAmount: '120.50',
       });
 
       await e2e.waitForScore(event.playerId, '120.500000');
-      await expect(e2e.leaderboard(event.playerId)).resolves.toEqual({
+      await expect(e2e.leaderboard(accessTokenFor(e2e.api, playerId))).resolves.toEqual({
         top: [{ rank: 1, playerId: event.playerId, score: '120.500000' }],
         currentPlayer: { playerId: event.playerId, rank: 1, score: '120.500000' },
       });
@@ -69,7 +74,13 @@ describe('Event flow through RabbitMQ to the Leaderboard API', () => {
       ['EUR', '100.00', '1.0800000000', '108.000000'],
       ['THB', '1000.00', '0.0310000000', '31.000000'],
     ])('applies the configured %s rate', async (currency, winAmount, rate, score) => {
-      const event = await e2e.producer.publishSettled({ currency, stake: '10.00', winAmount });
+      const playerId = await createTestUser(e2e.prisma);
+      const event = await e2e.producer.publishSettled({
+        playerId,
+        currency,
+        stake: '10.00',
+        winAmount,
+      });
 
       await e2e.waitForScore(event.playerId, score);
       await expect(findBet(e2e.prisma, event.betId)).resolves.toMatchObject({
@@ -83,6 +94,7 @@ describe('Event flow through RabbitMQ to the Leaderboard API', () => {
       const labels = { event_type: 'bet.settled' };
       const duplicatesBefore = await metric('bet_events_duplicate_total', labels);
       const event = settledEvent({ winAmount: '25.50' });
+      await registerPlayersOf(e2e.prisma, event);
 
       await e2e.producer.publish(event);
       await e2e.producer.publish(event);
@@ -94,6 +106,7 @@ describe('Event flow through RabbitMQ to the Leaderboard API', () => {
 
     it('treats a different eventId for a settled bet as a conflict without a second award', async () => {
       const first = await e2e.producer.publishSettled({
+        playerId: await createTestUser(e2e.prisma),
         currency: 'USD',
         stake: '10.00',
         winAmount: '25.50',
@@ -103,7 +116,7 @@ describe('Event flow through RabbitMQ to the Leaderboard API', () => {
       const second = await e2e.producer.publishSettled({
         betId: first.betId,
         playerId: first.playerId,
-        eventVersion: 2,
+        betVersion: 2,
         currency: 'USD',
         stake: '10.00',
         winAmount: '99.00',
@@ -111,6 +124,7 @@ describe('Event flow through RabbitMQ to the Leaderboard API', () => {
 
       const [letter] = await broker.takeDeadLetters(1);
       expect(letter?.messageId).toBe(second.eventId);
+      expect(letter?.headers['x-error-category']).toBe('BUSINESS_CONFLICT');
       expect(await e2e.scoreOf(first.playerId)).toBe('25.500000');
       expect(
         await metric('bet_events_failed_total', {
@@ -127,6 +141,7 @@ describe('Event flow through RabbitMQ to the Leaderboard API', () => {
         playerId: event.playerId,
         winAmount: '70.00',
       });
+      await registerPlayersOf(e2e.prisma, event);
 
       await Promise.all([
         e2e.producer.publish(event),
@@ -134,8 +149,10 @@ describe('Event flow through RabbitMQ to the Leaderboard API', () => {
         e2e.producer.publish(competitor),
       ]);
 
-      // Один settlement применён, повтор того же eventId — дубликат, другой eventId — конфликт.
+      // Один settlement применён, повтор того же eventId — дубликат, другой eventId с той же
+      // версией — конфликт версий (BET_VERSION_CONFLICT), и он уходит в DLQ.
       const [letter] = await broker.takeDeadLetters(1);
+      expect(letter?.headers['x-error-code']).toBe(ErrorCode.BET_VERSION_CONFLICT);
       const score = await e2e.scoreOf(event.playerId);
       const bet = await findBet(e2e.prisma, event.betId);
       expect(score).toBe(bet?.scoreAwarded);
@@ -145,7 +162,7 @@ describe('Event flow through RabbitMQ to the Leaderboard API', () => {
     });
 
     it('adds up two different wins of one player', async () => {
-      const playerId = uuid();
+      const playerId = await createTestUser(e2e.prisma);
       await e2e.producer.publishSettled({
         playerId,
         currency: 'USD',
@@ -160,7 +177,7 @@ describe('Event flow through RabbitMQ to the Leaderboard API', () => {
 
   describe('rollback', () => {
     it('debits the original award and the API shows the new score', async () => {
-      const playerId = uuid();
+      const playerId = await createTestUser(e2e.prisma);
       const kept = await e2e.producer.publishSettled({
         playerId,
         currency: 'USD',
@@ -187,6 +204,7 @@ describe('Event flow through RabbitMQ to the Leaderboard API', () => {
     it('does not debit a repeated rollback eventId twice', async () => {
       const labels = { event_type: 'bet.rollback' };
       const settled = await e2e.producer.publishSettled({
+        playerId: await createTestUser(e2e.prisma),
         currency: 'USD',
         stake: '1',
         winAmount: '30.00',
@@ -205,6 +223,7 @@ describe('Event flow through RabbitMQ to the Leaderboard API', () => {
 
     it('does not debit a rollback with a new eventId twice and sends the conflict to the DLQ', async () => {
       const settled = await e2e.producer.publishSettled({
+        playerId: await createTestUser(e2e.prisma),
         currency: 'USD',
         stake: '1',
         winAmount: '30.00',
@@ -216,7 +235,7 @@ describe('Event flow through RabbitMQ to the Leaderboard API', () => {
       const repeated = await e2e.producer.publishRollback({
         betId: settled.betId,
         playerId: settled.playerId,
-        eventVersion: 3,
+        betVersion: 3,
       });
 
       const [letter] = await broker.takeDeadLetters(1);
@@ -229,6 +248,7 @@ describe('Event flow through RabbitMQ to the Leaderboard API', () => {
       const labels = { event_type: 'bet.rollback', error_code: ErrorCode.BET_NOT_FOUND };
       const retriesBefore = await metric('bet_event_retry_total', labels);
       const settled = settledEvent({ winAmount: '45.00' });
+      await registerPlayersOf(e2e.prisma, settled);
 
       await e2e.producer.publish(rollbackEvent(settled));
       await waitForIncrease('bet_event_retry_total', labels, retriesBefore);
@@ -240,18 +260,24 @@ describe('Event flow through RabbitMQ to the Leaderboard API', () => {
         });
       });
       await e2e.waitForScore(settled.playerId, '0.000000');
-      expect(await broker.depth('bet.events.dlq')).toBe(0);
+      expect(await broker.deadLetterDepth()).toBe(0);
     });
 
     it('parks a rollback of a bet that never settles in the DLQ after the limited retries', async () => {
-      const rollback = await e2e.producer.publishRollback({ betId: uuid(), playerId: uuid() });
+      const rollback = await e2e.producer.publishRollback({
+        betId: settledEvent().betId,
+        playerId: await createTestUser(e2e.prisma),
+      });
 
-      // RABBITMQ_MAX_RETRIES=3, RABBITMQ_RETRY_DELAY_MS=500 в .env.test.
+      // RABBITMQ_RETRY_DELAYS_MS=300,600,900 в .env.test: три повтора, затем DLQ.
       const [letter] = await broker.takeDeadLetters(1, 20_000);
 
       expect(letter?.messageId).toBe(rollback.eventId);
+      expect(letter?.queue).toBe('bet.rollback.dlq');
       expect(letter?.headers[HEADERS.retryAttempt]).toBe(3);
       expect(letter?.headers[HEADERS.lastErrorCode]).toBe(ErrorCode.BET_NOT_FOUND);
+      expect(letter?.headers[HEADERS.errorCode]).toBe(ErrorCode.BET_NOT_FOUND);
+      expect(letter?.headers[HEADERS.errorCategory]).toBe('RETRYABLE');
       expect(JSON.parse(letter?.body ?? '{}')).toEqual(rollback);
     });
   });
@@ -274,7 +300,7 @@ describe('Event flow through RabbitMQ to the Leaderboard API', () => {
       ['too many fraction digits', '1.123456789'],
     ])('rejects %s to the DLQ', async (_case, winAmount) => {
       const event = { ...settledEvent(), winAmount };
-      await e2e.producer.publishRaw('bet.settled', event, { messageId: event.eventId });
+      await e2e.producer.publishRaw('bet.settled', event, { eventId: event.eventId });
 
       const [letter] = await broker.takeDeadLetters(1);
 

@@ -1,8 +1,10 @@
-import type { TransactionClient } from '../../src/infrastructure/database/transaction-runner.service';
-import { sqlStateOf } from '../../src/infrastructure/database/database-errors';
-import { countRows, resetDatabase } from '../support/database';
+import type { TransactionClient } from '../../apps/api/src/infrastructure/database/transaction-runner.service';
+import { sqlStateOf } from '../../apps/api/src/infrastructure/database/database-errors';
+import { ApiException } from '../../apps/api/src/common/filters/api-exception';
+import { countRows, playerScore, resetDatabase } from '../support/database';
 import { rollbackEvent, settledEvent, uuid } from '../support/events';
 import { metricValue } from '../support/metrics';
+import { createTestUser } from '../support/players';
 import {
   createIntegrationContext,
   failureOf,
@@ -10,8 +12,8 @@ import {
 } from '../support/integration';
 
 /**
- * §10, §12.4: топ-100, позиция игрока, tie-break по UUID и согласованный снимок
- * обеих частей ответа — на реальном PostgreSQL.
+ * §10, §12.4, §30: топ-100, позиция игрока, tie-break по UUID, согласованный снимок обеих
+ * частей ответа; в рейтинге все игроки (PLAYER), включая игроков с 0 очков, и только они.
  */
 describe('Leaderboard on PostgreSQL', () => {
   let ctx: IntegrationContext;
@@ -28,11 +30,13 @@ describe('Leaderboard on PostgreSQL', () => {
     await resetDatabase(ctx.prisma);
   });
 
-  /** Создаёт по одному игроку на каждую сумму выигрыша в USD (= очки). */
+  /** Регистрирует по игроку на каждую сумму выигрыша в USD (= очки) и начисляет её. */
   async function seedPlayers(scores: string[]): Promise<string[]> {
-    const events = scores.map((winAmount) => settledEvent({ winAmount }));
+    const events = scores.map((winAmount) => settledEvent({ playerId: uuid(), winAmount }));
     for (let i = 0; i < events.length; i += 10) {
-      await Promise.all(events.slice(i, i + 10).map((event) => ctx.settled.handle(event)));
+      const chunk = events.slice(i, i + 10);
+      await Promise.all(chunk.map((event) => createTestUser(ctx.prisma, { id: event.playerId })));
+      await Promise.all(chunk.map((event) => ctx.settled.handle(event)));
     }
     return events.map((event) => event.playerId);
   }
@@ -40,20 +44,99 @@ describe('Leaderboard on PostgreSQL', () => {
   /** Порядок PostgreSQL для uuid — побайтовый, он совпадает со строковым порядком в нижнем регистре. */
   const byUuid = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 
-  it('returns an empty top and currentPlayer: null when there are no scores', async () => {
+  it('returns an empty top and currentPlayer: null for an unknown user', async () => {
     await expect(ctx.leaderboard.getLeaderboard(uuid())).resolves.toEqual({
       top: [],
       currentPlayer: null,
     });
   });
 
-  it('returns currentPlayer: null for a player without points', async () => {
-    const [someone] = await seedPlayers(['10.00']);
+  it('shows a newly registered player without bets with score 0 and a rank', async () => {
+    const [leader] = await seedPlayers(['10.00']);
+    const newcomer = await createTestUser(ctx.prisma);
 
-    await expect(ctx.leaderboard.getLeaderboard(uuid())).resolves.toEqual({
-      top: [{ rank: 1, playerId: someone, score: '10.000000' }],
+    await expect(ctx.leaderboard.getLeaderboard(newcomer)).resolves.toEqual({
+      top: [
+        { rank: 1, playerId: leader, score: '10.000000' },
+        { rank: 2, playerId: newcomer, score: '0.000000' },
+      ],
+      currentPlayer: { playerId: newcomer, rank: 2, score: '0.000000' },
+    });
+  });
+
+  it('ranks a player whose only bet was lost (winAmount 0) with score 0', async () => {
+    const [leader] = await seedPlayers(['5.00']);
+    const loser = await createTestUser(ctx.prisma);
+    await ctx.settled.handle(settledEvent({ playerId: loser, stake: '50.00', winAmount: '0' }));
+
+    const response = await ctx.leaderboard.getLeaderboard(loser);
+
+    expect(await playerScore(ctx.prisma, loser)).toBe('0.000000');
+    expect(response.top).toEqual([
+      { rank: 1, playerId: leader, score: '5.000000' },
+      { rank: 2, playerId: loser, score: '0.000000' },
+    ]);
+    expect(response.currentPlayer).toEqual({ playerId: loser, rank: 2, score: '0.000000' });
+  });
+
+  it('keeps a player whose only bet was rolled back in the ranking with score 0', async () => {
+    const [ahead] = await seedPlayers(['1.00']);
+    const player = await createTestUser(ctx.prisma);
+    const settled = settledEvent({ playerId: player, winAmount: '25.50' });
+    await ctx.settled.handle(settled);
+    await ctx.rollback.handle(rollbackEvent(settled));
+
+    // Запись в player_scores остаётся (§6.3): игрок не «без записи», его счёт 0.
+    const response = await ctx.leaderboard.getLeaderboard(player);
+
+    expect(await playerScore(ctx.prisma, player)).toBe('0.000000');
+    expect(response.top).toEqual([
+      { rank: 1, playerId: ahead, score: '1.000000' },
+      { rank: 2, playerId: player, score: '0.000000' },
+    ]);
+    expect(response.currentPlayer).toEqual({ playerId: player, rank: 2, score: '0.000000' });
+  });
+
+  it('keeps administrators out of the ranking and gives them currentPlayer: null', async () => {
+    const [player] = await seedPlayers(['3.00']);
+    const admin = await createTestUser(ctx.prisma, { role: 'ADMIN' });
+    // Даже ошибочная строка рейтинга администратора не попадает ни в топ, ни в позиции игроков.
+    await ctx.prisma.$executeRaw`
+      INSERT INTO player_scores (player_id, total_score, updated_at)
+      VALUES (${admin}::uuid, 1000, NOW())
+    `;
+
+    await expect(ctx.leaderboard.getLeaderboard(admin)).resolves.toEqual({
+      top: [{ rank: 1, playerId: player, score: '3.000000' }],
       currentPlayer: null,
     });
+    await expect(ctx.leaderboard.getLeaderboard(player as string)).resolves.toMatchObject({
+      currentPlayer: { playerId: player, rank: 1, score: '3.000000' },
+    });
+  });
+
+  it('keeps a blocked player in the ranking', async () => {
+    const blocked = await createTestUser(ctx.prisma, { status: 'BLOCKED' });
+
+    await expect(ctx.leaderboard.getLeaderboard(blocked)).resolves.toEqual({
+      top: [{ rank: 1, playerId: blocked, score: '0.000000' }],
+      currentPlayer: { playerId: blocked, rank: 1, score: '0.000000' },
+    });
+  });
+
+  it('fails with DATA_INTEGRITY_ERROR for a player without a score row', async () => {
+    const player = await createTestUser(ctx.prisma);
+    await ctx.prisma.$executeRaw`DELETE FROM player_scores WHERE player_id = ${player}::uuid`;
+    ctx.logs.clear();
+
+    const error = await failureOf(ctx.leaderboard.getLeaderboard(player));
+
+    expect(error).toBeInstanceOf(ApiException);
+    expect((error as ApiException).getStatus()).toBe(500);
+    expect((error as ApiException).code).toBe('DATA_INTEGRITY_ERROR');
+    expect(ctx.logs.withMessage('Player has no player_scores row')).toEqual([
+      expect.objectContaining({ level: 'error', playerId: player }),
+    ]);
   });
 
   it('returns only the first 100 of more than 100 players', async () => {
@@ -126,26 +209,6 @@ describe('Leaderboard on PostgreSQL', () => {
     });
   });
 
-  it('keeps a player whose only bet was rolled back in the ranking with score 0', async () => {
-    const [ahead] = await seedPlayers(['1.00']);
-    const settled = settledEvent({ winAmount: '25.50' });
-    await ctx.settled.handle(settled);
-    await ctx.rollback.handle(rollbackEvent(settled));
-
-    // Запись в player_scores остаётся (§6.3): игрок не «без записи», его счёт 0.
-    const response = await ctx.leaderboard.getLeaderboard(settled.playerId);
-
-    expect(response.top).toEqual([
-      { rank: 1, playerId: ahead, score: '1.000000' },
-      { rank: 2, playerId: settled.playerId, score: '0.000000' },
-    ]);
-    expect(response.currentPlayer).toEqual({
-      playerId: settled.playerId,
-      rank: 2,
-      score: '0.000000',
-    });
-  });
-
   describe('snapshot', () => {
     const countScores = async (tx: TransactionClient): Promise<number> => {
       const rows = await tx.$queryRaw<Array<{ count: number }>>`
@@ -159,8 +222,8 @@ describe('Leaderboard on PostgreSQL', () => {
 
       const counts = await ctx.transactions.readSnapshot('test.snapshot', async (tx) => {
         const before = await countScores(tx);
-        // Другая транзакция фиксирует начисление между двумя запросами снимка.
-        await ctx.settled.handle(settledEvent());
+        // Другая транзакция фиксирует регистрацию игрока между двумя запросами снимка.
+        await createTestUser(ctx.prisma);
         const after = await countScores(tx);
         return [before, after];
       });
@@ -173,13 +236,11 @@ describe('Leaderboard on PostgreSQL', () => {
       const error = await failureOf(
         ctx.transactions.readSnapshot(
           'test.readonly',
-          (tx) =>
-            tx.$executeRaw`INSERT INTO processed_events (event_id, event_type) VALUES (${uuid()}::uuid, 'bet.settled')`,
+          (tx) => tx.$executeRaw`UPDATE player_scores SET total_score = total_score + 1`,
         ),
       );
 
       expect(sqlStateOf(error)).toBe('25006'); // read_only_sql_transaction
-      expect(await countRows(ctx.prisma, 'processed_events')).toBe(0);
     });
 
     it('is the transaction the leaderboard uses', async () => {

@@ -10,7 +10,7 @@ if (!process.env.DATABASE_URL && existsSync('.env')) {
 export default defineConfig({
   schema: 'prisma/schema.prisma',
   migrations: {
-    path: 'src/infrastructure/database/migrations',
+    path: 'prisma/migrations',
   },
   datasource: {
     url: process.env.DATABASE_URL ?? '',

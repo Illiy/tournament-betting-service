@@ -1,7 +1,7 @@
 import { Client } from 'pg';
 
-import { classifyDatabaseError } from '../../src/infrastructure/database/database-errors';
-import type { TransactionClient } from '../../src/infrastructure/database/transaction-runner.service';
+import { classifyDatabaseError } from '../../apps/api/src/infrastructure/database/database-errors';
+import type { TransactionClient } from '../../apps/api/src/infrastructure/database/transaction-runner.service';
 import { failureOf, type IntegrationContext, withIntegrationContext } from '../support/integration';
 import { hostAndPort, TcpProxy, viaProxy } from '../support/tcp-proxy';
 import { eventually } from '../support/wait';

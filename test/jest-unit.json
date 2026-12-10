@@ -26,9 +26,10 @@
   "transformIgnorePatterns": ["/node_modules/(?!promise-breaker/)"],
   "setupFiles": ["reflect-metadata"],
   "collectCoverageFrom": [
-    "src/**/*.ts",
-    "!src/infrastructure/database/generated/**",
-    "!src/main.ts"
+    "apps/*/src/**/*.ts",
+    "packages/*/src/**/*.ts",
+    "!apps/api/src/infrastructure/database/generated/**",
+    "!apps/*/src/main.ts"
   ],
   "coverageDirectory": "<rootDir>/coverage/unit"
 }

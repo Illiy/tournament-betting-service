@@ -3,19 +3,21 @@ import { EventEmitter } from 'node:events';
 import type { ConsumeMessage } from 'amqplib';
 import type { PinoLogger } from 'nestjs-pino';
 
-import { MetricsService } from '../../../src/infrastructure/metrics/metrics.service';
+import { MetricsService } from '../../../apps/api/src/infrastructure/metrics/metrics.service';
 import {
-  BET_EVENTS_DEAD_LETTER_QUEUE,
+  BET_DEAD_LETTER_EXCHANGE,
   BET_EVENTS_EXCHANGE,
-  BET_EVENTS_RETRY_EXCHANGE,
+  BET_EVENTS_QUEUE,
+  BET_RETRY_EXCHANGE,
+  DEAD_LETTER_QUEUES,
   HEADERS,
-  QUEUES,
-} from '../../../src/infrastructure/rabbitmq/rabbitmq.constants';
+  retryQueueName,
+} from '../../../apps/api/src/infrastructure/rabbitmq/rabbitmq.constants';
 import {
   type MessageControls,
   RabbitMQService,
   UnroutableMessageError,
-} from '../../../src/infrastructure/rabbitmq/rabbitmq.service';
+} from '../../../apps/api/src/infrastructure/rabbitmq/rabbitmq.service';
 import { metricValue } from '../../support/metrics';
 import { unitConfig } from '../../support/unit';
 
@@ -275,6 +277,19 @@ describe('RabbitMQService', () => {
       await expect(service.checkPublisher(1_000)).resolves.toBeUndefined();
     });
 
+    // Публикация в retry-очереди требует, чтобы они существовали: их объявляет и канал публикации.
+    it('declares the topology with the configured retry delays on the publisher channel', () => {
+      const queues = publisher().channel.assertQueue.mock.calls.map(([queue]) => queue as string);
+      expect(queues).toEqual([
+        BET_EVENTS_QUEUE,
+        retryQueueName(300),
+        retryQueueName(600),
+        retryQueueName(900),
+        DEAD_LETTER_QUEUES.settled,
+        DEAD_LETTER_QUEUES.rollback,
+      ]);
+    });
+
     it('counts publisher channel errors', async () => {
       publisher().emit('error', new Error('Channel closed by server: 406 (PRECONDITION-FAILED)'));
 
@@ -314,7 +329,7 @@ describe('RabbitMQService', () => {
       await expect(fresh.publishEvent('bet.settled', Buffer.from('{}'), {})).rejects.toThrow(
         'RabbitMQ publisher is not initialised',
       );
-      await expect(fresh.consume(QUEUES.settled, jest.fn())).rejects.toThrow(
+      await expect(fresh.consume(BET_EVENTS_QUEUE, jest.fn())).rejects.toThrow(
         'RabbitMQ connection is not initialised',
       );
       await expect(fresh.waitForConnection(1_000)).rejects.toThrow(
@@ -374,46 +389,104 @@ describe('RabbitMQService', () => {
       expect(await metric('rabbitmq_errors_total', { kind: 'publish_failed' })).toBe(1);
     });
 
-    it('publishes the retry copy with the given routing key and without broker headers', async () => {
-      const original = message({
-        [HEADERS.traceparent]: 'trace',
-        [HEADERS.retryAttempt]: 1,
-        [HEADERS.publishId]: 'old-publish',
-        'x-death': [{ queue: QUEUES.settledRetry, reason: 'expired' }],
-        'x-first-death-queue': QUEUES.settledRetry,
-        'x-last-death-queue': QUEUES.settledRetry,
-      });
-
-      await service.publishRetry(original, {
-        routingKey: 'bet.settled',
-        attempt: 2,
-        delayMs: 500,
-        errorCode: 'BET_NOT_FOUND',
-      });
-
-      const [exchange, routingKey, content, options] = publisher().publish.mock.calls[0] as [
+    /** Аргументы публикации с номером index: exchange, routing key, тело и свойства. */
+    function published(index = 0): {
+      exchange: string;
+      routingKey: string;
+      content: Buffer;
+      options: Record<string, unknown> & { headers: Record<string, unknown> };
+    } {
+      const call = publisher().publish.mock.calls[index];
+      if (!call) {
+        throw new Error(`No publication ${index}`);
+      }
+      const [exchange, routingKey, content, options] = call as [
         string,
         string,
         Buffer,
-        { headers: Record<string, unknown>; expiration: string; messageId: string },
+        Record<string, unknown> & { headers: Record<string, unknown> },
       ];
+      return { exchange, routingKey, content, options };
+    }
+
+    /** Сообщение, пришедшее в bet.events.queue из retry-очереди: с заголовками брокера. */
+    function retriedMessage(): ConsumeMessage {
+      return message({
+        [HEADERS.traceparent]: 'trace',
+        [HEADERS.retryAttempt]: 1,
+        [HEADERS.lastErrorCode]: 'BET_NOT_FOUND',
+        [HEADERS.lastErrorAt]: '2026-12-10T09:59:59.000Z',
+        [HEADERS.originalRoutingKey]: 'bet.settled',
+        [HEADERS.publishId]: 'old-publish',
+        [HEADERS.cc]: ['bet.settled'],
+        BCC: ['bet.rollback'],
+        'x-death': [{ queue: retryQueueName(300), reason: 'expired', count: 1 }],
+        'x-first-death-exchange': BET_RETRY_EXCHANGE,
+        'x-first-death-queue': retryQueueName(300),
+        'x-first-death-reason': 'expired',
+        'x-last-death-exchange': BET_RETRY_EXCHANGE,
+        'x-last-death-queue': retryQueueName(300),
+        'x-last-death-reason': 'expired',
+      });
+    }
+
+    // §29.1: копия уходит в retry-очередь своей задержки; TTL задаёт очередь, а не сообщение.
+    it('publishes the retry copy to the queue of its delay with the event key in CC', async () => {
+      jest.useFakeTimers({ now: Date.parse('2026-12-10T10:00:00.000Z') });
+      const original = retriedMessage();
+
+      await service.publishRetry(original, {
+        eventRoutingKey: 'bet.settled',
+        attempt: 2,
+        delayMs: 600,
+        errorCode: 'BET_VERSION_GAP',
+      });
+
+      const { exchange, routingKey, content, options } = published();
       expect([exchange, routingKey, content]).toEqual([
-        BET_EVENTS_RETRY_EXCHANGE,
-        'bet.settled',
+        BET_RETRY_EXCHANGE,
+        'retry.600ms',
         original.content,
       ]);
       expect(options).toMatchObject({
-        expiration: '500',
+        mandatory: true,
+        persistent: true,
         messageId: 'message-1',
         correlationId: 'chain-1',
+        contentType: 'application/json',
         timestamp: 1_796_896_801,
       });
+      expect(options).not.toHaveProperty('expiration');
+      // Заголовки брокера (x-death и др.), старый publishId и BCC не переносятся; CC — только ключ
+      // типа события: по истечении TTL копия вернётся в bet.events.queue и только туда.
       expect(options.headers).toEqual({
         [HEADERS.traceparent]: 'trace',
         [HEADERS.retryAttempt]: 2,
-        [HEADERS.lastErrorCode]: 'BET_NOT_FOUND',
+        [HEADERS.lastErrorCode]: 'BET_VERSION_GAP',
+        [HEADERS.lastErrorAt]: '2026-12-10T10:00:00.000Z',
+        [HEADERS.originalRoutingKey]: 'bet.settled',
+        [HEADERS.cc]: ['bet.settled'],
         [HEADERS.publishId]: expect.not.stringMatching(/^old-publish$/),
       });
+    });
+
+    it.each([
+      [300, 'retry.300ms'],
+      [5_000, 'retry.5s'],
+      [30_000, 'retry.30s'],
+      [120_000, 'retry.2m'],
+    ])('routes a retry delayed by %p ms with the key %s', async (delayMs, expected) => {
+      await service.publishRetry(message(), {
+        eventRoutingKey: 'bet.rollback',
+        attempt: 1,
+        delayMs,
+        errorCode: 'BET_NOT_FOUND',
+      });
+
+      const { routingKey, options } = published();
+      expect(routingKey).toBe(expected);
+      expect(options.headers[HEADERS.cc]).toEqual(['bet.rollback']);
+      expect(options.headers[HEADERS.originalRoutingKey]).toBe('bet.rollback');
     });
 
     // Сторонний producer мог опубликовать событие вовсе без заголовков.
@@ -422,23 +495,133 @@ describe('RabbitMQService', () => {
       delete (original.properties as { headers?: unknown }).headers;
 
       await service.publishRetry(original, {
-        routingKey: 'bet.settled',
+        eventRoutingKey: 'bet.settled',
         attempt: 1,
-        delayMs: 500,
+        delayMs: 300,
         errorCode: 'BET_NOT_FOUND',
       });
 
-      const [, , , options] = publisher().publish.mock.calls[0] as [
-        string,
-        string,
-        Buffer,
-        { headers: Record<string, unknown> },
-      ];
-      expect(options.headers).toEqual({
+      expect(published().options.headers).toEqual({
         [HEADERS.retryAttempt]: 1,
         [HEADERS.lastErrorCode]: 'BET_NOT_FOUND',
+        [HEADERS.lastErrorAt]: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T.+Z$/),
+        [HEADERS.originalRoutingKey]: 'bet.settled',
+        [HEADERS.cc]: ['bet.settled'],
         [HEADERS.publishId]: expect.any(String),
       });
+    });
+
+    // Вызывающий решает, что делать: consumer ставит паузу и возвращает сообщение в очередь.
+    it('fails the retry when the broker does not confirm the copy', async () => {
+      publisher().publishError = new Error('Message was nacked');
+
+      await expect(
+        service.publishRetry(message(), {
+          eventRoutingKey: 'bet.settled',
+          attempt: 1,
+          delayMs: 300,
+          errorCode: 'BET_NOT_FOUND',
+        }),
+      ).rejects.toThrow('Message was nacked');
+      expect(await metric('rabbitmq_errors_total', { kind: 'publish_failed' })).toBe(1);
+    });
+
+    it('fails the retry when no retry queue is bound to the delay', async () => {
+      publisher().unroutable.add('retry.7s');
+
+      await expect(
+        service.publishRetry(message(), {
+          eventRoutingKey: 'bet.settled',
+          attempt: 1,
+          delayMs: 7_000,
+          errorCode: 'BET_NOT_FOUND',
+        }),
+      ).rejects.toBeInstanceOf(UnroutableMessageError);
+    });
+
+    // §29.1, §29.3: явная публикация в DLQ с метаданными отказа.
+    it.each([
+      ['bet.settled', 'failed.settled'],
+      ['bet.rollback', 'failed.rollback'],
+    ] as const)(
+      'publishes a %s copy to the DLQ with the failure in its headers',
+      async (eventRoutingKey, expectedKey) => {
+        jest.useFakeTimers({ now: Date.parse('2026-12-10T10:00:00.000Z') });
+        const original = retriedMessage();
+
+        await service.publishDeadLetter(original, {
+          eventRoutingKey,
+          originalRoutingKey: 'retry.300ms',
+          errorCode: 'BET_VERSION_GAP',
+          errorCategory: 'RETRYABLE',
+          attempt: 3,
+          eventId: 'f11a2d1a-6e8f-4d6c-a6c4-9c52b6d45d1e',
+          correlationId: 'chain-7',
+        });
+
+        const { exchange, routingKey, content, options } = published();
+        expect([exchange, routingKey, content]).toEqual([
+          BET_DEAD_LETTER_EXCHANGE,
+          expectedKey,
+          original.content,
+        ]);
+        expect(options).toMatchObject({
+          mandatory: true,
+          persistent: true,
+          messageId: 'message-1',
+          correlationId: 'chain-1',
+          timestamp: 1_796_896_801,
+        });
+        // Тип события, а не ключ retry-копии: redrive вернёт копию в bet.events с этим ключом.
+        expect(options.headers).toEqual({
+          [HEADERS.traceparent]: 'trace',
+          [HEADERS.retryAttempt]: 3,
+          [HEADERS.lastErrorCode]: 'BET_NOT_FOUND',
+          [HEADERS.lastErrorAt]: '2026-12-10T09:59:59.000Z',
+          [HEADERS.originalRoutingKey]: eventRoutingKey,
+          [HEADERS.errorCode]: 'BET_VERSION_GAP',
+          [HEADERS.errorCategory]: 'RETRYABLE',
+          [HEADERS.failedAt]: '2026-12-10T10:00:00.000Z',
+          [HEADERS.eventId]: 'f11a2d1a-6e8f-4d6c-a6c4-9c52b6d45d1e',
+          [HEADERS.correlationId]: 'chain-7',
+          [HEADERS.publishId]: expect.not.stringMatching(/^old-publish$/),
+        });
+      },
+    );
+
+    // Неизвестный тип (сообщение в очереди в обход bet.events) — карантин в DLQ settlement.
+    it('quarantines a message of an unknown type in the settlement DLQ', async () => {
+      const original = message();
+
+      await service.publishDeadLetter(original, {
+        eventRoutingKey: undefined,
+        originalRoutingKey: BET_EVENTS_QUEUE,
+        errorCode: 'VALIDATION_FAILED',
+        errorCategory: 'PERMANENT',
+        attempt: 0,
+      });
+
+      const { exchange, routingKey, options } = published();
+      expect([exchange, routingKey]).toEqual([BET_DEAD_LETTER_EXCHANGE, 'failed.settled']);
+      expect(options.headers[HEADERS.originalRoutingKey]).toBe(BET_EVENTS_QUEUE);
+      expect(options.headers).not.toHaveProperty(HEADERS.eventId);
+      expect(options.headers).not.toHaveProperty(HEADERS.correlationId);
+      expect(options.headers).not.toHaveProperty(HEADERS.cc);
+    });
+
+    // Вызывающий отклоняет оригинал без requeue: копия уйдёт в DLQ через DLX очереди.
+    it('fails the dead-letter publication the broker did not confirm', async () => {
+      publisher().publishError = new Error('Message was nacked');
+
+      await expect(
+        service.publishDeadLetter(message(), {
+          eventRoutingKey: 'bet.settled',
+          originalRoutingKey: 'bet.settled',
+          errorCode: 'PLAYER_NOT_FOUND',
+          errorCategory: 'PERMANENT',
+          attempt: 0,
+        }),
+      ).rejects.toThrow('Message was nacked');
     });
 
     it('logs a returned message without a publish ID and fails no publication because of it', async () => {
@@ -466,10 +649,15 @@ describe('RabbitMQService', () => {
       const channel = (await service.openChannel(1_000)) as unknown as FakeChannel;
 
       expect(amqplib().createConfirmChannel).toHaveBeenCalledTimes(1);
-      expect(channel.assertQueue).toHaveBeenCalledWith(
-        BET_EVENTS_DEAD_LETTER_QUEUE,
-        expect.anything(),
-      );
+      // Топология с задержками retry из конфигурации: служебный канал видит те же очереди.
+      expect(channel.assertQueue.mock.calls.map(([queue]) => queue as string)).toEqual([
+        BET_EVENTS_QUEUE,
+        retryQueueName(300),
+        retryQueueName(600),
+        retryQueueName(900),
+        DEAD_LETTER_QUEUES.settled,
+        DEAD_LETTER_QUEUES.rollback,
+      ]);
       // Без обработчика ошибка канала (EventEmitter 'error') завершила бы процесс.
       channel.emit('error', new Error(`Channel closed by server: 406 ${BROKER_URL}`));
       expect(await metric('rabbitmq_errors_total', { kind: 'channel_error' })).toBe(1);
@@ -519,7 +707,7 @@ describe('RabbitMQService', () => {
         received.ack();
         return Promise.resolve();
       });
-      await service.consume(QUEUES.settled, handler);
+      await service.consume(BET_EVENTS_QUEUE, handler);
     });
 
     async function settle(): Promise<void> {
@@ -528,18 +716,46 @@ describe('RabbitMQService', () => {
 
     it('subscribes with manual acknowledgements and the configured prefetch', () => {
       const channel = consumerChannel();
-      expect(channel.prefetch).toHaveBeenCalledWith(10);
-      expect(channel.consume).toHaveBeenCalledWith(QUEUES.settled, expect.any(Function), {
+      // §8.2: по умолчанию одно сообщение в обработке — события ставки строго по порядку.
+      expect(channel.prefetch).toHaveBeenCalledWith(1);
+      expect(channel.consume).toHaveBeenCalledWith(BET_EVENTS_QUEUE, expect.any(Function), {
         noAck: false,
       });
       expect(service.isConsuming()).toBe(true);
       expect(service.consumerState()).toBe('active');
     });
 
+    it('takes the prefetch from the configuration', async () => {
+      connection = new FakeConnection();
+      const configured = new RabbitMQService(
+        unitConfig({ RABBITMQ_PREFETCH: '5' }),
+        logger as unknown as PinoLogger,
+        metrics,
+      );
+      configured.onModuleInit();
+      await configured.consume(BET_EVENTS_QUEUE, handler);
+
+      expect((connection.wrappers[1] as FakeWrapper).channel.prefetch).toHaveBeenCalledWith(5);
+    });
+
+    // Канал consumer'а объявляет топологию до подписки: очередь существует к basic.consume.
+    it('declares the topology before it subscribes', () => {
+      const channel = consumerChannel();
+      const [declared] = channel.assertQueue.mock.invocationCallOrder;
+      const [subscribed] = channel.consume.mock.invocationCallOrder;
+      expect(declared).toBeLessThan(subscribed as number);
+      expect(channel.assertQueue).toHaveBeenCalledWith(
+        BET_EVENTS_QUEUE,
+        expect.objectContaining({
+          arguments: expect.objectContaining({ 'x-single-active-consumer': true }) as unknown,
+        }),
+      );
+    });
+
     // Повторный ack того же delivery tag брокер считает ошибкой и закрывает канал.
     it('settles each message exactly once', async () => {
       const channel = consumerChannel();
-      channel.deliver(QUEUES.settled, message());
+      channel.deliver(BET_EVENTS_QUEUE, message());
       await settle();
 
       controls?.ack();
@@ -555,13 +771,13 @@ describe('RabbitMQService', () => {
       const channel = consumerChannel();
       const delivered = message();
 
-      channel.deliver(QUEUES.settled, delivered);
+      channel.deliver(BET_EVENTS_QUEUE, delivered);
       await settle();
 
       expect(channel.nack).toHaveBeenCalledWith(delivered, false, false);
       expect(await metric('app_unhandled_errors_total', { source: 'consumer' })).toBe(1);
       expect(logged(logger.error, 'Unhandled consumer error, message sent to DLQ')).toEqual([
-        expect.objectContaining({ queue: QUEUES.settled, errorMessage: 'handler bug' }),
+        expect.objectContaining({ queue: BET_EVENTS_QUEUE, errorMessage: 'handler bug' }),
       ]);
     });
 
@@ -570,7 +786,7 @@ describe('RabbitMQService', () => {
       const channel = consumerChannel();
       const delivered = message();
 
-      channel.deliver(QUEUES.settled, delivered);
+      channel.deliver(BET_EVENTS_QUEUE, delivered);
       await settle();
 
       expect(channel.nack).toHaveBeenCalledWith(delivered, false, false);
@@ -588,7 +804,7 @@ describe('RabbitMQService', () => {
       const channel = consumerChannel();
       const delivered = message();
 
-      channel.deliver(QUEUES.settled, delivered);
+      channel.deliver(BET_EVENTS_QUEUE, delivered);
       const stopping = service.onModuleDestroy();
       await jest.advanceTimersByTimeAsync(500);
       expect(channel.nack).not.toHaveBeenCalled();
@@ -615,7 +831,7 @@ describe('RabbitMQService', () => {
       );
       const channel = consumerChannel();
       const delivered = message();
-      channel.deliver(QUEUES.settled, delivered);
+      channel.deliver(BET_EVENTS_QUEUE, delivered);
 
       const stopping = service.onModuleDestroy();
       await jest.advanceTimersByTimeAsync(0);
@@ -630,11 +846,11 @@ describe('RabbitMQService', () => {
         jest.useFakeTimers();
         const channel = consumerChannel();
 
-        channel.cancelByBroker(QUEUES.settled);
+        channel.cancelByBroker(BET_EVENTS_QUEUE);
         expect(service.isConsuming()).toBe(false);
         expect(await metric('rabbitmq_errors_total', { kind: 'consumer_cancelled' })).toBe(1);
         expect(logged(logger.warn, 'Consumer cancelled by the broker, resubscribing')).toEqual([
-          { queue: QUEUES.settled },
+          { queue: BET_EVENTS_QUEUE },
         ]);
 
         const assertions = channel.assertQueue.mock.calls.length;
@@ -642,7 +858,7 @@ describe('RabbitMQService', () => {
 
         // Топология объявлена заново: удалённая очередь создана, подписка восстановлена.
         expect(channel.assertQueue.mock.calls.length).toBeGreaterThan(assertions);
-        expect(channel.subscribedTo(QUEUES.settled)).toBe(true);
+        expect(channel.subscribedTo(BET_EVENTS_QUEUE)).toBe(true);
         expect(service.isConsuming()).toBe(true);
       });
 
@@ -651,7 +867,7 @@ describe('RabbitMQService', () => {
         const channel = consumerChannel();
         channel.consumeError = new Error('NOT_FOUND - no queue');
 
-        channel.cancelByBroker(QUEUES.settled);
+        channel.cancelByBroker(BET_EVENTS_QUEUE);
         await jest.advanceTimersByTimeAsync(1_000);
         expect(channel.consume).toHaveBeenCalledTimes(2);
         await jest.advanceTimersByTimeAsync(1_999);
@@ -682,7 +898,7 @@ describe('RabbitMQService', () => {
         const channel = consumerChannel();
 
         await service.pauseConsuming('database');
-        expect(channel.subscribedTo(QUEUES.settled)).toBe(false);
+        expect(channel.subscribedTo(BET_EVENTS_QUEUE)).toBe(false);
         expect(service.consumerState()).toBe('paused');
         expect(service.pausedFor()).toEqual(['database']);
         expect(await metric('app_consumers_paused', { reason: 'database' })).toBe(1);
@@ -691,7 +907,7 @@ describe('RabbitMQService', () => {
         ]);
 
         await service.resumeConsuming('database');
-        expect(channel.subscribedTo(QUEUES.settled)).toBe(true);
+        expect(channel.subscribedTo(BET_EVENTS_QUEUE)).toBe(true);
         expect(service.consumerState()).toBe('active');
         expect(await metric('app_consumers_paused', { reason: 'database' })).toBe(0);
       });
@@ -702,24 +918,24 @@ describe('RabbitMQService', () => {
         await service.pauseConsuming('publisher');
 
         await service.resumeConsuming('database');
-        expect(channel.subscribedTo(QUEUES.settled)).toBe(false);
+        expect(channel.subscribedTo(BET_EVENTS_QUEUE)).toBe(false);
         expect(service.pausedFor()).toEqual(['publisher']);
 
         await service.resumeConsuming('publisher');
-        expect(channel.subscribedTo(QUEUES.settled)).toBe(true);
+        expect(channel.subscribedTo(BET_EVENTS_QUEUE)).toBe(true);
       });
 
       it('does not resubscribe after a broker cancellation while paused', async () => {
         jest.useFakeTimers();
         const channel = consumerChannel();
-        channel.cancelByBroker(QUEUES.settled);
+        channel.cancelByBroker(BET_EVENTS_QUEUE);
         await service.pauseConsuming('database');
 
         await jest.advanceTimersByTimeAsync(5_000);
-        expect(channel.subscribedTo(QUEUES.settled)).toBe(false);
+        expect(channel.subscribedTo(BET_EVENTS_QUEUE)).toBe(false);
 
         await service.resumeConsuming('database');
-        expect(channel.subscribedTo(QUEUES.settled)).toBe(true);
+        expect(channel.subscribedTo(BET_EVENTS_QUEUE)).toBe(true);
       });
 
       it('counts a pause reason once and ignores the removal of an absent one', async () => {
@@ -741,7 +957,7 @@ describe('RabbitMQService', () => {
 
         await service.pauseConsuming('database');
         expect(logged(logger.warn, 'Failed to cancel consumer')).toEqual([
-          { queue: QUEUES.settled, errorName: 'Error', errorMessage: 'Channel closed' },
+          { queue: BET_EVENTS_QUEUE, errorName: 'Error', errorMessage: 'Channel closed' },
         ]);
         expect(service.consumerState()).toBe('paused');
 
@@ -758,13 +974,13 @@ describe('RabbitMQService', () => {
 
         await expect(service.resumeConsuming('database')).resolves.toBeUndefined();
         expect(logged(logger.warn, 'Failed to resume consumer, retrying')).toEqual([
-          { queue: QUEUES.settled, errorName: 'Error', errorMessage: 'NOT_FOUND - no queue' },
+          { queue: BET_EVENTS_QUEUE, errorName: 'Error', errorMessage: 'NOT_FOUND - no queue' },
         ]);
         expect(service.consumerState()).toBe('inactive');
 
         channel.consumeError = undefined;
         await jest.advanceTimersByTimeAsync(1_000);
-        expect(channel.subscribedTo(QUEUES.settled)).toBe(true);
+        expect(channel.subscribedTo(BET_EVENTS_QUEUE)).toBe(true);
         expect(service.consumerState()).toBe('active');
       });
 
@@ -786,7 +1002,7 @@ describe('RabbitMQService', () => {
 
         expect(channel.consume).toHaveBeenCalledTimes(2);
         expect(channel.cancel).toHaveBeenCalledTimes(2);
-        expect(channel.subscribedTo(QUEUES.settled)).toBe(false);
+        expect(channel.subscribedTo(BET_EVENTS_QUEUE)).toBe(false);
         expect(service.consumerState()).toBe('paused');
       });
     });
@@ -802,7 +1018,7 @@ describe('RabbitMQService', () => {
 
         await consumerWrapper().reopen();
         expect(consumerWrapper().channel).not.toBe(old);
-        expect(consumerWrapper().channel.subscribedTo(QUEUES.settled)).toBe(true);
+        expect(consumerWrapper().channel.subscribedTo(BET_EVENTS_QUEUE)).toBe(true);
         expect(service.consumerState()).toBe('active');
       });
 
@@ -826,12 +1042,12 @@ describe('RabbitMQService', () => {
 
         await consumerWrapper().reopen();
         const fresh = consumerWrapper().channel;
-        expect(fresh.prefetch).toHaveBeenCalledWith(10);
+        expect(fresh.prefetch).toHaveBeenCalledWith(1);
         expect(fresh.consume).not.toHaveBeenCalled();
         expect(service.consumerState()).toBe('paused');
 
         await service.resumeConsuming('database');
-        expect(fresh.subscribedTo(QUEUES.settled)).toBe(true);
+        expect(fresh.subscribedTo(BET_EVENTS_QUEUE)).toBe(true);
       });
 
       it('subscribes on the reopened channel when the pause ended while the channel was closed', async () => {
@@ -852,7 +1068,7 @@ describe('RabbitMQService', () => {
         expect(await metric('rabbitmq_errors_total', { kind: 'channel_error' })).toBe(1);
         expect(logged(logger.error, 'RabbitMQ consumer channel error')).toEqual([
           {
-            queue: QUEUES.settled,
+            queue: BET_EVENTS_QUEUE,
             errorName: 'Error',
             errorMessage: 'Channel closed by server: 404 (NOT-FOUND)',
           },
@@ -866,13 +1082,15 @@ describe('RabbitMQService', () => {
           throw new Error('Channel closed');
         });
 
-        channel.deliver(QUEUES.settled, message());
+        channel.deliver(BET_EVENTS_QUEUE, message());
         await settle();
 
         expect(await metric('rabbitmq_errors_total', { kind: 'ack_failed' })).toBe(1);
         expect(
           logged(logger.warn, 'Channel closed before acknowledgement, message will be redelivered'),
-        ).toEqual([{ queue: QUEUES.settled, errorName: 'Error', errorMessage: 'Channel closed' }]);
+        ).toEqual([
+          { queue: BET_EVENTS_QUEUE, errorName: 'Error', errorMessage: 'Channel closed' },
+        ]);
         // Обработка завершена: остановка не ждёт это сообщение.
         await service.onModuleDestroy();
         expect(logged(logger.info, 'Waiting for in-flight messages')).toEqual([]);
@@ -893,12 +1111,12 @@ describe('RabbitMQService', () => {
         );
         const wrapper = connection.wrappers[1] as FakeWrapper;
         const channel = wrapper.channel;
-        channel.deliver(QUEUES.settled, message());
+        channel.deliver(BET_EVENTS_QUEUE, message());
         await settle();
 
         const stopping = service.onModuleDestroy();
         await settle();
-        expect(channel.subscribedTo(QUEUES.settled)).toBe(false);
+        expect(channel.subscribedTo(BET_EVENTS_QUEUE)).toBe(false);
         expect(logged(logger.info, 'Waiting for in-flight messages')).toEqual([{ inFlight: 1 }]);
         expect(logged(logger.info, 'Graceful shutdown: consumers stopped')).toEqual([]);
 
@@ -932,7 +1150,7 @@ describe('RabbitMQService', () => {
         jest.useFakeTimers();
         handler.mockImplementation(() => new Promise<void>(() => undefined));
         const channel = consumerChannel();
-        channel.deliver(QUEUES.settled, message());
+        channel.deliver(BET_EVENTS_QUEUE, message());
         const timeoutMs = unitConfig().shutdownTimeoutMs;
 
         const stopping = service.onModuleDestroy();
@@ -954,7 +1172,7 @@ describe('RabbitMQService', () => {
         jest.useFakeTimers();
         const channel = consumerChannel();
         const [[, callback]] = channel.consume.mock.calls as [[string, ConsumeCallback]];
-        channel.cancelByBroker(QUEUES.settled); // повторная подписка запланирована
+        channel.cancelByBroker(BET_EVENTS_QUEUE); // повторная подписка запланирована
         await service.pauseConsuming('database');
 
         await service.onModuleDestroy();
@@ -1000,7 +1218,7 @@ describe('RabbitMQService', () => {
     it('returns messages delivered after shutdown started to the queue unprocessed', async () => {
       const channel = consumerChannel();
       await service.onModuleDestroy();
-      expect(channel.subscribedTo(QUEUES.settled)).toBe(false);
+      expect(channel.subscribedTo(BET_EVENTS_QUEUE)).toBe(false);
 
       // Сообщение, которое брокер успел отправить до basic.cancel.
       const callback = (channel.consume.mock.calls[0] as [string, ConsumeCallback])[1];

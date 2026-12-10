@@ -1,9 +1,9 @@
-import { ErrorCode } from '../../src/common/exceptions/error-codes';
-import { sqlStateOf } from '../../src/infrastructure/database/database-errors';
-import { BetsRepository } from '../../src/modules/bets/bets.repository';
-import { PlayerScoresRepository } from '../../src/modules/bets/player-scores.repository';
-import { ScoreLedgerRepository } from '../../src/modules/bets/score-ledger.repository';
-import { ProcessedEventsRepository } from '../../src/modules/events/processed-events.repository';
+import { ErrorCode } from '../../apps/api/src/common/exceptions/error-codes';
+import { sqlStateOf } from '../../apps/api/src/infrastructure/database/database-errors';
+import { BetsRepository } from '../../apps/api/src/modules/bets/bets.repository';
+import { PlayerScoresRepository } from '../../apps/api/src/modules/bets/player-scores.repository';
+import { ScoreLedgerRepository } from '../../apps/api/src/modules/bets/score-ledger.repository';
+import { ProcessedEventsRepository } from '../../apps/api/src/modules/events/processed-events.repository';
 import {
   countRows,
   findBet,
@@ -15,7 +15,7 @@ import {
   setPlayerScore,
   waitForBlockedSessions,
 } from '../support/database';
-import { rollbackEvent, settledEvent } from '../support/events';
+import { registerPlayersOf, rollbackEvent, settledEvent } from '../support/events';
 import {
   FailAfterClaimRepository,
   FailAfterLedgerInsertRepository,
@@ -30,6 +30,8 @@ import {
   type IntegrationContext,
   withIntegrationContext,
 } from '../support/integration';
+import { createTestUser } from '../support/players';
+import { defaultRateConfigVersion, removeTestRateSnapshots } from '../support/rate-snapshots';
 
 /** SQLSTATE деления на ноль: так срабатывает failpoint `SELECT 1 / 0`. */
 const FAILPOINT_SQLSTATE = '22012';
@@ -62,6 +64,7 @@ describe('Atomicity of event processing (§21.11)', () => {
 
   it('1. an error after the processed_events insert does not keep the event registration', async () => {
     const event = settledEvent();
+    await registerPlayersOf(ctx.prisma, event);
 
     await withIntegrationContext(
       { overrides: [{ provide: ProcessedEventsRepository, useClass: FailAfterClaimRepository }] },
@@ -73,7 +76,8 @@ describe('Atomicity of event processing (§21.11)', () => {
     expect(await isEventProcessed(ctx.prisma, event.eventId)).toBe(false);
     expect(await countRows(ctx.prisma, 'bets')).toBe(0);
     expect(await countRows(ctx.prisma, 'score_ledger')).toBe(0);
-    expect(await countRows(ctx.prisma, 'player_scores')).toBe(0);
+    // Нулевой счёт, созданный регистрацией игрока, не изменился.
+    expect(await playerScore(ctx.prisma, event.playerId)).toBe('0.000000');
 
     // Повторная доставка того же события не считается дубликатом и применяется один раз.
     await expect(ctx.settled.handle(event)).resolves.toEqual({ outcome: 'processed' });
@@ -87,6 +91,7 @@ describe('Atomicity of event processing (§21.11)', () => {
 
     it('rolls back the CREDIT, the bet and the score of a settlement together', async () => {
       const event = settledEvent();
+      await registerPlayersOf(ctx.prisma, event);
 
       await withIntegrationContext(failingLedger, async (failing) => {
         expect(sqlStateOf(await failureOf(failing.settled.handle(event)))).toBe(FAILPOINT_SQLSTATE);
@@ -94,12 +99,13 @@ describe('Atomicity of event processing (§21.11)', () => {
 
       expect(await findBet(ctx.prisma, event.betId)).toBeNull();
       expect(await ledgerEntries(ctx.prisma)).toEqual([]);
-      expect(await playerScore(ctx.prisma, event.playerId)).toBeNull();
+      expect(await playerScore(ctx.prisma, event.playerId)).toBe('0.000000');
       expect(await isEventProcessed(ctx.prisma, event.eventId)).toBe(false);
     });
 
     it('rolls back the DEBIT, the score and the status change of a rollback together', async () => {
       const settled = settledEvent();
+      await registerPlayersOf(ctx.prisma, settled);
       await ctx.settled.handle(settled);
       const rollback = rollbackEvent(settled);
 
@@ -111,7 +117,7 @@ describe('Atomicity of event processing (§21.11)', () => {
 
       expect(await findBet(ctx.prisma, settled.betId)).toMatchObject({
         status: 'SETTLED',
-        eventVersion: 1,
+        betVersion: 1,
       });
       expect(await ledgerEntries(ctx.prisma, { betId: settled.betId })).toEqual([
         expect.objectContaining({ type: 'CREDIT', amount: '25.500000' }),
@@ -123,6 +129,7 @@ describe('Atomicity of event processing (§21.11)', () => {
 
   it('3. a failed player_scores update rolls back the credit and the bet as well', async () => {
     const earlier = settledEvent({ winAmount: '10.00' });
+    await registerPlayersOf(ctx.prisma, earlier);
     await ctx.settled.handle(earlier);
     const event = settledEvent({ playerId: earlier.playerId, winAmount: '5.00' });
 
@@ -145,6 +152,7 @@ describe('Atomicity of event processing (§21.11)', () => {
 
   it('4. the same eventId processed concurrently has a single business effect', async () => {
     const event = settledEvent();
+    await registerPlayersOf(ctx.prisma, event);
 
     await withIntegrationContext(
       { overrides: [{ provide: BetsRepository, useClass: PausingBetsRepository }] },
@@ -181,8 +189,9 @@ describe('Atomicity of event processing (§21.11)', () => {
       betId: first.betId,
       playerId: first.playerId,
       winAmount: '99.00',
-      eventVersion: 2,
+      betVersion: 2,
     });
+    await registerPlayersOf(ctx.prisma, first);
 
     await withIntegrationContext(
       { overrides: [{ provide: BetsRepository, useClass: PausingBetsRepository }] },
@@ -213,7 +222,7 @@ describe('Atomicity of event processing (§21.11)', () => {
       status: 'SETTLED',
       winAmount: '25.50000000',
       scoreAwarded: '25.500000',
-      eventVersion: 1,
+      betVersion: 1,
     });
     expect(await ledgerEntries(ctx.prisma)).toEqual([
       expect.objectContaining({ eventId: first.eventId, type: 'CREDIT', amount: '25.500000' }),
@@ -226,6 +235,7 @@ describe('Atomicity of event processing (§21.11)', () => {
     it('a rollback during an uncommitted settlement is retried and applied after it', async () => {
       const settled = settledEvent();
       const rollback = rollbackEvent(settled);
+      await registerPlayersOf(ctx.prisma, settled);
 
       await withIntegrationContext(
         { overrides: [{ provide: BetsRepository, useClass: PausingBetsRepository }] },
@@ -252,7 +262,7 @@ describe('Atomicity of event processing (§21.11)', () => {
       await expect(ctx.rollback.handle(rollback)).resolves.toEqual({ outcome: 'processed' });
       expect(await findBet(ctx.prisma, settled.betId)).toMatchObject({
         status: 'ROLLED_BACK',
-        eventVersion: 2,
+        betVersion: 2,
       });
       expect(await ledgerEntries(ctx.prisma, { betId: settled.betId })).toEqual([
         expect.objectContaining({ type: 'CREDIT', amount: '25.500000' }),
@@ -263,12 +273,13 @@ describe('Atomicity of event processing (§21.11)', () => {
 
     it('a settlement during an uncommitted rollback waits for it and sees ROLLED_BACK', async () => {
       const settled = settledEvent();
+      await registerPlayersOf(ctx.prisma, settled);
       await ctx.settled.handle(settled);
       const rollback = rollbackEvent(settled);
       const lateSettlement = settledEvent({
         betId: settled.betId,
         playerId: settled.playerId,
-        eventVersion: 3,
+        betVersion: 3,
       });
 
       await withIntegrationContext(
@@ -296,7 +307,7 @@ describe('Atomicity of event processing (§21.11)', () => {
 
       expect(await findBet(ctx.prisma, settled.betId)).toMatchObject({
         status: 'ROLLED_BACK',
-        eventVersion: 2,
+        betVersion: 2,
       });
       expect(await ledgerEntries(ctx.prisma, { betId: settled.betId })).toHaveLength(2);
       expect(await playerScore(ctx.prisma, settled.playerId)).toBe('0.000000');
@@ -307,6 +318,7 @@ describe('Atomicity of event processing (§21.11)', () => {
   it('7. two different settlements of one player are both added up', async () => {
     const first = settledEvent({ winAmount: '25.50' });
     const second = settledEvent({ playerId: first.playerId, winAmount: '74.50' });
+    await registerPlayersOf(ctx.prisma, first);
 
     await withIntegrationContext(
       { overrides: [{ provide: PlayerScoresRepository, useClass: PausingPlayerScoresRepository }] },
@@ -337,6 +349,7 @@ describe('Atomicity of event processing (§21.11)', () => {
 
   it('8. a redelivery after a successful COMMIT does not change the balance', async () => {
     const settled = settledEvent();
+    await registerPlayersOf(ctx.prisma, settled);
     await ctx.settled.handle(settled);
     const betAfterSettlement = await betRow(settled.betId);
 
@@ -356,36 +369,127 @@ describe('Atomicity of event processing (§21.11)', () => {
     expect(await countRows(ctx.prisma, 'processed_events')).toBe(2);
   });
 
-  it('9. a rollback after a rate change debits the stored amount', async () => {
-    const settled = settledEvent({ currency: 'EUR', winAmount: '100.00' });
-    await ctx.settled.handle(settled); // EUR 1.08 → 108 очков
+  describe('9. a rate change', () => {
+    afterEach(async () => {
+      // Версии курсов, зарегистрированные тестом, не должны влиять на следующие тесты.
+      await removeTestRateSnapshots(ctx.prisma);
+    });
 
-    await withIntegrationContext(
-      { env: { CURRENCY_RATES_USD: 'USD:1,EUR:2' } },
-      async (newRates) => {
-        // Новый курс действительно действует для новых ставок.
-        const fresh = settledEvent({ currency: 'EUR', winAmount: '100.00' });
-        await newRates.settled.handle(fresh);
-        expect(await findBet(ctx.prisma, fresh.betId)).toMatchObject({
+    /**
+     * Новая версия курсов (§28.2): другой курс EUR с более поздним effective_from. Набор валют и
+     * их точность те же, что в .env.test.
+     */
+    function newRatesFrom(effectiveFrom: string): Record<string, string> {
+      return {
+        CURRENCY_RATES_USD: 'USD:1,EUR:2,THB:0.031,BTC:95000',
+        CURRENCY_SCALES: 'USD:2,EUR:2,THB:2,BTC:8',
+        CURRENCY_RATES_EFFECTIVE_FROM: effectiveFrom,
+      };
+    }
+
+    it('a rollback after a rate change debits the stored amount', async () => {
+      const settled = settledEvent({
+        currency: 'EUR',
+        winAmount: '100.00',
+        settledAt: '2026-06-01T00:00:00.000Z',
+        occurredAt: '2026-06-01T00:00:01.000Z',
+      });
+      await registerPlayersOf(ctx.prisma, settled);
+      await ctx.settled.handle(settled); // EUR 1.08 → 108 очков
+
+      await withIntegrationContext(
+        { env: newRatesFrom('2026-07-01T00:00:00.000Z') },
+        async (newRates) => {
+          // Новый курс действительно действует для ставок, рассчитанных после effective_from.
+          const fresh = settledEvent({ currency: 'EUR', winAmount: '100.00' });
+          await registerPlayersOf(ctx.prisma, fresh);
+          await newRates.settled.handle(fresh);
+          expect(await findBet(ctx.prisma, fresh.betId)).toMatchObject({
+            exchangeRateUsd: '2.0000000000',
+            scoreAwarded: '200.000000',
+            rateConfigVersion: newRates.rates.configured.rateConfigVersion,
+          });
+
+          await expect(newRates.rollback.handle(rollbackEvent(settled))).resolves.toEqual({
+            outcome: 'processed',
+          });
+        },
+      );
+
+      expect(await ledgerEntries(ctx.prisma, { betId: settled.betId })).toEqual([
+        expect.objectContaining({ type: 'CREDIT', amount: '108.000000' }),
+        expect.objectContaining({ type: 'DEBIT', amount: '108.000000' }),
+      ]);
+      expect(await findBet(ctx.prisma, settled.betId)).toMatchObject({
+        rateConfigVersion: defaultRateConfigVersion(),
+      });
+      expect(await playerScore(ctx.prisma, settled.playerId)).toBe('0.000000');
+    });
+
+    // §28.3, §28.4: курс берётся из snapshot, действовавшего на settledAt, а не на момент
+    // обработки: событие, доставленное после смены курсов, считается по прежней версии.
+    it('a settlement delivered late uses the rate version in force at its settledAt', async () => {
+      const effectiveFrom = '2026-07-01T00:00:00.000Z';
+      const playerId = await createTestUser(ctx.prisma);
+      const late = settledEvent({
+        playerId,
+        currency: 'EUR',
+        winAmount: '100.00',
+        settledAt: '2026-06-30T23:59:59.999Z',
+        occurredAt: '2026-06-30T23:59:59.999Z',
+      });
+      const atBoundary = settledEvent({
+        playerId,
+        currency: 'EUR',
+        winAmount: '100.00',
+        settledAt: effectiveFrom,
+        occurredAt: effectiveFrom,
+      });
+
+      await withIntegrationContext({ env: newRatesFrom(effectiveFrom) }, async (newRates) => {
+        const newVersion = newRates.rates.configured.rateConfigVersion;
+        expect(newVersion).not.toBe(defaultRateConfigVersion());
+
+        // Обе ставки обрабатывает процесс, который уже зарегистрировал новую версию курсов.
+        await newRates.settled.handle(late);
+        await newRates.settled.handle(atBoundary);
+
+        expect(await findBet(ctx.prisma, late.betId)).toMatchObject({
+          exchangeRateUsd: '1.0800000000',
+          scoreAwarded: '108.000000',
+          rateConfigVersion: defaultRateConfigVersion(),
+        });
+        // effective_from включительно: ставка, рассчитанная в этот момент, — по новой версии.
+        expect(await findBet(ctx.prisma, atBoundary.betId)).toMatchObject({
           exchangeRateUsd: '2.0000000000',
           scoreAwarded: '200.000000',
+          rateConfigVersion: newVersion,
         });
+      });
+      expect(await playerScore(ctx.prisma, playerId)).toBe('308.000000');
+    });
 
-        await expect(newRates.rollback.handle(rollbackEvent(settled))).resolves.toEqual({
-          outcome: 'processed',
-        });
-      },
-    );
+    it('a settlement before every registered rate version is rejected as permanent', async () => {
+      const event = settledEvent({
+        currency: 'EUR',
+        settledAt: '2019-12-31T23:59:59.000Z',
+        occurredAt: '2019-12-31T23:59:59.000Z',
+      });
+      await registerPlayersOf(ctx.prisma, event);
 
-    expect(await ledgerEntries(ctx.prisma, { betId: settled.betId })).toEqual([
-      expect.objectContaining({ type: 'CREDIT', amount: '108.000000' }),
-      expect.objectContaining({ type: 'DEBIT', amount: '108.000000' }),
-    ]);
-    expect(await playerScore(ctx.prisma, settled.playerId)).toBe('0.000000');
+      await expect(ctx.settled.handle(event)).rejects.toMatchObject({
+        code: ErrorCode.RATE_SNAPSHOT_NOT_FOUND,
+        category: 'permanent',
+      });
+      expect(await findBet(ctx.prisma, event.betId)).toBeNull();
+      expect(await isEventProcessed(ctx.prisma, event.eventId)).toBe(false);
+      expect(await playerScore(ctx.prisma, event.playerId)).toBe('0.000000');
+    });
   });
 
   it('10. an insufficient balance at DEBIT rolls back the whole transaction', async () => {
     const settled = settledEvent();
+    await registerPlayersOf(ctx.prisma, settled);
     await ctx.settled.handle(settled);
     // В нормальной работе счёт не бывает меньше начисления ставки: состояние создаётся вручную.
     await setPlayerScore(ctx.prisma, settled.playerId, '10.000000');
@@ -398,7 +502,7 @@ describe('Atomicity of event processing (§21.11)', () => {
 
     expect(await findBet(ctx.prisma, settled.betId)).toMatchObject({
       status: 'SETTLED',
-      eventVersion: 1,
+      betVersion: 1,
     });
     expect(await ledgerEntries(ctx.prisma, { betId: settled.betId })).toEqual([
       expect.objectContaining({ type: 'CREDIT' }),

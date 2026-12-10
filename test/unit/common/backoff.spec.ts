@@ -1,4 +1,4 @@
-import { backoffWithJitter } from '../../../src/common/utils/sleep.util';
+import { backoffWithJitter } from '../../../apps/api/src/common/utils/sleep.util';
 
 /** Задержка перед повтором транзакции: экспоненциальный рост с полным jitter (§9.3). */
 describe('backoffWithJitter', () => {

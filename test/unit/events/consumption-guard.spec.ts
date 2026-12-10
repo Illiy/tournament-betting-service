@@ -1,14 +1,14 @@
 import type { PinoLogger } from 'nestjs-pino';
 
-import type { PrismaService } from '../../../src/infrastructure/database/prisma.service';
-import type { ConsumerPauseReason } from '../../../src/infrastructure/metrics/metrics.service';
-import type { RabbitMQService } from '../../../src/infrastructure/rabbitmq/rabbitmq.service';
+import type { PrismaService } from '../../../apps/api/src/infrastructure/database/prisma.service';
+import type { ConsumerPauseReason } from '../../../apps/api/src/infrastructure/metrics/metrics.service';
+import type { RabbitMQService } from '../../../apps/api/src/infrastructure/rabbitmq/rabbitmq.service';
 import {
   ConsumptionGuard,
   DATABASE_PROBE,
   probeDelayMs,
   PUBLISHER_PROBE,
-} from '../../../src/modules/events/consumption-guard.service';
+} from '../../../apps/api/src/modules/events/consumption-guard.service';
 
 /** RabbitMQService в части паузы: причины паузы, как в настоящем сервисе. */
 class FakeRabbitMQ {

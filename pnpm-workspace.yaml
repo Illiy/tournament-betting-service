@@ -1,0 +1,4 @@
+# Монорепо (§4): backend-приложения api и worker, общие пакеты.
+packages:
+  - "apps/*"
+  - "packages/*"

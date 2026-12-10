@@ -4,14 +4,17 @@ dist/
 coverage/
 *.tsbuildinfo
 
-# Сгенерированный Prisma Client (создаётся `npx prisma generate`)
-src/infrastructure/database/generated/
+# Сгенерированный Prisma Client (создаётся `pnpm prisma:generate`)
+apps/api/src/infrastructure/database/generated/
 
 # Локальные переменные окружения и секреты
 .env
 .env.*
 !.env.example
 !.env.test
+
+# Резервные копии базы (scripts/backup.sh)
+backups/
 
 # Логи и системные файлы
 *.log

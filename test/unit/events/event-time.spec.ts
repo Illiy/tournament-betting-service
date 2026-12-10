@@ -1,8 +1,11 @@
-import { EVENT_CLOCK_SKEW_MS, eventTimeViolations } from '../../../src/modules/events/event-time';
+import {
+  EVENT_CLOCK_SKEW_MS,
+  eventTimeViolations,
+} from '../../../apps/api/src/modules/events/event-time';
 import type {
   BetRollbackEvent,
   BetSettledEvent,
-} from '../../../src/modules/events/interfaces/bet-event.interface';
+} from '../../../apps/api/src/modules/events/interfaces/bet-event.interface';
 
 const RECEIVED_AT = Date.parse('2026-12-10T12:00:00.000Z');
 
@@ -10,7 +13,8 @@ function settled(occurredAt: string, settledAt: string): BetSettledEvent {
   return {
     eventId: 'f11a2d1a-6e8f-4d6c-a6c4-9c52b6d45d1e',
     eventType: 'bet.settled',
-    eventVersion: 1,
+    schemaVersion: 1,
+    betVersion: 1,
     occurredAt,
     betId: '8c8f1e6a-93f5-4b13-9bb0-0e9d7e2a1b01',
     playerId: '550e8400-e29b-41d4-a716-446655440000',
@@ -25,7 +29,8 @@ function rollback(occurredAt: string): BetRollbackEvent {
   return {
     eventId: '9c31b7e3-56d0-4db6-9a20-6a8bdb9a0021',
     eventType: 'bet.rollback',
-    eventVersion: 2,
+    schemaVersion: 1,
+    betVersion: 2,
     occurredAt,
     betId: '8c8f1e6a-93f5-4b13-9bb0-0e9d7e2a1b01',
     playerId: '550e8400-e29b-41d4-a716-446655440000',

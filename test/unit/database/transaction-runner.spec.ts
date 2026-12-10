@@ -1,14 +1,14 @@
 import type { PinoLogger } from 'nestjs-pino';
 
-import { ErrorCode } from '../../../src/common/exceptions/error-codes';
-import { BetNotFoundError } from '../../../src/common/exceptions/event-processing.exceptions';
-import { Prisma } from '../../../src/infrastructure/database/generated/prisma/client';
-import type { PrismaService } from '../../../src/infrastructure/database/prisma.service';
+import { ErrorCode } from '../../../apps/api/src/common/exceptions/error-codes';
+import { BetNotFoundError } from '../../../apps/api/src/common/exceptions/event-processing.exceptions';
+import { Prisma } from '../../../apps/api/src/infrastructure/database/generated/prisma/client';
+import type { PrismaService } from '../../../apps/api/src/infrastructure/database/prisma.service';
 import {
   type TransactionClient,
   TransactionRunner,
-} from '../../../src/infrastructure/database/transaction-runner.service';
-import { MetricsService } from '../../../src/infrastructure/metrics/metrics.service';
+} from '../../../apps/api/src/infrastructure/database/transaction-runner.service';
+import { MetricsService } from '../../../apps/api/src/infrastructure/metrics/metrics.service';
 import { metricValue } from '../../support/metrics';
 import { unitConfig } from '../../support/unit';
 

@@ -1,22 +1,25 @@
-import { ErrorCode } from '../../src/common/exceptions/error-codes';
+import { ErrorCode } from '../../apps/api/src/common/exceptions/error-codes';
 import {
-  BET_EVENTS_DEAD_LETTER_QUEUE,
-  QUEUES,
-} from '../../src/infrastructure/rabbitmq/rabbitmq.constants';
-import { UnroutableMessageError } from '../../src/infrastructure/rabbitmq/rabbitmq.service';
-import { BetEventProducer } from '../../src/modules/events/producers/bet-event.producer';
+  BET_EVENTS_QUEUE,
+  DEAD_LETTER_QUEUES,
+  HEADERS,
+} from '../../apps/api/src/infrastructure/rabbitmq/rabbitmq.constants';
+import { UnroutableMessageError } from '../../apps/api/src/infrastructure/rabbitmq/rabbitmq.service';
+import { BetEventProducer } from '../../apps/api/src/modules/events/producers/bet-event.producer';
 import { BrokerProbe } from '../support/broker';
 import { findBet, isEventProcessed, resetDatabase } from '../support/database';
 import { createE2eApp, type E2eApp } from '../support/e2e';
-import { rollbackEvent, settledEvent, uuid } from '../support/events';
+import { registerPlayersOf, rollbackEvent, settledEvent, uuid } from '../support/events';
+import { accessTokenFor } from '../support/iam';
 import { metricValue } from '../support/metrics';
+import { createTestUser } from '../support/players';
 import { eventually } from '../support/wait';
 
 /**
  * Доставка событий на реальном RabbitMQ: исходный формат задания (DEC-016), регистр UUID,
  * повтор событий, опубликованных в обход bet.events, и немаршрутизируемые публикации
  * (DEC-038), отмена подписки брокером (DEC-039), повторно использованный eventId (DEC-040),
- * ошибки клиента в HTTP API (DEC-026).
+ * ошибки клиента в HTTP API (DEC-026). События обрабатывает Worker: его метрики — workerMetrics.
  */
 describe('Event delivery', () => {
   let e2e: E2eApp;
@@ -40,7 +43,13 @@ describe('Event delivery', () => {
     e2e.logs.clear();
   });
 
+  /** Метрики обработки событий, consumer-а и RabbitMQ Worker-а. */
   async function metric(name: string, labels: Record<string, string> = {}): Promise<number> {
+    return metricValue(await e2e.workerMetrics(), name, labels) ?? 0;
+  }
+
+  /** Метрики API: HTTP и публикация Producer-а. */
+  async function apiMetric(name: string, labels: Record<string, string> = {}): Promise<number> {
     return metricValue(await e2e.metrics(), name, labels) ?? 0;
   }
 
@@ -59,8 +68,9 @@ describe('Event delivery', () => {
 
   describe('original task format', () => {
     it('processes a settlement and its rollback without the envelope fields', async () => {
+      const playerId = await createTestUser(e2e.prisma);
       const settled = await e2e.producer.publishSettled(
-        { currency: 'EUR', stake: '10.00', winAmount: '100.00' },
+        { playerId, currency: 'EUR', stake: '10.00', winAmount: '100.00' },
         { format: 'original' },
       );
       await e2e.waitForScore(settled.playerId, '108.000000');
@@ -73,7 +83,7 @@ describe('Event delivery', () => {
 
       await expect(findBet(e2e.prisma, settled.betId)).resolves.toMatchObject({
         status: 'ROLLED_BACK',
-        eventVersion: 2,
+        betVersion: 2,
       });
       // eventId события исходного формата — AMQP messageId.
       await expect(isEventProcessed(e2e.prisma, settled.eventId)).resolves.toBe(true);
@@ -92,18 +102,24 @@ describe('Event delivery', () => {
       const labels = { event_type: 'bet.settled', error_code: ErrorCode.VALIDATION_FAILED };
       const before = await metric('bet_event_dlq_total', labels);
       const event = settledEvent();
+      await registerPlayersOf(e2e.prisma, event);
 
-      await broker.publish(
-        'bet.events',
-        'bet.settled',
-        BetEventProducer.original(event),
-        properties,
-      );
+      // Версия ставки в заголовке есть: отказ только из-за messageId.
+      await broker.publish('bet.events', 'bet.settled', BetEventProducer.original(event), {
+        ...properties,
+        headers: { [HEADERS.betVersion]: 1 },
+      });
 
-      await broker.takeDeadLetters(1);
-      expect(await metric('bet_event_dlq_total', labels)).toBe(before + 1);
+      const [letter] = await broker.takeDeadLetters(1);
+      expect(letter?.queue).toBe(DEAD_LETTER_QUEUES.settled);
+      expect(letter?.headers[HEADERS.errorCode]).toBe(ErrorCode.VALIDATION_FAILED);
+      await eventually(async () => {
+        expect(await metric('bet_event_dlq_total', labels)).toBe(before + 1);
+      });
       expect(await findBet(e2e.prisma, event.betId)).toBeNull();
-      expect(e2e.logs.withMessage('Failed to process bet event')[0]).toMatchObject({
+      expect(
+        e2e.logs.withMessage('Failed to process bet event, event sent to DLQ')[0],
+      ).toMatchObject({
         errorCode: ErrorCode.VALIDATION_FAILED,
         violations: ['messageId:isUuid'],
       });
@@ -113,7 +129,7 @@ describe('Event delivery', () => {
       const event = settledEvent();
       const { eventType: _type, ...partial } = event;
 
-      await e2e.producer.publishRaw('bet.settled', partial, { messageId: event.eventId });
+      await e2e.producer.publishRaw('bet.settled', partial, { eventId: event.eventId });
 
       const [letter] = await broker.takeDeadLetters(1);
       expect(letter?.messageId).toBe(event.eventId);
@@ -124,6 +140,7 @@ describe('Event delivery', () => {
   describe('identifiers', () => {
     it('applies a rollback whose UUIDs are in upper case and treats its lower-case copy as a duplicate', async () => {
       const settled = await e2e.producer.publishSettled({
+        playerId: await createTestUser(e2e.prisma),
         currency: 'USD',
         stake: '1',
         winAmount: '20.00',
@@ -137,7 +154,7 @@ describe('Event delivery', () => {
         playerId: rollback.playerId.toUpperCase(),
       };
 
-      await e2e.producer.publishRaw('bet.rollback', upper, { messageId: upper.eventId });
+      await e2e.producer.publishRaw('bet.rollback', upper, { eventId: upper.eventId });
       await e2e.waitForScore(settled.playerId, '0.000000');
 
       const duplicates = await metric('bet_events_duplicate_total', { event_type: 'bet.rollback' });
@@ -147,19 +164,23 @@ describe('Event delivery', () => {
         { event_type: 'bet.rollback' },
         duplicates,
       );
-      expect(await broker.depth(BET_EVENTS_DEAD_LETTER_QUEUE)).toBe(0);
+      expect(await broker.deadLetterDepth()).toBe(0);
     });
 
     it('finds the player of an upper-case X-Player-Id header', async () => {
+      const playerId = await createTestUser(e2e.prisma);
       const settled = await e2e.producer.publishSettled({
+        playerId,
         currency: 'USD',
         stake: '1',
         winAmount: '7.00',
       });
       await e2e.waitForScore(settled.playerId, '7.000000');
 
+      // Identity — access token; заголовок совместимости в верхнем регистре совпадает с ним.
       const response = await e2e.http
         .get('/api/v1/leaderboard')
+        .set('Authorization', `Bearer ${accessTokenFor(e2e.api, playerId)}`)
         .set('X-Player-Id', settled.playerId.toUpperCase());
 
       expect(response.status).toBe(200);
@@ -172,18 +193,23 @@ describe('Event delivery', () => {
       const labels = { event_type: 'bet.settled', error_code: ErrorCode.EVENT_ID_CONFLICT };
       const before = await metric('bet_event_dlq_total', labels);
       const original = await e2e.producer.publishSettled({
+        playerId: await createTestUser(e2e.prisma),
         currency: 'USD',
         stake: '1',
         winAmount: '5.00',
       });
       await e2e.waitForScore(original.playerId, '5.000000');
+      // Игрок нового события не зарегистрирован: конфликт eventId проверяется раньше игрока.
       const reused = settledEvent({ eventId: original.eventId, winAmount: '500.00' });
 
       await e2e.producer.publish(reused);
 
       const [letter] = await broker.takeDeadLetters(1);
       expect(letter?.messageId).toBe(original.eventId);
-      expect(await metric('bet_event_dlq_total', labels)).toBe(before + 1);
+      expect(letter?.headers[HEADERS.errorCode]).toBe(ErrorCode.EVENT_ID_CONFLICT);
+      await eventually(async () => {
+        expect(await metric('bet_event_dlq_total', labels)).toBe(before + 1);
+      });
       expect(await findBet(e2e.prisma, reused.betId)).toBeNull();
       expect(await e2e.scoreOf(reused.playerId)).toBeNull();
     });
@@ -195,9 +221,11 @@ describe('Event delivery', () => {
       const retries = await metric('bet_event_retry_total', labels);
       const settled = settledEvent({ winAmount: '45.00' });
       const rollback = rollbackEvent(settled);
+      await registerPlayersOf(e2e.prisma, settled);
 
-      // Default exchange: routing key — имя очереди, а не тип события.
-      await broker.publish('', QUEUES.rollback, rollback, { messageId: rollback.eventId });
+      // Default exchange: routing key — имя очереди, а не тип события. Тип — из payload,
+      // копия для retry возвращается в bet.events с ключом типа (заголовок CC).
+      await broker.publish('', BET_EVENTS_QUEUE, rollback, { messageId: rollback.eventId });
       await waitForIncrease('bet_event_retry_total', labels, retries);
       await e2e.producer.publish(settled);
 
@@ -206,17 +234,18 @@ describe('Event delivery', () => {
           status: 'ROLLED_BACK',
         });
       });
-      expect(await broker.depth(BET_EVENTS_DEAD_LETTER_QUEUE)).toBe(0);
+      expect(await broker.deadLetterDepth()).toBe(0);
     });
 
     it('refuses a publication that no queue receives instead of losing it', async () => {
-      const unroutable = await metric('rabbitmq_errors_total', { kind: 'publish_unroutable' });
+      // Публикует API (Producer): счётчик — в метриках API.
+      const unroutable = await apiMetric('rabbitmq_errors_total', { kind: 'publish_unroutable' });
 
       await expect(
-        e2e.rabbitmq.publishEvent('bet.unknown', Buffer.from('{}'), {}),
+        e2e.apiRabbitmq.publishEvent('bet.unknown', Buffer.from('{}'), {}),
       ).rejects.toBeInstanceOf(UnroutableMessageError);
 
-      expect(await metric('rabbitmq_errors_total', { kind: 'publish_unroutable' })).toBe(
+      expect(await apiMetric('rabbitmq_errors_total', { kind: 'publish_unroutable' })).toBe(
         unroutable + 1,
       );
     });
@@ -225,8 +254,14 @@ describe('Event delivery', () => {
       const retryLabels = { event_type: 'bet.rollback', error_code: ErrorCode.BET_NOT_FOUND };
       const retries = await metric('bet_event_retry_total', retryLabels);
       const unroutable = await metric('rabbitmq_errors_total', { kind: 'publish_unroutable' });
-      await broker.deleteQueue(QUEUES.rollbackRetry);
+      // Первая попытка повтора идёт в очередь первой задержки.
+      const firstRetryQueue = broker.retryQueues[0];
+      if (firstRetryQueue === undefined) {
+        throw new Error('No retry queues are configured');
+      }
+      await broker.deleteQueue(firstRetryQueue);
       const settled = settledEvent({ winAmount: '12.00' });
+      await registerPlayersOf(e2e.prisma, settled);
 
       // Копию для retry некуда положить: публикация возвращена брокером, consumers на паузе.
       await e2e.producer.publish(rollbackEvent(settled));
@@ -249,7 +284,7 @@ describe('Event delivery', () => {
           status: 'ROLLED_BACK',
         });
       });
-      expect(await broker.depth(BET_EVENTS_DEAD_LETTER_QUEUE)).toBe(0);
+      expect(await broker.deadLetterDepth()).toBe(0);
       expect(await metric('app_consumers_paused', { reason: 'publisher' })).toBe(0);
     });
 
@@ -257,17 +292,18 @@ describe('Event delivery', () => {
       const cancelled = await metric('rabbitmq_errors_total', { kind: 'consumer_cancelled' });
 
       // Удаление очереди: брокер отменяет подписку (basic.cancel).
-      await broker.deleteQueue(QUEUES.settled);
+      await broker.deleteQueue(BET_EVENTS_QUEUE);
       await waitForIncrease('rabbitmq_errors_total', { kind: 'consumer_cancelled' }, cancelled);
       expect(
         e2e.logs.withMessage('Consumer cancelled by the broker, resubscribing', {
-          queue: QUEUES.settled,
+          queue: BET_EVENTS_QUEUE,
         }),
       ).toHaveLength(1);
 
       await e2e.waitUntilConsuming();
-      expect(await broker.consumers(QUEUES.settled)).toBe(1);
+      expect(await broker.consumers(BET_EVENTS_QUEUE)).toBe(1);
       const event = await e2e.producer.publishSettled({
+        playerId: await createTestUser(e2e.prisma),
         currency: 'USD',
         stake: '1',
         winAmount: '3.00',
@@ -302,7 +338,7 @@ describe('Event delivery', () => {
         'Request body is too large',
       ],
     ])('answers %s with a client error, not 500', async (_case, headers, body, status, message) => {
-      const unhandled = await metric('app_unhandled_errors_total', { source: 'http' });
+      const unhandled = await apiMetric('app_unhandled_errors_total', { source: 'http' });
 
       const response = await e2e.http
         .post('/api/v1/leaderboard')
@@ -312,7 +348,7 @@ describe('Event delivery', () => {
 
       expect(response.status).toBe(status);
       expect(response.body).toMatchObject({ statusCode: status, message });
-      expect(await metric('app_unhandled_errors_total', { source: 'http' })).toBe(unhandled);
+      expect(await apiMetric('app_unhandled_errors_total', { source: 'http' })).toBe(unhandled);
       expect(e2e.logs.withMessage('Unhandled HTTP error')).toHaveLength(0);
     });
 
@@ -324,7 +360,9 @@ describe('Event delivery', () => {
         .send('{"broken":');
 
       expect(response.status).toBe(400);
-      expect(response.body).toMatchObject({ statusCode: 400, error: 'Bad Request' });
+      // Формат ошибок API (§10.4): statusCode, code, message, details, requestId.
+      expect(response.body).toMatchObject({ statusCode: 400, details: [] });
+      expect(typeof (response.body as { code?: unknown }).code).toBe('string');
       expect(e2e.logs.withMessage('Unhandled HTTP error')).toHaveLength(0);
     });
   });

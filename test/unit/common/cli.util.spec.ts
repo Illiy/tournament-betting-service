@@ -7,7 +7,7 @@ import {
   parseJsonOption,
   runCli,
   useCliLogLevel,
-} from '../../../src/common/utils/cli.util';
+} from '../../../apps/api/src/common/utils/cli.util';
 
 /** Ошибка, которой заглушка process.exit прерывает выполнение вместо выхода из Jest. */
 class ExitCalled extends Error {
@@ -33,6 +33,22 @@ describe('parseCliArgs', () => {
 
   afterEach(() => {
     jest.restoreAllMocks();
+  });
+
+  it('ignores the leading -- that pnpm passes to the script', () => {
+    const { values } = parseCliArgs({ args: ['--', '--bet', 'b-1'], options, strict: true });
+    expect(values.bet).toBe('b-1');
+  });
+
+  it('reads process.argv without the leading -- when no args are given', () => {
+    const original = process.argv;
+    process.argv = ['node', 'script.ts', '--', '--bet', 'b-2'];
+    try {
+      const { values } = parseCliArgs({ options, strict: true });
+      expect(values.bet).toBe('b-2');
+    } finally {
+      process.argv = original;
+    }
   });
 
   it('returns the parsed values with defaults', () => {

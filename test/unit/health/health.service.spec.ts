@@ -1,17 +1,22 @@
-import { HealthService } from '../../../src/health/health.service';
-import type { PrismaService } from '../../../src/infrastructure/database/prisma.service';
+import type { HealthProfile } from '../../../apps/api/src/health/health.constants';
+import { HealthService } from '../../../apps/api/src/health/health.service';
+import type { PrismaService } from '../../../apps/api/src/infrastructure/database/prisma.service';
 import {
   type ConsumerPauseReason,
   MetricsService,
-} from '../../../src/infrastructure/metrics/metrics.service';
+} from '../../../apps/api/src/infrastructure/metrics/metrics.service';
 import type {
   ConsumerState,
   RabbitMQService,
-} from '../../../src/infrastructure/rabbitmq/rabbitmq.service';
+} from '../../../apps/api/src/infrastructure/rabbitmq/rabbitmq.service';
 import { metricValue } from '../../support/metrics';
 
-/** Readiness (§22.5): какие состояния RabbitMQ и PostgreSQL делают сервис неготовым (DEC-037). */
-describe('HealthService', () => {
+/**
+ * Readiness (§22.5): какие состояния RabbitMQ и PostgreSQL делают процесс неготовым (DEC-037).
+ * Worker потребляет сообщения — ему нужна активная подписка; API только публикует — ему
+ * достаточно соединения с брокером (§4.1).
+ */
+describe('HealthService (worker)', () => {
   let queryRaw: jest.Mock;
   let rabbitmq: {
     isConnected: jest.Mock<boolean, []>;
@@ -31,7 +36,7 @@ describe('HealthService', () => {
     metrics = new MetricsService();
     // Проверка базы идёт через пул API (DEC-036): пул событий может быть занят целиком.
     const prisma = { api: { $queryRaw: queryRaw } } as unknown as PrismaService;
-    health = new HealthService(prisma, rabbitmq as unknown as RabbitMQService, metrics);
+    health = new HealthService(prisma, rabbitmq as unknown as RabbitMQService, metrics, 'worker');
   });
 
   afterEach(() => {
@@ -111,5 +116,84 @@ describe('HealthService', () => {
     expect(metricValue(exposition, 'app_dependency_up', { dependency: 'postgres' })).toBe(0);
     expect(metricValue(exposition, 'app_dependency_up', { dependency: 'rabbitmq' })).toBe(1);
     expect(metricValue(exposition, 'app_shutdown_in_progress')).toBe(0);
+  });
+});
+
+describe('HealthService (api)', () => {
+  let queryRaw: jest.Mock;
+  let rabbitmq: {
+    isConnected: jest.Mock<boolean, []>;
+    consumerState: jest.Mock<ConsumerState, []>;
+    pausedFor: jest.Mock<ConsumerPauseReason[], []>;
+  };
+  let metrics: MetricsService;
+
+  const create = (profile?: HealthProfile): HealthService => {
+    const prisma = { api: { $queryRaw: queryRaw } } as unknown as PrismaService;
+    return profile === undefined
+      ? new HealthService(prisma, rabbitmq as unknown as RabbitMQService, metrics)
+      : new HealthService(prisma, rabbitmq as unknown as RabbitMQService, metrics, profile);
+  };
+
+  beforeEach(() => {
+    queryRaw = jest.fn().mockResolvedValue([{ result: 1 }]);
+    // У API consumers нет: подписок не бывает, consumerState() всегда 'inactive'.
+    rabbitmq = {
+      isConnected: jest.fn(() => true),
+      consumerState: jest.fn((): ConsumerState => 'inactive'),
+      pausedFor: jest.fn((): ConsumerPauseReason[] => []),
+    };
+    metrics = new MetricsService();
+  });
+
+  it('is ready with PostgreSQL and the RabbitMQ connection, without any consumer', async () => {
+    await expect(create('api').readiness()).resolves.toEqual({
+      status: 'ok',
+      checks: { database: 'up', rabbitmq: 'up', shutdown: 'running' },
+    });
+    expect(rabbitmq.consumerState).not.toHaveBeenCalled();
+  });
+
+  it('uses the API checks by default', async () => {
+    await expect(create().readiness()).resolves.toMatchObject({ status: 'ok' });
+  });
+
+  it('reports RabbitMQ down when the publisher connection is lost', async () => {
+    rabbitmq.isConnected.mockReturnValue(false);
+
+    await expect(create('api').readiness()).resolves.toEqual({
+      status: 'error',
+      checks: { database: 'up', rabbitmq: 'down', shutdown: 'running' },
+    });
+  });
+
+  it('reports PostgreSQL down when SELECT 1 fails', async () => {
+    queryRaw.mockRejectedValue(new Error('connect ECONNREFUSED'));
+
+    await expect(create('api').readiness()).resolves.toEqual({
+      status: 'error',
+      checks: { database: 'down', rabbitmq: 'up', shutdown: 'running' },
+    });
+  });
+
+  it('stops being ready as soon as the shutdown starts', async () => {
+    const health = create('api');
+    health.onModuleDestroy();
+
+    await expect(health.readiness()).resolves.toMatchObject({
+      status: 'error',
+      checks: { shutdown: 'in_progress' },
+    });
+    expect(metricValue(await metrics.render(), 'app_shutdown_in_progress')).toBe(1);
+  });
+
+  it('exports readiness of the API process on every scrape', async () => {
+    create('api').onModuleInit();
+
+    const exposition = await metrics.render();
+
+    expect(metricValue(exposition, 'app_ready')).toBe(1);
+    expect(metricValue(exposition, 'app_dependency_up', { dependency: 'postgres' })).toBe(1);
+    expect(metricValue(exposition, 'app_dependency_up', { dependency: 'rabbitmq' })).toBe(1);
   });
 });

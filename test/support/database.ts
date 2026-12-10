@@ -1,4 +1,4 @@
-import type { PrismaService } from '../../src/infrastructure/database/prisma.service';
+import type { PrismaService } from '../../apps/api/src/infrastructure/database/prisma.service';
 import { eventually } from './wait';
 
 /** Строка bets; денежные значения — строки, как их хранит NUMERIC. */
@@ -11,8 +11,48 @@ export interface BetRow {
   exchangeRateUsd: string | null;
   scoreAwarded: string | null;
   status: 'PENDING' | 'SETTLED' | 'ROLLED_BACK';
-  eventVersion: number;
+  /** Последняя применённая версия ставки (§27.5): 0 — PENDING, 1 — settlement, 2 — rollback. */
+  betVersion: number;
+  /** Версия snapshot курсов, по которой рассчитаны очки (§6.6); null — PENDING. */
+  rateConfigVersion: string | null;
   settledAt: string | null;
+}
+
+/** Запись inbox (processed_events, §26.7). */
+export interface InboxRow {
+  eventId: string;
+  eventType: 'bet.settled' | 'bet.rollback';
+  payloadHash: string;
+  schemaVersion: number | null;
+  betId: string;
+  betVersion: number;
+}
+
+/** Запись диагностики события (event_diagnostics, §24.5). */
+export interface DiagnosticRow {
+  eventId: string | null;
+  eventType: string | null;
+  betId: string | null;
+  playerId: string | null;
+  correlationId: string | null;
+  stage: string;
+  routingKey: string | null;
+  queue: string | null;
+  attempt: number | null;
+  redelivered: boolean | null;
+  errorCode: string | null;
+  message: string | null;
+}
+
+/** Запись журнала действий администратора (admin_audit_log, §31.2). */
+export interface AuditRow {
+  actorId: string | null;
+  actor: string;
+  action: string;
+  target: string | null;
+  reason: string | null;
+  requestId: string | null;
+  details: unknown;
 }
 
 export interface LedgerRow {
@@ -23,7 +63,19 @@ export interface LedgerRow {
   amount: string;
 }
 
-const TABLES = ['score_ledger', 'bets', 'player_scores', 'processed_events'] as const;
+// users и IAM-таблицы очищаются вместе со scoring-таблицами: bets, player_scores и score_ledger
+// ссылаются на users (§23.4). currency_rate_snapshots не очищается: snapshot регистрирует Worker.
+const TABLES = [
+  'score_ledger',
+  'bets',
+  'player_scores',
+  'processed_events',
+  'refresh_tokens',
+  'auth_sessions',
+  'admin_audit_log',
+  'event_diagnostics',
+  'users',
+] as const;
 export type Table = (typeof TABLES)[number];
 
 /** Пустые таблицы перед каждым тестом. */
@@ -42,7 +94,8 @@ export async function findBet(prisma: PrismaService, betId: string): Promise<Bet
       exchange_rate_usd::text AS "exchangeRateUsd",
       score_awarded::text AS "scoreAwarded",
       status::text AS status,
-      event_version AS "eventVersion",
+      bet_version AS "betVersion",
+      rate_config_version AS "rateConfigVersion",
       to_char(settled_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "settledAt"
     FROM bets
     WHERE bet_id = ${betId}::uuid
@@ -83,6 +136,68 @@ export async function isEventProcessed(prisma: PrismaService, eventId: string): 
   return rows[0]?.found ?? false;
 }
 
+/** Запись inbox события; null — событие не зарегистрировано. */
+export async function inboxEntry(prisma: PrismaService, eventId: string): Promise<InboxRow | null> {
+  const rows = await prisma.$queryRaw<InboxRow[]>`
+    SELECT
+      event_id::text AS "eventId",
+      event_type AS "eventType",
+      payload_hash AS "payloadHash",
+      schema_version AS "schemaVersion",
+      bet_id::text AS "betId",
+      bet_version AS "betVersion"
+    FROM processed_events
+    WHERE event_id = ${eventId}::uuid
+  `;
+  return rows[0] ?? null;
+}
+
+/**
+ * Диагностика событий по порядку записи: все записи или записи одного события / ставки.
+ * Диагностика пишется best effort после ACK, поэтому тесты ждут её через eventually.
+ */
+export async function diagnostics(
+  prisma: PrismaService,
+  filter: { eventId?: string; betId?: string } = {},
+): Promise<DiagnosticRow[]> {
+  return prisma.$queryRaw<DiagnosticRow[]>`
+    SELECT
+      event_id::text AS "eventId",
+      event_type AS "eventType",
+      bet_id::text AS "betId",
+      player_id::text AS "playerId",
+      correlation_id AS "correlationId",
+      stage,
+      routing_key AS "routingKey",
+      queue,
+      attempt,
+      redelivered,
+      error_code AS "errorCode",
+      message
+    FROM event_diagnostics
+    WHERE (${filter.eventId ?? null}::uuid IS NULL OR event_id = ${filter.eventId ?? null}::uuid)
+      AND (${filter.betId ?? null}::uuid IS NULL OR bet_id = ${filter.betId ?? null}::uuid)
+    ORDER BY created_at, id
+  `;
+}
+
+/** Журнал действий администратора по порядку записи. */
+export async function auditEntries(prisma: PrismaService, action?: string): Promise<AuditRow[]> {
+  return prisma.$queryRaw<AuditRow[]>`
+    SELECT
+      actor_id::text AS "actorId",
+      actor,
+      action,
+      target,
+      reason,
+      request_id AS "requestId",
+      details
+    FROM admin_audit_log
+    WHERE (${action ?? null}::text IS NULL OR action = ${action ?? null}::text)
+    ORDER BY created_at, id
+  `;
+}
+
 export async function countRows(prisma: PrismaService, table: Table): Promise<number> {
   const rows = await prisma.$queryRawUnsafe<Array<{ count: bigint }>>(
     `SELECT COUNT(*) AS count FROM ${table}`,
@@ -109,7 +224,8 @@ export async function scoreLedgerMismatches(
       FROM score_ledger
       GROUP BY player_id
     ) l ON l.player_id = s.player_id
-    WHERE s.total_score IS DISTINCT FROM l.balance
+    -- Нулевая строка рейтинга без записей журнала (новый игрок, v1.4) согласована с журналом.
+    WHERE s.player_id IS NULL OR s.total_score IS DISTINCT FROM COALESCE(l.balance, 0)
   `;
 }
 

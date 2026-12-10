@@ -1,10 +1,10 @@
-import type { PrismaClient } from '../../src/infrastructure/database/generated/prisma/client';
+import type { PrismaClient } from '../../apps/api/src/infrastructure/database/generated/prisma/client';
 import {
   classifyDatabaseError,
   sqlStateOf,
-} from '../../src/infrastructure/database/database-errors';
+} from '../../apps/api/src/infrastructure/database/database-errors';
 import { findBet, isEventProcessed, playerScore, resetDatabase } from '../support/database';
-import { settledEvent, uuid } from '../support/events';
+import { registerPlayersOf, settledEvent, uuid } from '../support/events';
 import {
   createIntegrationContext,
   failureOf,
@@ -105,6 +105,7 @@ describe('Database pools and timeouts', () => {
 
   it('gives up waiting for a row lock after lock_timeout and applies nothing', async () => {
     const first = settledEvent();
+    await registerPlayersOf(ctx.prisma, first);
     await ctx.settled.handle(first);
     const next = settledEvent({ playerId: first.playerId, winAmount: '10.00' });
 
@@ -170,8 +171,11 @@ describe('Database pools and timeouts', () => {
           });
 
           expect(Date.now() - started).toBeLessThan(2_000);
+          // Игрок события регистрируется через пул основного контекста: пул events занят.
+          const event = settledEvent();
+          await registerPlayersOf(ctx.prisma, event);
           // Обработка событий тем временем ждёт свободное соединение своего пула.
-          const waiting = small.settled.handle(settledEvent());
+          const waiting = small.settled.handle(event);
           await eventually(() => expect(small.prisma.pool.waitingCount).toBe(1));
           holders[0]?.release();
           await expect(waiting).resolves.toEqual({ outcome: 'processed' });

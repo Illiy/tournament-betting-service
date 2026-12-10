@@ -2,7 +2,7 @@ import { Writable } from 'node:stream';
 
 import { type DynamicModule, Module } from '@nestjs/common';
 
-import { LOG_DESTINATION } from '../../src/infrastructure/logger/logger.module';
+import { LOG_DESTINATION } from '../../apps/api/src/infrastructure/logger/logger.module';
 
 /** Запись лога Pino после JSON.parse. */
 export type LogRecord = Record<string, unknown> & { level?: string; message?: string };

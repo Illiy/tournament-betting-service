@@ -1,4 +1,4 @@
-import { MetricsService } from '../../../src/infrastructure/metrics/metrics.service';
+import { MetricsService } from '../../../apps/api/src/infrastructure/metrics/metrics.service';
 import { metricValue } from '../../support/metrics';
 
 /** Имена серий приложения: стандартные метрики Node.js и process_* не входят. */
@@ -84,7 +84,8 @@ describe('MetricsService', () => {
         error_code: 'DATABASE_TIMEOUT',
       }),
     ).toBe(0);
-    for (const statusCode of ['200', '400', '500', '503']) {
+    // 401 и 403: рейтинг требует access token, X-Player-Id обязан совпадать с ним (§23.10).
+    for (const statusCode of ['200', '400', '401', '403', '500', '503']) {
       expect(metricValue(output, 'leaderboard_request_total', { status_code: statusCode })).toBe(0);
       expect(
         metricValue(output, 'leaderboard_request_duration_seconds_count', {
@@ -92,10 +93,60 @@ describe('MetricsService', () => {
         }),
       ).toBe(0);
     }
-    for (const statusCode of ['400', '500', '503']) {
+    for (const statusCode of ['400', '401', '403', '500', '503']) {
       expect(
         metricValue(output, 'leaderboard_request_errors_total', { status_code: statusCode }),
       ).toBe(0);
+    }
+  });
+
+  // Сообщение, тип которого не определён (routing key не является типом события, тело
+  // нечитаемо), тоже считается: метка `unknown`, а не пропуск в метриках.
+  it('starts the event series of an unknown event type at zero as well', async () => {
+    const output = await new MetricsService().render();
+
+    for (const name of [
+      'bet_events_received_total',
+      'bet_events_processed_total',
+      'bet_events_duplicate_total',
+    ]) {
+      expect(metricValue(output, name, { event_type: 'unknown' })).toBe(0);
+    }
+    for (const outcome of ['processed', 'duplicate', 'retry', 'dead_lettered', 'requeued']) {
+      expect(
+        metricValue(output, 'bet_event_processing_duration_seconds_count', {
+          event_type: 'unknown',
+          outcome,
+        }),
+      ).toBe(0);
+    }
+    // Транзакций у события неизвестного типа нет: серии операции `unknown` не создаются.
+    expect(output).not.toContain('operation="unknown"');
+  });
+
+  // §29.3: алерт DLQ считает increase() по коду — каждый код новых правил есть с нуля.
+  it.each([
+    'BET_VERSION_GAP',
+    'BET_NOT_FOUND',
+    'STALE_BET_VERSION',
+    'BET_VERSION_CONFLICT',
+    'PLAYER_NOT_FOUND',
+    'EVENT_ID_CONFLICT',
+    'UNSUPPORTED_SCHEMA_VERSION',
+    'DECIMAL_SCALE_EXCEEDED',
+    'RATE_SNAPSHOT_NOT_FOUND',
+    'MALFORMED_MESSAGE',
+  ])('starts the failure, retry and DLQ series of %s at zero', async (errorCode) => {
+    const output = await new MetricsService().render();
+
+    for (const eventType of ['bet.settled', 'bet.rollback', 'unknown']) {
+      for (const name of [
+        'bet_events_failed_total',
+        'bet_event_retry_total',
+        'bet_event_dlq_total',
+      ]) {
+        expect(metricValue(output, name, { event_type: eventType, error_code: errorCode })).toBe(0);
+      }
     }
   });
 

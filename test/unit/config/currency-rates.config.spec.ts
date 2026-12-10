@@ -1,4 +1,7 @@
-import { parseCurrencyRates } from '../../../src/config/currency-rates.config';
+import {
+  parseCurrencyRates,
+  parseCurrencyScales,
+} from '../../../apps/api/src/config/currency-rates.config';
 
 /** §7.2: формат CURRENCY_RATES_USD и правила курсов. */
 describe('parseCurrencyRates', () => {
@@ -52,5 +55,37 @@ describe('parseCurrencyRates', () => {
     ['USD:2,EUR:1.08', 'rate of USD must be equal to 1'],
   ])('rejects %j: %s', (raw, message) => {
     expect(() => parseCurrencyRates(raw)).toThrow(`CURRENCY_RATES_USD: ${message}`);
+  });
+});
+
+/** §25.5: допустимое число дробных знаков входной суммы по валюте (CURRENCY_SCALES). */
+describe('parseCurrencyScales', () => {
+  const rates = parseCurrencyRates('USD:1,EUR:1.08,THB:0.031,BTC:95000');
+
+  it('parses CODE:SCALE pairs for every currency with a rate', () => {
+    expect([...parseCurrencyScales('USD:2,EUR:2,THB:2,BTC:8', rates).entries()]).toEqual([
+      ['USD', 2],
+      ['EUR', 2],
+      ['THB', 2],
+      ['BTC', 8],
+    ]);
+  });
+
+  it('tolerates spaces around entries and allows scale 0', () => {
+    const scales = parseCurrencyScales(' USD:2 , EUR:0 ', parseCurrencyRates('USD:1,EUR:1.08'));
+    expect(scales.get('EUR')).toBe(0);
+  });
+
+  it.each([
+    ['USD:2,EUR:2,THB:2', 'scale of BTC is required (it has a rate)'],
+    ['USD:2,EUR:2,THB:2,BTC:8,GBP:2', 'GBP has no rate in CURRENCY_RATES_USD'],
+    ['USD:2,EUR:2,THB:2,BTC:9', 'scale of BTC must be at most 8'],
+    ['USD:2,EUR:2,THB:2,BTC:8,USD:2', 'currency "USD" is listed more than once'],
+    ['USD:2,EUR:-1,THB:2,BTC:8', 'invalid entry "EUR:-1", expected CODE:SCALE (0-8)'],
+    ['USD:2,EUR:10,THB:2,BTC:8', 'invalid entry "EUR:10", expected CODE:SCALE (0-8)'],
+    ['usd:2', 'invalid entry "usd:2", expected CODE:SCALE (0-8)'],
+    ['', 'invalid entry "", expected CODE:SCALE (0-8)'],
+  ])('rejects %j: %s', (raw, message) => {
+    expect(() => parseCurrencyScales(raw, rates)).toThrow(`CURRENCY_SCALES: ${message}`);
   });
 });

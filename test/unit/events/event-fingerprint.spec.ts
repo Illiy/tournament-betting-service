@@ -2,16 +2,17 @@ import {
   canonicalAmount,
   canonicalInstant,
   eventFingerprint,
-} from '../../../src/modules/events/event-fingerprint';
+} from '../../../apps/api/src/modules/events/event-fingerprint';
 import type {
   BetRollbackEvent,
   BetSettledEvent,
-} from '../../../src/modules/events/interfaces/bet-event.interface';
+} from '../../../apps/api/src/modules/events/interfaces/bet-event.interface';
 
 const settled: BetSettledEvent = {
   eventId: 'f11a2d1a-6e8f-4d6c-a6c4-9c52b6d45d1e',
   eventType: 'bet.settled',
-  eventVersion: 1,
+  schemaVersion: 1,
+  betVersion: 1,
   occurredAt: '2026-12-10T10:00:01.000Z',
   betId: '8c8f1e6a-93f5-4b13-9bb0-0e9d7e2a1b01',
   playerId: '550e8400-e29b-41d4-a716-446655440000',
@@ -24,13 +25,14 @@ const settled: BetSettledEvent = {
 const rollback: BetRollbackEvent = {
   eventId: '9c31b7e3-56d0-4db6-9a20-6a8bdb9a0021',
   eventType: 'bet.rollback',
-  eventVersion: 2,
+  schemaVersion: 1,
+  betVersion: 2,
   occurredAt: '2026-12-10T10:05:00.000Z',
   betId: settled.betId,
   playerId: settled.playerId,
 };
 
-/** DEC-040: отпечаток содержимого события — дубликат или повторно использованный eventId. */
+/** §26.7: отпечаток содержимого события — дубликат или повторно использованный eventId. */
 describe('eventFingerprint', () => {
   it('is a SHA-256 hex digest', () => {
     expect(eventFingerprint(settled)).toMatch(/^[0-9a-f]{64}$/);
@@ -42,6 +44,8 @@ describe('eventFingerprint', () => {
     ['the same amounts written differently', { stake: '50', winAmount: '120.500000' }],
     ['the same instant in another time zone', { settledAt: '2026-12-10T13:00:00+03:00' }],
     ['the same instant without seconds', { settledAt: '2026-12-10T10:00Z' }],
+    // Версия схемы — формат записи, а не содержание события; хранится отдельной колонкой (§27.1).
+    ['the original format without schemaVersion', { schemaVersion: null }],
   ])('does not change with %s', (_case, change) => {
     expect(eventFingerprint({ ...settled, ...change })).toBe(eventFingerprint(settled));
   });
@@ -53,7 +57,7 @@ describe('eventFingerprint', () => {
     ['betId', { betId: '00000000-0000-4000-8000-000000000002' }],
     ['playerId', { playerId: '00000000-0000-4000-8000-000000000003' }],
     ['settledAt', { settledAt: '2026-12-10T10:00:00.001Z' }],
-    ['eventVersion', { eventVersion: 2 }],
+    ['betVersion', { betVersion: 2 }],
   ])('changes with %s', (_case, change) => {
     expect(eventFingerprint({ ...settled, ...change })).not.toBe(eventFingerprint(settled));
   });
@@ -63,7 +67,7 @@ describe('eventFingerprint', () => {
     expect(eventFingerprint({ ...rollback, occurredAt: '2027-01-01T00:00:00Z' })).toBe(
       eventFingerprint(rollback),
     );
-    expect(eventFingerprint({ ...rollback, eventVersion: 3 })).not.toBe(eventFingerprint(rollback));
+    expect(eventFingerprint({ ...rollback, betVersion: 3 })).not.toBe(eventFingerprint(rollback));
   });
 
   it.each([

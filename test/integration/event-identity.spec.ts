@@ -1,6 +1,6 @@
-import { ErrorCode } from '../../src/common/exceptions/error-codes';
-import { EventIdConflictError } from '../../src/common/exceptions/event-processing.exceptions';
-import { BetsRepository } from '../../src/modules/bets/bets.repository';
+import { ErrorCode } from '../../apps/api/src/common/exceptions/error-codes';
+import { EventIdConflictError } from '../../apps/api/src/common/exceptions/event-processing.exceptions';
+import { BetsRepository } from '../../apps/api/src/modules/bets/bets.repository';
 import {
   countRows,
   findBet,
@@ -10,7 +10,7 @@ import {
   scoreLedgerMismatches,
   waitForBlockedSessions,
 } from '../support/database';
-import { rollbackEvent, settledEvent } from '../support/events';
+import { registerPlayersOf, rollbackEvent, settledEvent } from '../support/events';
 import { lockTaken, PausingBetsRepository } from '../support/failpoints';
 import {
   createIntegrationContext,
@@ -20,8 +20,9 @@ import {
 } from '../support/integration';
 
 /**
- * Повторно использованный eventId (DEC-040): повтор с тем же содержимым — дубликат,
- * с другим — конфликт EVENT_ID_CONFLICT, ничего не применяется.
+ * Повторно использованный eventId (§26.7): повтор с тем же содержимым — дубликат,
+ * с другим типом или содержимым — integrity error EVENT_ID_CONFLICT (permanent, в DLQ),
+ * ничего не применяется.
  */
 describe('Event identity in the inbox', () => {
   let ctx: IntegrationContext;
@@ -51,6 +52,7 @@ describe('Event identity in the inbox', () => {
 
   it('stores the fingerprint of every processed event', async () => {
     const settled = settledEvent();
+    await registerPlayersOf(ctx.prisma, settled);
     await ctx.settled.handle(settled);
     const rollback = rollbackEvent(settled);
     await ctx.rollback.handle(rollback);
@@ -61,28 +63,37 @@ describe('Event identity in the inbox', () => {
 
   it('rejects a settlement that reuses an eventId with other content and applies nothing', async () => {
     const original = settledEvent({ winAmount: '25.50' });
-    await ctx.settled.handle(original);
     const reused = settledEvent({ eventId: original.eventId, winAmount: '999.00' });
+    await registerPlayersOf(ctx.prisma, original, reused);
+    await ctx.settled.handle(original);
 
     const error = await failureOf(ctx.settled.handle(reused));
 
     expect(error).toBeInstanceOf(EventIdConflictError);
-    expect(error).toMatchObject({ code: ErrorCode.EVENT_ID_CONFLICT, category: 'conflict' });
+    expect(error).toMatchObject({
+      code: ErrorCode.EVENT_ID_CONFLICT,
+      category: 'permanent',
+      details: { eventId: original.eventId, registeredEventType: 'bet.settled' },
+    });
     await expect(findBet(ctx.prisma, reused.betId)).resolves.toBeNull();
-    await expect(playerScore(ctx.prisma, reused.playerId)).resolves.toBeNull();
+    await expect(playerScore(ctx.prisma, reused.playerId)).resolves.toBe('0.000000');
     await expect(playerScore(ctx.prisma, original.playerId)).resolves.toBe('25.500000');
     await expect(countRows(ctx.prisma, 'processed_events')).resolves.toBe(1);
   });
 
   it('rejects a rollback that reuses the eventId of a settlement', async () => {
     const settled = settledEvent();
+    await registerPlayersOf(ctx.prisma, settled);
     await ctx.settled.handle(settled);
 
     const error = await failureOf(
       ctx.rollback.handle(rollbackEvent(settled, { eventId: settled.eventId })),
     );
 
-    expect(error).toMatchObject({ code: ErrorCode.EVENT_ID_CONFLICT });
+    expect(error).toMatchObject({
+      code: ErrorCode.EVENT_ID_CONFLICT,
+      details: { registeredEventType: 'bet.settled' },
+    });
     expect((await findBet(ctx.prisma, settled.betId))?.status).toBe('SETTLED');
     await expect(ledgerEntries(ctx.prisma)).resolves.toHaveLength(1);
   });
@@ -90,6 +101,7 @@ describe('Event identity in the inbox', () => {
   it('rejects a rollback that reuses an eventId for another bet', async () => {
     const first = settledEvent();
     const second = settledEvent();
+    await registerPlayersOf(ctx.prisma, first, second);
     await ctx.settled.handle(first);
     await ctx.settled.handle(second);
     const rollback = rollbackEvent(first);
@@ -110,6 +122,7 @@ describe('Event identity in the inbox', () => {
       settledAt: '2026-05-04T13:15:30.500+03:00',
       occurredAt: '2026-05-04T10:15:31Z',
     });
+    await registerPlayersOf(ctx.prisma, original);
     await ctx.settled.handle(original);
     // Те же значения в другой записи и с другим временем публикации.
     const resent = {
@@ -124,23 +137,36 @@ describe('Event identity in the inbox', () => {
     await expect(playerScore(ctx.prisma, original.playerId)).resolves.toBe('120.500000');
   });
 
-  it('treats a redelivery of an event processed before fingerprints as a duplicate', async () => {
+  // §26.7: у каждой строки inbox есть отпечаток содержимого — без него повтор не отличить
+  // от повторно использованного eventId.
+  it('keeps a fingerprint in every inbox row', async () => {
     const event = settledEvent();
+    await registerPlayersOf(ctx.prisma, event);
     await ctx.settled.handle(event);
-    // Строка, записанная до миграции payload_hash.
-    await ctx.prisma.$executeRaw`
-      UPDATE processed_events SET payload_hash = NULL WHERE event_id = ${event.eventId}::uuid
-    `;
 
-    await expect(ctx.settled.handle({ ...event, winAmount: '999' })).resolves.toEqual({
-      outcome: 'duplicate',
+    await expect(
+      ctx.prisma.$executeRaw`
+        UPDATE processed_events SET payload_hash = NULL WHERE event_id = ${event.eventId}::uuid
+      `,
+    ).rejects.toThrow(/payload_hash|null value/i);
+  });
+
+  it('treats a reused eventId of another version of the same bet as a conflict', async () => {
+    const settled = settledEvent();
+    await registerPlayersOf(ctx.prisma, settled);
+    await ctx.settled.handle(settled);
+
+    // Тот же eventId, та же ставка, но другая версия — это другое событие.
+    await expect(ctx.settled.handle({ ...settled, betVersion: 2 })).rejects.toMatchObject({
+      code: ErrorCode.EVENT_ID_CONFLICT,
     });
-    await expect(playerScore(ctx.prisma, event.playerId)).resolves.toBe('25.500000');
+    await expect(countRows(ctx.prisma, 'processed_events')).resolves.toBe(1);
   });
 
   it('rejects a reused eventId that waited for the uncommitted original', async () => {
     const original = settledEvent({ winAmount: '25.50' });
     const reused = settledEvent({ eventId: original.eventId, winAmount: '999.00' });
+    await registerPlayersOf(ctx.prisma, original, reused);
 
     await withIntegrationContext(
       { overrides: [{ provide: BetsRepository, useClass: PausingBetsRepository }] },

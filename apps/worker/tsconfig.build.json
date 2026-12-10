@@ -1,0 +1,14 @@
+{
+  // Сборка Worker (`pnpm --filter worker build` → nest build). Worker импортирует модули общей
+  // backend-кодовой базы из ../api/src; rootDir — корень проекта, поэтому в dist они лежат рядом:
+  //   dist/apps/worker/src/main.js — Worker, dist/apps/api/src/** — общий код.
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "rootDir": "../..",
+    "outDir": "./dist",
+    "incremental": false,
+    "types": ["node"]
+  },
+  "include": ["src/**/*.ts"],
+  "exclude": ["node_modules", "dist", "**/*.spec.ts"]
+}

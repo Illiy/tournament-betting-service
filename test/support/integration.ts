@@ -2,23 +2,29 @@ import type { Type } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
 import { Test, type TestingModule } from '@nestjs/testing';
 
-import { appConfig, configModuleOptions, loadAppConfig } from '../../src/config/configuration';
-import { DatabaseModule } from '../../src/infrastructure/database/database.module';
-import { PrismaService } from '../../src/infrastructure/database/prisma.service';
-import { TransactionRunner } from '../../src/infrastructure/database/transaction-runner.service';
-import { LoggerModule } from '../../src/infrastructure/logger/logger.module';
-import { MetricsModule } from '../../src/infrastructure/metrics/metrics.module';
-import { MetricsServer } from '../../src/infrastructure/metrics/metrics.server';
-import { BetsRepository } from '../../src/modules/bets/bets.repository';
-import { BetsService } from '../../src/modules/bets/bets.service';
-import { PlayerScoresRepository } from '../../src/modules/bets/player-scores.repository';
-import { ScoreLedgerRepository } from '../../src/modules/bets/score-ledger.repository';
-import { BetRollbackHandler } from '../../src/modules/events/handlers/bet-rollback.handler';
-import { BetSettledHandler } from '../../src/modules/events/handlers/bet-settled.handler';
-import { ProcessedEventsRepository } from '../../src/modules/events/processed-events.repository';
-import { LeaderboardRepository } from '../../src/modules/leaderboard/leaderboard.repository';
-import { LeaderboardService } from '../../src/modules/leaderboard/leaderboard.service';
-import { ScoringModule } from '../../src/modules/scoring/scoring.module';
+import {
+  appConfig,
+  configModuleOptions,
+  loadAppConfig,
+} from '../../apps/api/src/config/configuration';
+import { DatabaseModule } from '../../apps/api/src/infrastructure/database/database.module';
+import { PrismaService } from '../../apps/api/src/infrastructure/database/prisma.service';
+import { TransactionRunner } from '../../apps/api/src/infrastructure/database/transaction-runner.service';
+import { LoggerModule } from '../../apps/api/src/infrastructure/logger/logger.module';
+import { MetricsModule } from '../../apps/api/src/infrastructure/metrics/metrics.module';
+import { MetricsServer } from '../../apps/api/src/infrastructure/metrics/metrics.server';
+import { BetsRepository } from '../../apps/api/src/modules/bets/bets.repository';
+import { BetsService } from '../../apps/api/src/modules/bets/bets.service';
+import { PlayerScoresRepository } from '../../apps/api/src/modules/bets/player-scores.repository';
+import { PlayersRepository } from '../../apps/api/src/modules/bets/players.repository';
+import { ScoreLedgerRepository } from '../../apps/api/src/modules/bets/score-ledger.repository';
+import { BetRollbackHandler } from '../../apps/api/src/modules/events/handlers/bet-rollback.handler';
+import { BetSettledHandler } from '../../apps/api/src/modules/events/handlers/bet-settled.handler';
+import { ProcessedEventsRepository } from '../../apps/api/src/modules/events/processed-events.repository';
+import { LeaderboardRepository } from '../../apps/api/src/modules/leaderboard/leaderboard.repository';
+import { LeaderboardService } from '../../apps/api/src/modules/leaderboard/leaderboard.service';
+import { CurrencyRateSnapshotService } from '../../apps/api/src/modules/scoring/currency-rate-snapshot.service';
+import { ScoringModule } from '../../apps/api/src/modules/scoring/scoring.module';
 import { capturedLogs, type LogCapture, logCaptureModule } from './log-capture';
 import { scrapeMetrics } from './metrics';
 
@@ -29,13 +35,18 @@ export type ProviderOverride =
 export interface IntegrationOptions {
   /** Подмена репозиториев тестовыми failpoints. */
   overrides?: ProviderOverride[];
-  /** Переопределение переменных окружения для этого экземпляра (например, курсов валют). */
+  /**
+   * Переопределение переменных окружения для этого экземпляра (например, курсов валют).
+   * Другой набор CURRENCY_RATES_USD требует более позднего CURRENCY_RATES_EFFECTIVE_FROM
+   * (snapshots неизменяемы); после теста — removeTestRateSnapshots.
+   */
   env?: Record<string, string>;
 }
 
 /**
- * Бизнес-слой на реальном PostgreSQL без RabbitMQ: обработчики событий,
- * репозитории, TransactionRunner и Leaderboard — те же классы, что в приложении.
+ * Бизнес-слой Worker на реальном PostgreSQL без RabbitMQ: обработчики событий,
+ * репозитории, TransactionRunner, snapshots курсов и Leaderboard — те же классы, что в
+ * приложении. При инициализации, как Worker, регистрирует snapshot курсов конфигурации.
  */
 export class IntegrationContext {
   constructor(
@@ -63,6 +74,10 @@ export class IntegrationContext {
     return this.moduleRef.get(TransactionRunner);
   }
 
+  get rates(): CurrencyRateSnapshotService {
+    return this.moduleRef.get(CurrencyRateSnapshotService);
+  }
+
   get<T>(type: Type<T>): T {
     return this.moduleRef.get(type);
   }
@@ -86,7 +101,8 @@ export async function createIntegrationContext(
   const logs = capturedLogs;
   let builder = Test.createTestingModule({
     imports: [
-      ConfigModule.forRoot(configModuleOptions()),
+      // Конфигурация Worker-процесса: обработчики событий работают в Worker (§33.2).
+      ConfigModule.forRoot(configModuleOptions('worker')),
       logCaptureModule(logs),
       LoggerModule.forRoot(),
       MetricsModule,
@@ -98,6 +114,7 @@ export async function createIntegrationContext(
       BetsRepository,
       ScoreLedgerRepository,
       PlayerScoresRepository,
+      PlayersRepository,
       ProcessedEventsRepository,
       BetSettledHandler,
       BetRollbackHandler,
@@ -109,7 +126,7 @@ export async function createIntegrationContext(
   if (options.env) {
     builder = builder
       .overrideProvider(appConfig.KEY)
-      .useValue(loadAppConfig({ ...process.env, ...options.env }));
+      .useValue(loadAppConfig({ ...process.env, ...options.env }, 'worker'));
   }
   for (const override of options.overrides ?? []) {
     builder =

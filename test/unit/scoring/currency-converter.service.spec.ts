@@ -1,43 +1,38 @@
-import { ErrorCode } from '../../../src/common/exceptions/error-codes';
-import { CurrencyConverterService } from '../../../src/modules/scoring/currency-converter.service';
-import { unitConfig } from '../../support/unit';
-import { thrownBy } from '../../support/errors';
+import { loadAppConfig } from '../../../apps/api/src/config/configuration';
+import { CurrencyConverterService } from '../../../apps/api/src/modules/scoring/currency-converter.service';
+import { UNIT_ENV } from '../../support/unit';
 
-/** §7.2: курсы только из конфигурации, без курса по умолчанию. */
+const workerConfig = (overrides: Record<string, string> = {}) =>
+  loadAppConfig({ ...UNIT_ENV, ...overrides }, 'worker');
+
+/**
+ * §7.2: список валют конфигурации для проверки события. Курсов сервис не выдаёт — курс
+ * выбирается по settledAt из snapshots в БД (§28.3).
+ */
 describe('CurrencyConverterService', () => {
-  const converter = new CurrencyConverterService(unitConfig());
+  const converter = new CurrencyConverterService(workerConfig());
 
   it('lists the configured currencies', () => {
     expect(converter.supportedCurrencies()).toEqual(['USD', 'EUR', 'THB', 'BTC']);
   });
 
-  it('knows only configured codes, case-sensitively', () => {
+  it('knows only configured codes, case-sensitively, without a default currency', () => {
     expect(converter.isSupported('EUR')).toBe(true);
     expect(converter.isSupported('eur')).toBe(false);
     expect(converter.isSupported('GBP')).toBe(false);
+    expect(converter.isSupported('')).toBe(false);
   });
 
-  it('returns the configured rate as a decimal', () => {
-    expect(converter.getRate('THB').toFixed()).toBe('0.031');
-    expect(converter.getRate('USD').toFixed()).toBe('1');
+  it('does not expose configured rates: rates come from snapshots by settledAt', () => {
+    expect('getRate' in converter).toBe(false);
+    expect('toUsd' in converter).toBe(false);
   });
 
-  it('converts exactly, without rounding', () => {
-    expect(converter.toUsd('0.1', 'THB').toFixed()).toBe('0.0031');
-    expect(converter.toUsd('0.29', 'EUR').toFixed()).toBe('0.3132');
-  });
-
-  it('rejects an unknown currency instead of treating it as USD', () => {
-    expect(thrownBy(() => converter.getRate('JPY'))).toMatchObject({
-      code: ErrorCode.UNSUPPORTED_CURRENCY,
-      details: { currency: 'JPY' },
-    });
-    expect(() => converter.toUsd('1', 'JPY')).toThrow(/not supported/);
-  });
-
-  it('uses the rates of its own configuration', () => {
-    const other = new CurrencyConverterService(unitConfig({ CURRENCY_RATES_USD: 'USD:1,EUR:2' }));
-    expect(other.getRate('EUR').toFixed()).toBe('2');
+  it('uses the currencies of its own configuration', () => {
+    const other = new CurrencyConverterService(
+      workerConfig({ CURRENCY_RATES_USD: 'USD:1,EUR:2', CURRENCY_SCALES: 'USD:2,EUR:2' }),
+    );
+    expect(other.supportedCurrencies()).toEqual(['USD', 'EUR']);
     expect(other.isSupported('THB')).toBe(false);
   });
 });

@@ -1,6 +1,6 @@
 import { runInNewContext } from 'node:vm';
 
-import { describeError, redactCredentials } from '../../../src/common/utils/sanitize.util';
+import { describeError, redactCredentials } from '../../../apps/api/src/common/utils/sanitize.util';
 
 /** §13, §22.10: секреты из строк подключения не попадают в логи. */
 describe('redactCredentials', () => {

@@ -1,15 +1,15 @@
-import type { TransactionClient } from '../../src/infrastructure/database/transaction-runner.service';
-import { BetsRepository } from '../../src/modules/bets/bets.repository';
-import type { BetEntity } from '../../src/modules/bets/entities/bet.entity';
-import { PlayerScoresRepository } from '../../src/modules/bets/player-scores.repository';
+import type { TransactionClient } from '../../apps/api/src/infrastructure/database/transaction-runner.service';
+import { BetsRepository } from '../../apps/api/src/modules/bets/bets.repository';
+import type { BetEntity } from '../../apps/api/src/modules/bets/entities/bet.entity';
+import { PlayerScoresRepository } from '../../apps/api/src/modules/bets/player-scores.repository';
 import {
   type NewLedgerEntry,
   ScoreLedgerRepository,
-} from '../../src/modules/bets/score-ledger.repository';
+} from '../../apps/api/src/modules/bets/score-ledger.repository';
 import {
   type InboxEntry,
   ProcessedEventsRepository,
-} from '../../src/modules/events/processed-events.repository';
+} from '../../apps/api/src/modules/events/processed-events.repository';
 
 /*
  * Тестовые failpoints (§21.11): подклассы настоящих репозиториев, которые подменяются

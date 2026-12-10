@@ -1,23 +1,40 @@
-import { ErrorCode } from '../../src/common/exceptions/error-codes';
+import { ErrorCode } from '../../apps/api/src/common/exceptions/error-codes';
 import {
-  BET_EVENTS_DEAD_LETTER_QUEUE,
+  DEAD_LETTER_QUEUES,
   HEADERS,
-  QUEUES,
-} from '../../src/infrastructure/rabbitmq/rabbitmq.constants';
-import { DeadLetterRedriveService } from '../../src/modules/events/dead-letter-redrive.service';
+} from '../../apps/api/src/infrastructure/rabbitmq/rabbitmq.constants';
+import {
+  DeadLetterRedriveService,
+  DLQ_REPLAY_AUDIT_ACTION,
+} from '../../apps/api/src/modules/events/dead-letter-redrive.service';
 import { BrokerProbe } from '../support/broker';
-import { findBet, resetDatabase } from '../support/database';
-import { createE2eApp, type E2eApp } from '../support/e2e';
-import { rollbackEvent, settledEvent } from '../support/events';
+import { auditEntries, findBet, resetDatabase } from '../support/database';
+import { createE2eApp, type E2eApp, type E2eOptions } from '../support/e2e';
+import { registerPlayersOf, rollbackEvent, settledEvent } from '../support/events';
 import { metricValue } from '../support/metrics';
+import { createTestUser } from '../support/players';
+import { removeTestRateSnapshots } from '../support/rate-snapshots';
 import { eventually } from '../support/wait';
 
-const RATES_WITH_GBP = 'USD:1,EUR:1.08,THB:0.031,BTC:95000,GBP:1.25';
+/**
+ * Курсы и точность валют с GBP. Новая версия курсов действует с более позднего момента, чем
+ * версия из .env.test (2020-01-01): Worker не стартует с другими курсами при том же
+ * effective_from (§28.2). Момент — в прошлом, поэтому версия применяется к новым событиям.
+ */
+const GBP_WORKER_ENV: Readonly<Record<string, string>> = {
+  CURRENCY_RATES_USD: 'USD:1,EUR:1.08,THB:0.031,BTC:95000,GBP:1.25',
+  CURRENCY_SCALES: 'USD:2,EUR:2,THB:2,BTC:8,GBP:2',
+  CURRENCY_RATES_EFFECTIVE_FROM: '2021-01-01T00:00:00.000Z',
+};
+
+/** Реальный replay требует оператора и причину (§29.4): они попадают в admin_audit_log. */
+const OPERATOR = { actor: 'e2e-operator', reason: 'GBP rate added to the configuration' };
 
 /**
  * Восстановление после сбоев на реальных RabbitMQ и PostgreSQL: возврат событий из DLQ
- * командой dlq:redrive (DEC-041) и повтор события, транзакция которого не дождалась
- * блокировки (lock_timeout, DEC-036). Каждый тест поднимает свои экземпляры приложения.
+ * (§29.4: dry-run по умолчанию, реальный replay — с оператором и причиной, запись в аудит)
+ * и повтор события, транзакция которого не дождалась блокировки (lock_timeout, DEC-036).
+ * Каждый тест поднимает свои экземпляры приложения.
  */
 describe('Recovery', () => {
   let broker: BrokerProbe;
@@ -34,11 +51,8 @@ describe('Recovery', () => {
     await broker.purgeAll();
   });
 
-  async function withApp<T>(
-    env: Record<string, string>,
-    run: (app: E2eApp) => Promise<T>,
-  ): Promise<T> {
-    const app = await createE2eApp({ env });
+  async function withApp<T>(options: E2eOptions, run: (app: E2eApp) => Promise<T>): Promise<T> {
+    const app = await createE2eApp(options);
     try {
       return await run(app);
     } finally {
@@ -46,55 +60,86 @@ describe('Recovery', () => {
     }
   }
 
+  /** Метрики обработки событий и consumer-а — у Worker-а. */
   async function metric(app: E2eApp, name: string, labels: Record<string, string> = {}) {
-    return metricValue(await app.metrics(), name, labels) ?? 0;
+    return metricValue(await app.workerMetrics(), name, labels) ?? 0;
   }
 
-  async function waitForDepth(queue: string, depth: number): Promise<void> {
+  async function waitForDeadLetters(depth: number): Promise<void> {
     await eventually(async () => {
-      expect(await broker.depth(queue)).toBe(depth);
+      expect(await broker.deadLetterDepth()).toBe(depth);
     });
   }
 
-  describe('DLQ redrive', () => {
-    it('shows and then returns an event once the configuration is fixed', async () => {
+  describe('DLQ replay', () => {
+    it('shows an event in a dry run by default and returns it once the configuration is fixed', async () => {
       const event = settledEvent({ currency: 'GBP', winAmount: '10.00' });
 
-      // Курса GBP нет в конфигурации: событие отклоняется в DLQ.
+      // GBP нет в allowlist Worker-а: событие отклоняется в DLQ settlement сразу.
       await withApp({}, async (app) => {
         await resetDatabase(app.prisma);
+        await registerPlayersOf(app.prisma, event);
         await app.producer.publish(event);
-        await waitForDepth(BET_EVENTS_DEAD_LETTER_QUEUE, 1);
+        await waitForDeadLetters(1);
       });
 
-      await withApp({ CURRENCY_RATES_USD: RATES_WITH_GBP }, async (app) => {
-        const redrive = app.app.get(DeadLetterRedriveService);
+      await withApp({ workerEnv: { ...GBP_WORKER_ENV } }, async (app) => {
+        try {
+          const redrive = app.api.get(DeadLetterRedriveService);
 
-        const preview = await redrive.redrive({ limit: 10, scanLimit: 100, dryRun: true });
+          // Без dryRun: false — только просмотр, сообщение остаётся в DLQ.
+          const preview = await redrive.redrive({ limit: 10, scanLimit: 100 });
 
-        expect(preview).toMatchObject({ dryRun: true, scanned: 1, wouldRedrive: 1, redriven: 0 });
-        expect(preview.items).toEqual([
-          {
-            messageId: event.eventId,
-            queue: QUEUES.settled,
-            routingKey: 'bet.settled',
-            redriveCount: 0,
-            action: 'would_redrive',
-          },
-        ]);
-        await waitForDepth(BET_EVENTS_DEAD_LETTER_QUEUE, 1);
+          expect(preview).toMatchObject({
+            dryRun: true,
+            scanned: 1,
+            wouldRedrive: 1,
+            redriven: 0,
+          });
+          expect(preview.items).toEqual([
+            expect.objectContaining({
+              queue: DEAD_LETTER_QUEUES.settled,
+              eventId: event.eventId,
+              messageId: event.eventId,
+              routingKey: 'bet.settled',
+              errorCode: ErrorCode.UNSUPPORTED_CURRENCY,
+              errorCategory: 'PERMANENT',
+              redriveCount: 0,
+              action: 'would_redrive',
+            }),
+          ]);
+          await waitForDeadLetters(1);
+          expect(await auditEntries(app.prisma, DLQ_REPLAY_AUDIT_ACTION)).toEqual([]);
 
-        const report = await redrive.redrive({ limit: 10, scanLimit: 100, dryRun: false });
+          const report = await redrive.redrive({
+            limit: 10,
+            scanLimit: 100,
+            dryRun: false,
+            authorization: OPERATOR,
+          });
 
-        expect(report).toMatchObject({ dryRun: false, scanned: 1, redriven: 1 });
-        await app.waitForScore(event.playerId, '12.500000');
-        expect(await broker.depth(BET_EVENTS_DEAD_LETTER_QUEUE)).toBe(0);
-        expect(
-          app.logs.withMessage('DLQ message returned to its queue', {
-            messageId: event.eventId,
-            redriveCount: 1,
-          }),
-        ).toHaveLength(1);
+          expect(report).toMatchObject({ dryRun: false, scanned: 1, redriven: 1 });
+          await eventually(async () => {
+            await expect(findBet(app.prisma, event.betId)).resolves.toMatchObject({
+              status: 'SETTLED',
+              scoreAwarded: '12.500000',
+            });
+          });
+          expect(await app.scoreOf(event.playerId)).toBe('12.500000');
+          expect(await broker.deadLetterDepth()).toBe(0);
+          expect(
+            app.logs.withMessage('DLQ message returned to bet.events', {
+              eventId: event.eventId,
+              redriveCount: 1,
+            }),
+          ).toHaveLength(1);
+          expect(await auditEntries(app.prisma, DLQ_REPLAY_AUDIT_ACTION)).toEqual([
+            expect.objectContaining({ actor: OPERATOR.actor, reason: OPERATOR.reason }),
+          ]);
+        } finally {
+          // Версия курсов с GBP не должна достаться следующим тестам.
+          await removeTestRateSnapshots(app.prisma);
+        }
       });
     });
 
@@ -104,51 +149,62 @@ describe('Recovery', () => {
         const settled = settledEvent({ winAmount: '45.00' });
         const rollback = rollbackEvent(settled);
         const invalid = settledEvent({ currency: 'GBP' });
+        await registerPlayersOf(app.prisma, settled, invalid);
 
-        // Rollback неизвестной ставки исчерпывает повторы; событие с неизвестной валютой
-        // отклоняется сразу — без кода ошибки в заголовках.
+        // Rollback неизвестной ставки исчерпывает повторы (BET_NOT_FOUND); событие с валютой
+        // вне allowlist отклоняется сразу (UNSUPPORTED_CURRENCY).
         await app.producer.publish(rollback);
         await app.producer.publish(invalid);
-        await waitForDepth(BET_EVENTS_DEAD_LETTER_QUEUE, 2);
+        await waitForDeadLetters(2);
         await app.producer.publish(settled);
+        await eventually(async () => {
+          await expect(findBet(app.prisma, settled.betId)).resolves.toMatchObject({
+            status: 'SETTLED',
+          });
+        });
         await app.waitForScore(settled.playerId, '45.000000');
 
-        const redrive = app.app.get(DeadLetterRedriveService);
+        const redrive = app.api.get(DeadLetterRedriveService);
         const report = await redrive.redrive({
           limit: 10,
           scanLimit: 100,
           errorCode: ErrorCode.BET_NOT_FOUND,
           dryRun: false,
+          authorization: { actor: 'e2e-operator', reason: 'Settlement arrived late' },
         });
 
         expect(report).toMatchObject({ scanned: 2, redriven: 1, skipped: 1 });
         expect(report.items).toEqual(
           expect.arrayContaining([
-            {
-              messageId: rollback.eventId,
-              // Исходная очередь — из x-death: x-first-death-queue указывает на retry-очередь.
-              queue: QUEUES.rollback,
+            expect.objectContaining({
+              queue: DEAD_LETTER_QUEUES.rollback,
+              eventId: rollback.eventId,
               routingKey: 'bet.rollback',
-              lastErrorCode: ErrorCode.BET_NOT_FOUND,
+              errorCode: ErrorCode.BET_NOT_FOUND,
               retryAttempt: 3,
               redriveCount: 0,
               action: 'redriven',
-            },
-            {
-              messageId: invalid.eventId,
-              queue: QUEUES.settled,
+            }),
+            expect.objectContaining({
+              queue: DEAD_LETTER_QUEUES.settled,
+              eventId: invalid.eventId,
               routingKey: 'bet.settled',
+              errorCode: ErrorCode.UNSUPPORTED_CURRENCY,
               redriveCount: 0,
               action: 'skipped',
-            },
+            }),
           ]),
         );
-        await app.waitForScore(settled.playerId, '0.000000');
-        await expect(findBet(app.prisma, settled.betId)).resolves.toMatchObject({
-          status: 'ROLLED_BACK',
+        await eventually(async () => {
+          await expect(findBet(app.prisma, settled.betId)).resolves.toMatchObject({
+            status: 'ROLLED_BACK',
+            betVersion: 2,
+          });
         });
-        // В DLQ осталось только событие, которое под фильтр не подошло.
+        expect(await app.scoreOf(settled.playerId)).toBe('0.000000');
+        // В DLQ осталось только событие, которое под фильтр не подошло, без отметки возврата.
         const [left] = await broker.takeDeadLetters(1);
+        expect(left?.queue).toBe(DEAD_LETTER_QUEUES.settled);
         expect(left?.messageId).toBe(invalid.eventId);
         expect(left?.headers[HEADERS.redriveCount]).toBeUndefined();
       });
@@ -156,9 +212,10 @@ describe('Recovery', () => {
   });
 
   it('retries an event whose transaction did not get a row lock in time', async () => {
-    await withApp({ DATABASE_LOCK_TIMEOUT_MS: '300' }, async (app) => {
+    await withApp({ env: { DATABASE_LOCK_TIMEOUT_MS: '300' } }, async (app) => {
       await resetDatabase(app.prisma);
       const first = await app.producer.publishSettled({
+        playerId: await createTestUser(app.prisma),
         currency: 'USD',
         stake: '1',
         winAmount: '10.00',
@@ -203,7 +260,7 @@ describe('Recovery', () => {
       }
 
       await app.waitForScore(first.playerId, '15.000000');
-      expect(await broker.depth(BET_EVENTS_DEAD_LETTER_QUEUE)).toBe(0);
+      expect(await broker.deadLetterDepth()).toBe(0);
     });
   });
 });

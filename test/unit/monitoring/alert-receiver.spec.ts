@@ -17,7 +17,7 @@ interface HeartbeatState {
   timeoutSeconds: number;
 }
 
-const SERVER = join(__dirname, '../../../docker/alert-receiver/server.mjs');
+const SERVER = join(__dirname, '../../../infrastructure/docker/alert-receiver/server.mjs');
 const TIMEOUT_SECONDS = 0.6;
 
 const watchdog = (status: 'firing' | 'resolved'): string =>
@@ -28,7 +28,7 @@ const watchdog = (status: 'firing' | 'resolved'): string =>
   });
 
 /**
- * Демонстрационный получатель уведомлений (docker/alert-receiver/server.mjs) — настоящий
+ * Демонстрационный получатель уведомлений (infrastructure/docker/alert-receiver/server.mjs) — настоящий
  * процесс: уведомления, сердцебиение Watchdog и dead man's switch (DEC-030).
  */
 describe('alert-receiver', () => {

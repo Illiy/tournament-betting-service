@@ -1,0 +1,14 @@
+{
+  // Сборка API (`pnpm --filter api build` → nest build). rootDir — корень проекта: API
+  // компилирует CLI-скрипты из ../../scripts, и пути в dist повторяют пути исходников:
+  //   dist/apps/api/src/main.js — API, dist/scripts/<name>.js — CLI-скрипты.
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "rootDir": "../..",
+    "outDir": "./dist",
+    "incremental": false,
+    "types": ["node"]
+  },
+  "include": ["src/**/*.ts", "../../scripts/**/*.ts"],
+  "exclude": ["node_modules", "dist", "**/*.spec.ts"]
+}

@@ -1,20 +1,22 @@
 import { randomUUID } from 'node:crypto';
 import { Client } from 'pg';
 
-import { ErrorCode } from '../../src/common/exceptions/error-codes';
+import { ErrorCode } from '../../apps/api/src/common/exceptions/error-codes';
 import {
-  BET_EVENTS_DEAD_LETTER_QUEUE,
-  QUEUES,
-} from '../../src/infrastructure/rabbitmq/rabbitmq.constants';
+  BET_EVENTS_QUEUE,
+  DEAD_LETTER_QUEUES,
+} from '../../apps/api/src/infrastructure/rabbitmq/rabbitmq.constants';
 import {
   type LeaderboardSnapshot,
   LeaderboardRepository,
-} from '../../src/modules/leaderboard/leaderboard.repository';
+} from '../../apps/api/src/modules/leaderboard/leaderboard.repository';
 import { BrokerProbe } from '../support/broker';
 import { findBet, resetDatabase } from '../support/database';
 import { createE2eApp, type E2eApp } from '../support/e2e';
-import { rollbackEvent, settledEvent, uuid } from '../support/events';
+import { registerPlayersOf, rollbackEvent, settledEvent } from '../support/events';
+import { accessTokenFor } from '../support/iam';
 import { metricValue } from '../support/metrics';
+import { createTestUser } from '../support/players';
 import { hostAndPort, TcpProxy, viaProxy } from '../support/tcp-proxy';
 import { eventually, sleep } from '../support/wait';
 
@@ -29,7 +31,8 @@ class SlowLeaderboardRepository extends LeaderboardRepository {
 /**
  * §22.11: логи, метрики, readiness и мониторинг отказов на работающем приложении.
  * PostgreSQL и RabbitMQ подключены через TCP-прокси: тест «роняет» и возвращает их,
- * не трогая общие тестовые контейнеры.
+ * не трогая общие тестовые контейнеры. Readiness и метрики зависимостей — у API (HTTP);
+ * метрики обработки событий, DLQ и consumer-а — у Worker-а (workerMetrics).
  */
 describe('Observability', () => {
   let e2e: E2eApp;
@@ -67,8 +70,20 @@ describe('Observability', () => {
     await resetDatabase(e2e.prisma);
   });
 
+  /** Метрики Worker-а: обработка событий, DLQ, consumer, его соединения. */
   async function metric(name: string, labels: Record<string, string> = {}): Promise<number> {
+    return metricValue(await e2e.workerMetrics(), name, labels) ?? 0;
+  }
+
+  /** Метрики API: HTTP, readiness, зависимости API. */
+  async function apiMetric(name: string, labels: Record<string, string> = {}): Promise<number> {
     return metricValue(await e2e.metrics(), name, labels) ?? 0;
+  }
+
+  /** Access token нового зарегистрированного игрока: рейтинг отдаётся только с ним (§23.10). */
+  async function playerToken(app: E2eApp = e2e): Promise<string> {
+    const playerId = await createTestUser(app.prisma);
+    return accessTokenFor(app.api, playerId);
   }
 
   async function waitForMetric(
@@ -104,6 +119,7 @@ describe('Observability', () => {
     const before = await metric('bet_events_processed_total', labels);
 
     const event = await e2e.producer.publishSettled({
+      playerId: await createTestUser(e2e.prisma),
       currency: 'USD',
       stake: '1',
       winAmount: '12.00',
@@ -128,6 +144,7 @@ describe('Observability', () => {
   it('counts a duplicate without awarding points again', async () => {
     const labels = { event_type: 'bet.settled' };
     const event = settledEvent({ winAmount: '7.00' });
+    await registerPlayersOf(e2e.prisma, event);
     await e2e.producer.publish(event);
     await e2e.waitForScore(event.playerId, '7.000000');
     const duplicates = await metric('bet_events_duplicate_total', labels);
@@ -148,23 +165,27 @@ describe('Observability', () => {
     const failed = await metric('bet_events_failed_total', labels);
     const deadLettered = await metric('bet_event_dlq_total', labels);
     const event = settledEvent({ currency: 'XYZ' });
+    await registerPlayersOf(e2e.prisma, event);
 
     await e2e.producer.publish(event);
 
     await waitForMetric('bet_event_dlq_total', labels, (value) => value === deadLettered + 1);
     expect(await metric('bet_events_failed_total', labels)).toBe(failed + 1);
-    // DLQMessagesDetected читает именно глубину очереди bet.events.dlq.
-    expect(await broker.depth('bet.events.dlq')).toBe(1);
-    expect(e2e.logs.withMessage('Failed to process bet event', { eventId: event.eventId })).toEqual(
-      [
-        expect.objectContaining({
-          level: 'error',
-          errorCode: ErrorCode.UNSUPPORTED_CURRENCY,
-          action: 'dead_letter',
-          currency: 'XYZ',
-        }),
-      ],
-    );
+    // DLQMessagesDetected читает глубину DLQ типа события (§29.1): bet.settled.dlq.
+    expect(await broker.depth(DEAD_LETTER_QUEUES.settled)).toBe(1);
+    expect(await broker.depth(DEAD_LETTER_QUEUES.rollback)).toBe(0);
+    expect(
+      e2e.logs.withMessage('Failed to process bet event, event sent to DLQ', {
+        eventId: event.eventId,
+      }),
+    ).toEqual([
+      expect.objectContaining({
+        level: 'error',
+        errorCode: ErrorCode.UNSUPPORTED_CURRENCY,
+        action: 'dead_letter',
+        currency: 'XYZ',
+      }),
+    ]);
   });
 
   it('counts retries and keeps one correlation ID and trace ID through the whole chain', async () => {
@@ -172,6 +193,7 @@ describe('Observability', () => {
     const retries = await metric('bet_event_retry_total', labels);
     const correlationId = `chain-${randomUUID()}`;
     const settled = settledEvent({ winAmount: '15.00' });
+    await registerPlayersOf(e2e.prisma, settled);
 
     // Rollback приходит раньше settlement: сначала retry, затем успешная обработка.
     await e2e.producer.publish(rollbackEvent(settled), { correlationId });
@@ -208,11 +230,13 @@ describe('Observability', () => {
   it('logs an HTTP request with its request ID as the correlation ID', async () => {
     const requestId = `req-${randomUUID()}`;
 
+    const token = await playerToken();
     const response = await e2e.http
       .get('/api/v1/leaderboard')
-      .set('X-Player-Id', uuid())
+      .set('Authorization', `Bearer ${token}`)
       .set('X-Request-Id', requestId);
 
+    expect(response.status).toBe(200);
     expect(response.headers['x-request-id']).toBe(requestId);
     expect(e2e.logs.withMessage('HTTP request completed', { correlationId: requestId })).toEqual([
       expect.objectContaining({
@@ -226,7 +250,7 @@ describe('Observability', () => {
 
   it('records a slow leaderboard request in the latency histogram', async () => {
     const slow = await createE2eApp({
-      overrides: [{ provide: LeaderboardRepository, useClass: SlowLeaderboardRepository }],
+      apiOverrides: [{ provide: LeaderboardRepository, useClass: SlowLeaderboardRepository }],
       waitForConsumers: false,
     });
     try {
@@ -237,7 +261,11 @@ describe('Observability', () => {
         }) ?? 0;
       const before = await slow.metrics();
 
-      await slow.http.get('/api/v1/leaderboard').set('X-Player-Id', uuid()).expect(200);
+      const token = await playerToken(slow);
+      await slow.http
+        .get('/api/v1/leaderboard')
+        .set('Authorization', `Bearer ${token}`)
+        .expect(200);
 
       const after = await slow.metrics();
       expect(bucket(after, '0.25')).toBe(bucket(before, '0.25'));
@@ -253,47 +281,54 @@ describe('Observability', () => {
 
   it('pauses the consumers during a PostgreSQL outage and loses no event and no attempt', async () => {
     await waitForReadiness(200, { database: 'up', rabbitmq: 'up' });
-    const connectionErrors = await metric('database_connection_errors_total');
+    const connectionErrors = await apiMetric('database_connection_errors_total');
     const retryLabels = { event_type: 'bet.settled', error_code: ErrorCode.DATABASE_UNAVAILABLE };
     const retries = await metric('bet_event_retry_total', retryLabels);
+    // Игрок и его токен — до отказа базы.
+    const event = settledEvent({ winAmount: '33.00' });
+    await registerPlayersOf(e2e.prisma, event);
+    const token = accessTokenFor(e2e.api, event.playerId);
 
     await postgres.cut();
     try {
       await waitForReadiness(503, { database: 'down', rabbitmq: 'up' });
-      expect(await metric('app_ready')).toBe(0);
-      expect(await metric('app_dependency_up', { dependency: 'postgres' })).toBe(0);
-      expect(await metric('app_dependency_up', { dependency: 'rabbitmq' })).toBe(1);
+      expect(await apiMetric('app_ready')).toBe(0);
+      expect(await apiMetric('app_dependency_up', { dependency: 'postgres' })).toBe(0);
+      expect(await apiMetric('app_dependency_up', { dependency: 'rabbitmq' })).toBe(1);
       // Обрыв открытых соединений пула виден в отдельной метрике.
-      expect(await metric('database_connection_errors_total')).toBeGreaterThan(connectionErrors);
+      expect(await apiMetric('database_connection_errors_total')).toBeGreaterThan(connectionErrors);
 
       // API отвечает 503 без деталей.
-      const api = await e2e.http.get('/api/v1/leaderboard').set('X-Player-Id', uuid());
+      const api = await e2e.http.get('/api/v1/leaderboard').set('Authorization', `Bearer ${token}`);
       expect(api.status).toBe(503);
       expect(api.body).toMatchObject({ message: 'Service temporarily unavailable' });
 
       // Событие получено, транзакция не началась: consumers встают на паузу (DEC-037),
       // событие возвращается в свою очередь без расхода попытки.
-      const event = settledEvent({ winAmount: '33.00' });
       await e2e.producer.publish(event);
       await waitForMetric('app_consumers_paused', { reason: 'database' }, (value) => value === 1);
       await eventually(async () => {
-        expect(await broker.consumers(QUEUES.settled)).toBe(0);
-        expect(await broker.depth(QUEUES.settled)).toBe(1);
+        expect(await broker.consumers(BET_EVENTS_QUEUE)).toBe(0);
+        expect(await broker.depth(BET_EVENTS_QUEUE)).toBe(1);
       });
       expect(e2e.logs.withMessage('Consumers paused', { reason: 'database' })).toHaveLength(1);
 
-      // Отказ длиннее всего бюджета повторов (3 × 500 мс): событие не уходит ни в retry, ни в DLQ.
+      // Отказ длиннее всего бюджета повторов (300 + 600 + 900 мс): событие не уходит ни в retry,
+      // ни в DLQ.
       await sleep(4_000);
-      expect(await broker.depth(QUEUES.settled)).toBe(1);
-      expect(await broker.depth(BET_EVENTS_DEAD_LETTER_QUEUE)).toBe(0);
+      expect(await broker.depth(BET_EVENTS_QUEUE)).toBe(1);
+      expect(await broker.retryDepth()).toBe(0);
+      expect(await broker.deadLetterDepth()).toBe(0);
       expect(await metric('bet_event_retry_total', retryLabels)).toBe(retries);
 
       await postgres.restore();
       await waitForReadiness(200, { database: 'up', rabbitmq: 'up' });
       await e2e.waitForScore(event.playerId, '33.000000');
       expect(await metric('app_consumers_paused', { reason: 'database' })).toBe(0);
-      expect(await metric('app_ready')).toBe(1);
-      expect(await broker.consumers(QUEUES.settled)).toBe(1);
+      expect(await apiMetric('app_ready')).toBe(1);
+      await eventually(async () => {
+        expect(await broker.consumers(BET_EVENTS_QUEUE)).toBe(1);
+      });
       expect(await metric('bet_event_retry_total', retryLabels)).toBe(retries);
       expect(e2e.logs.withMessage('Database is available again')).toHaveLength(1);
     } finally {
@@ -303,7 +338,9 @@ describe('Observability', () => {
 
   it('answers 503, not 500, when the connection drops in the middle of a request', async () => {
     await waitForReadiness(200, { database: 'up', rabbitmq: 'up' });
-    const unhandled = await metric('app_unhandled_errors_total', { source: 'http' });
+    const unhandled = await apiMetric('app_unhandled_errors_total', { source: 'http' });
+    const playerId = await createTestUser(e2e.prisma);
+    const token = accessTokenFor(e2e.api, playerId);
     const databaseUrl = process.env.DATABASE_URL as string;
     // Прямые соединения мимо прокси: одно держит блокировку, другое следит за ожиданием.
     const holder = new Client({ connectionString: databaseUrl });
@@ -317,7 +354,7 @@ describe('Observability', () => {
       // Запрос рейтинга ждёт блокировку внутри своей транзакции: обрыв приходится на середину запроса.
       const request = e2e.http
         .get('/api/v1/leaderboard')
-        .set('X-Player-Id', uuid())
+        .set('Authorization', `Bearer ${token}`)
         .set('X-Request-Id', requestId)
         .then((response) => response);
       await eventually(
@@ -335,10 +372,11 @@ describe('Observability', () => {
       const response = await request;
 
       expect(response.status).toBe(503);
-      expect(response.body).toEqual({
+      // Формат ошибок API (§10.4): без деталей сбоя.
+      expect(response.body).toMatchObject({
         statusCode: 503,
-        error: 'Service Unavailable',
         message: 'Service temporarily unavailable',
+        details: [],
         requestId,
       });
       expect(
@@ -350,7 +388,7 @@ describe('Observability', () => {
       expect(e2e.logs.withMessage('Unhandled HTTP error', { correlationId: requestId })).toEqual(
         [],
       );
-      expect(await metric('app_unhandled_errors_total', { source: 'http' })).toBe(unhandled);
+      expect(await apiMetric('app_unhandled_errors_total', { source: 'http' })).toBe(unhandled);
     } finally {
       await holder.query('ROLLBACK').catch(() => undefined);
       await holder.end();
@@ -364,17 +402,19 @@ describe('Observability', () => {
     await waitForReadiness(200, { database: 'up', rabbitmq: 'up' });
     const lost = await metric('rabbitmq_errors_total', { kind: 'connection_lost' });
 
+    const playerId = await createTestUser(e2e.prisma);
+
     await rabbitmq.cut();
     try {
       await waitForReadiness(503, { database: 'up', rabbitmq: 'down' });
-      expect(await metric('app_ready')).toBe(0);
-      expect(await metric('app_dependency_up', { dependency: 'rabbitmq' })).toBe(0);
+      expect(await apiMetric('app_ready')).toBe(0);
+      expect(await apiMetric('app_dependency_up', { dependency: 'rabbitmq' })).toBe(0);
       expect(await metric('rabbitmq_errors_total', { kind: 'connection_lost' })).toBeGreaterThan(
         lost,
       );
       // ConsumerUnavailable читает число consumers очереди на стороне брокера.
       await eventually(async () => {
-        expect(await broker.consumers(QUEUES.settled)).toBe(0);
+        expect(await broker.consumers(BET_EVENTS_QUEUE)).toBe(0);
       });
       await waitForMetric(
         'rabbitmq_errors_total',
@@ -384,10 +424,15 @@ describe('Observability', () => {
 
       await rabbitmq.restore();
       await waitForReadiness(200, { database: 'up', rabbitmq: 'up' });
-      expect(await broker.consumers(QUEUES.settled)).toBe(1);
-      expect(await metric('app_dependency_up', { dependency: 'rabbitmq' })).toBe(1);
+      // Readiness — у API; consumer Worker-а переподписывается своим ходом.
+      await e2e.waitUntilConsuming();
+      await eventually(async () => {
+        expect(await broker.consumers(BET_EVENTS_QUEUE)).toBe(1);
+      });
+      expect(await apiMetric('app_dependency_up', { dependency: 'rabbitmq' })).toBe(1);
 
       const event = await e2e.producer.publishSettled({
+        playerId,
         currency: 'USD',
         stake: '1',
         winAmount: '4.00',
@@ -409,14 +454,16 @@ describe('Observability', () => {
     const logStart = e2e.logs.raw.length;
     const lost = await metric('rabbitmq_errors_total', { kind: 'connection_lost' });
     const failed = await metric('rabbitmq_errors_total', { kind: 'connect_failed' });
-    const databaseErrors = await metric('database_connection_errors_total');
+    const databaseErrors = await apiMetric('database_connection_errors_total');
+    const playerId = await createTestUser(e2e.prisma);
+    const token = accessTokenFor(e2e.api, playerId);
 
     await postgres.cut();
     await rabbitmq.cut();
     try {
       await waitForReadiness(503, { database: 'down', rabbitmq: 'down' });
       // Запрос рейтинга при недоступной базе: ошибка соединения попадает и в лог HTTP.
-      const api = await e2e.http.get('/api/v1/leaderboard').set('X-Player-Id', uuid());
+      const api = await e2e.http.get('/api/v1/leaderboard').set('Authorization', `Bearer ${token}`);
       expect(api.status).toBe(503);
       await waitForMetric('rabbitmq_errors_total', { kind: 'connect_failed' }, (value) => {
         return value > failed;
@@ -424,7 +471,7 @@ describe('Observability', () => {
       expect(await metric('rabbitmq_errors_total', { kind: 'connection_lost' })).toBeGreaterThan(
         lost,
       );
-      expect(await metric('database_connection_errors_total')).toBeGreaterThan(databaseErrors);
+      expect(await apiMetric('database_connection_errors_total')).toBeGreaterThan(databaseErrors);
     } finally {
       await postgres.restore();
       await rabbitmq.restore();
@@ -437,7 +484,7 @@ describe('Observability', () => {
     expect(errorLogs.some((line) => line.includes('RabbitMQ connection'))).toBe(true);
     expect(errorLogs.some((line) => line.includes('Database unavailable'))).toBe(true);
     const logs = e2e.logs.raw.join('\n');
-    const metrics = await e2e.metrics();
+    const metrics = `${await e2e.metrics()}\n${await e2e.workerMetrics()}`;
     for (const secret of secrets) {
       expect(logs).not.toContain(secret);
       expect(metrics).not.toContain(secret);

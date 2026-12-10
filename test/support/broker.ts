@@ -1,13 +1,17 @@
 import { type ChannelModel, type ConfirmChannel, connect, type Options } from 'amqplib';
 
 import {
-  BET_EVENTS_DEAD_LETTER_QUEUE,
-  QUEUES,
-} from '../../src/infrastructure/rabbitmq/rabbitmq.constants';
-import { assertTopology } from '../../src/infrastructure/rabbitmq/rabbitmq.topology';
+  ALL_DEAD_LETTER_QUEUES,
+  BET_EVENTS_QUEUE,
+  DEAD_LETTER_QUEUES,
+  retryQueueNames,
+} from '../../apps/api/src/infrastructure/rabbitmq/rabbitmq.constants';
+import { assertTopology } from '../../apps/api/src/infrastructure/rabbitmq/rabbitmq.topology';
 import { eventually } from './wait';
 
 export interface DeadLetter {
+  /** DLQ, из которой взято сообщение: bet.settled.dlq или bet.rollback.dlq. */
+  queue: string;
   body: string;
   routingKey: string;
   headers: Record<string, unknown>;
@@ -15,33 +19,61 @@ export interface DeadLetter {
   correlationId?: string;
 }
 
-/** Все очереди сервиса: основные, отложенного повтора и DLQ. */
-export const ALL_QUEUES = [
-  QUEUES.settled,
-  QUEUES.rollback,
-  QUEUES.settledRetry,
-  QUEUES.rollbackRetry,
-  BET_EVENTS_DEAD_LETTER_QUEUE,
-] as const;
+/** Тип события DLQ: `settled` — bet.settled.dlq, `rollback` — bet.rollback.dlq. */
+export type DeadLetterKind = keyof typeof DEAD_LETTER_QUEUES;
+
+/**
+ * Задержки retry окружения тестов (RABBITMQ_RETRY_DELAYS_MS в .env.test): по ним называются
+ * retry-очереди, которые объявляет и очищает проба. Без переменной — значение по умолчанию
+ * конфигурации.
+ */
+export function testRetryDelaysMs(env: NodeJS.ProcessEnv = process.env): number[] {
+  const value = (env.RABBITMQ_RETRY_DELAYS_MS ?? '5000,30000,120000').trim();
+  if (!/^\d+(,\d+)*$/.test(value)) {
+    throw new Error(`RABBITMQ_RETRY_DELAYS_MS is not a list of delays: "${value}"`);
+  }
+  return value.split(',').map((delay) => Number.parseInt(delay, 10));
+}
+
+/** Все очереди сервиса: основная, отложенного повтора (по задержкам) и обе DLQ. */
+export function allQueues(retryDelaysMs: readonly number[] = testRetryDelaysMs()): string[] {
+  return [BET_EVENTS_QUEUE, ...retryQueueNames(retryDelaysMs), ...ALL_DEAD_LETTER_QUEUES];
+}
+
+/** Все очереди с задержками retry окружения тестов. */
+export const ALL_QUEUES: readonly string[] = allQueues();
 
 /**
  * Отдельное соединение теста с тестовым RabbitMQ: очистка очередей между тестами
- * и чтение DLQ, у которой нет consumers.
+ * и чтение DLQ, у которых нет consumers.
  */
 export class BrokerProbe {
   private constructor(
     private readonly connection: ChannelModel,
     private readonly channel: ConfirmChannel,
+    readonly retryDelaysMs: readonly number[],
   ) {}
 
-  static async open(url = process.env.RABBITMQ_URL): Promise<BrokerProbe> {
+  /**
+   * @param retryDelaysMs задержки retry, с которыми запущен сервис: проба объявляет ту же
+   *   топологию — объявление очереди с другими аргументами брокер отклонил бы.
+   */
+  static async open(
+    url = process.env.RABBITMQ_URL,
+    retryDelaysMs: readonly number[] = testRetryDelaysMs(),
+  ): Promise<BrokerProbe> {
     if (!url) {
       throw new Error('RABBITMQ_URL is not set');
     }
     const connection = await connect(url);
     const channel = await connection.createConfirmChannel();
-    await assertTopology(channel);
-    return new BrokerProbe(connection, channel);
+    await assertTopology(channel, retryDelaysMs);
+    return new BrokerProbe(connection, channel, retryDelaysMs);
+  }
+
+  /** Очереди отложенного повтора этого окружения. */
+  get retryQueues(): string[] {
+    return retryQueueNames(this.retryDelaysMs);
   }
 
   /**
@@ -72,8 +104,8 @@ export class BrokerProbe {
 
   async purgeAll(): Promise<void> {
     // Тест мог удалить очередь: топология объявляется заново, чтобы очистка не упала с 404.
-    await assertTopology(this.channel);
-    for (const queue of ALL_QUEUES) {
+    await assertTopology(this.channel, this.retryDelaysMs);
+    for (const queue of allQueues(this.retryDelaysMs)) {
       await this.channel.purgeQueue(queue);
     }
   }
@@ -82,16 +114,41 @@ export class BrokerProbe {
     return (await this.channel.checkQueue(queue)).messageCount;
   }
 
+  /** Сообщений в DLQ: в обеих или в DLQ одного типа. */
+  async deadLetterDepth(kind?: DeadLetterKind): Promise<number> {
+    let total = 0;
+    for (const queue of deadLetterQueues(kind)) {
+      total += await this.depth(queue);
+    }
+    return total;
+  }
+
+  /** Сообщений во всех retry-очередях: ожидающие повтора копии. */
+  async retryDepth(): Promise<number> {
+    let total = 0;
+    for (const queue of this.retryQueues) {
+      total += await this.depth(queue);
+    }
+    return total;
+  }
+
   /** Число consumers очереди с точки зрения брокера. */
   async consumers(queue: string): Promise<number> {
     return (await this.channel.checkQueue(queue)).consumerCount;
   }
 
-  /** Ждёт, пока в DLQ окажется `count` сообщений, и забирает их. */
-  async takeDeadLetters(count: number, timeoutMs = 15_000): Promise<DeadLetter[]> {
+  /**
+   * Ждёт, пока в DLQ (обеих или одного типа) окажется `count` сообщений, и забирает их:
+   * сначала bet.settled.dlq, затем bet.rollback.dlq, внутри очереди — по порядку.
+   */
+  async takeDeadLetters(
+    count: number,
+    timeoutMs = 15_000,
+    kind?: DeadLetterKind,
+  ): Promise<DeadLetter[]> {
     await eventually(
       async () => {
-        const depth = await this.depth(BET_EVENTS_DEAD_LETTER_QUEUE);
+        const depth = await this.deadLetterDepth(kind);
         if (depth < count) {
           throw new Error(`DLQ has ${depth} of ${count} expected messages`);
         }
@@ -99,24 +156,32 @@ export class BrokerProbe {
       { timeoutMs },
     );
     const letters: DeadLetter[] = [];
-    for (;;) {
-      const message = await this.channel.get(BET_EVENTS_DEAD_LETTER_QUEUE, { noAck: true });
-      if (!message) {
-        return letters;
+    for (const queue of deadLetterQueues(kind)) {
+      for (;;) {
+        const message = await this.channel.get(queue, { noAck: true });
+        if (!message) {
+          break;
+        }
+        const properties = message.properties as { messageId?: string; correlationId?: string };
+        letters.push({
+          queue,
+          body: message.content.toString('utf8'),
+          routingKey: message.fields.routingKey,
+          headers: message.properties.headers ?? {},
+          messageId: properties.messageId,
+          correlationId: properties.correlationId,
+        });
       }
-      const properties = message.properties as { messageId?: string; correlationId?: string };
-      letters.push({
-        body: message.content.toString('utf8'),
-        routingKey: message.fields.routingKey,
-        headers: message.properties.headers ?? {},
-        messageId: properties.messageId,
-        correlationId: properties.correlationId,
-      });
     }
+    return letters;
   }
 
   async close(): Promise<void> {
     await this.channel.close().catch(() => undefined);
     await this.connection.close().catch(() => undefined);
   }
+}
+
+function deadLetterQueues(kind?: DeadLetterKind): readonly string[] {
+  return kind === undefined ? ALL_DEAD_LETTER_QUEUES : [DEAD_LETTER_QUEUES[kind]];
 }

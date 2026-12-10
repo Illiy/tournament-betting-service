@@ -1,4 +1,4 @@
-import { isIsoTimestamp } from '../../src/common/decorators/validation.decorators';
+import { isIsoTimestamp } from '../../apps/api/src/common/decorators/validation.decorators';
 import { createIntegrationContext, type IntegrationContext } from '../support/integration';
 
 /** Все смещения часового пояса, которые пропускает валидация: Z и от −15:59 до +15:59. */

@@ -1,0 +1,25 @@
+# Конфигурация gitleaks для CI (.github/workflows/ci.yml, job security): стандартные правила
+# gitleaks и исключения для файлов, где «секреты» — заведомо тестовые значения или шаблоны.
+title = "Tournament Betting Service"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Test-only values and placeholders, lock file hashes"
+paths = [
+  # Окружение тестов: пароли тестовых контейнеров и тестовый JWT_SECRET (§33.5).
+  '''(^|/)\.env\.test$''',
+  # Шаблон окружения: только placeholders и пароли локальной разработки.
+  '''(^|/)\.env\.example$''',
+  # Хеши integrity пакетов, а не секреты.
+  '''(^|/)pnpm-lock\.yaml$''',
+  # Тесты: только тестовые секреты и пароли (JWT_SECRET для unit-тестов, пароли игроков).
+  '''(^|/)test/''',
+]
+# Примеры из документации и демо-данных seed: заведомо публичные значения, не секреты.
+regexes = [
+  '''correct[- ]horse[- ]battery[- ]staple''',
+  '''demo-player-password''',
+  '''^<[^<>]+>$''',
+]

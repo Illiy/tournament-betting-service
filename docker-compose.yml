@@ -1,45 +1,84 @@
-# Локальное окружение Tournament Betting Service (раздел 14 и 22 документации).
+# Локальное окружение Tournament Betting Service (§14.3, §22, §31.4).
 #
 #   docker compose up -d --wait postgres rabbitmq      # только инфраструктура
-#   docker compose up --build -d --wait                # полное окружение с мониторингом
+#   docker compose up --build -d --wait                # API, Worker и мониторинг
 #   docker compose --profile test up -d --wait postgres-test rabbitmq-test   # для тестов
 #
-# Значения по умолчанию подходят только для локальной разработки;
-# переопределяются через .env (см. .env.example). Порты публикуются только на 127.0.0.1
-# (BIND_ADDRESS): с паролями по умолчанию сервисы недоступны из сети.
+# Процессы backend (§4.1) — один образ, две команды:
+#   api    — HTTP API (порт 3000), публикует события в RabbitMQ, событий не потребляет;
+#   worker — потребитель событий bet.events.queue, наружу не публикуется (health 3002).
+# Каждый процесс входит в PostgreSQL своим пользователем с минимальными правами
+# (tournament_api, tournament_worker); схемой владеет только POSTGRES_USER (сервис migrate).
+#
+# Значения по умолчанию подходят только для локальной разработки; переопределяются через .env
+# (см. .env.example). JWT_SECRET по умолчанию не задан: без него API не запускается.
+# Порты публикуются только на 127.0.0.1 (BIND_ADDRESS): с паролями по умолчанию сервисы
+# недоступны из сети.
 
 name: tournament-betting
 
-x-app-environment: &app-environment
+# Общие настройки процессов backend. DATABASE_URL, SERVICE_NAME и порты у каждого процесса свои.
+x-backend-environment: &backend-environment
   NODE_ENV: production
-  SERVICE_NAME: tournament-betting
-  PORT: "3000"
-  METRICS_PORT: "9464"
   LOG_LEVEL: ${LOG_LEVEL:-info}
-  # Приложение работает под пользователем с правами только на DML (DEC-042), не под владельцем.
-  DATABASE_URL: postgresql://${APP_DATABASE_USER:-tournament_app}:${APP_DATABASE_PASSWORD:-tournament_app}@postgres:5432/${POSTGRES_DB:-tournament_betting}?schema=public
+  SHUTDOWN_TIMEOUT_MS: ${SHUTDOWN_TIMEOUT_MS:-15000}
   DATABASE_POOL_MAX: ${DATABASE_POOL_MAX:-20}
   DATABASE_API_POOL_MAX: ${DATABASE_API_POOL_MAX:-10}
   DATABASE_LOCK_TIMEOUT_MS: ${DATABASE_LOCK_TIMEOUT_MS:-5000}
   DATABASE_STATEMENT_TIMEOUT_MS: ${DATABASE_STATEMENT_TIMEOUT_MS:-10000}
   DATABASE_TRANSACTION_MAX_RETRIES: ${DATABASE_TRANSACTION_MAX_RETRIES:-3}
   RABBITMQ_URL: amqp://${RABBITMQ_DEFAULT_USER:-tournament}:${RABBITMQ_DEFAULT_PASS:-tournament}@rabbitmq:5672
-  RABBITMQ_PREFETCH: ${RABBITMQ_PREFETCH:-10}
-  RABBITMQ_MAX_RETRIES: ${RABBITMQ_MAX_RETRIES:-5}
-  RABBITMQ_RETRY_DELAY_MS: ${RABBITMQ_RETRY_DELAY_MS:-10000}
+  RABBITMQ_MANAGEMENT_URL: http://${RABBITMQ_DEFAULT_USER:-tournament}:${RABBITMQ_DEFAULT_PASS:-tournament}@rabbitmq:15672
+  # Один активный потребитель и prefetch 1: события одной ставки обрабатываются по порядку.
+  RABBITMQ_PREFETCH: ${RABBITMQ_PREFETCH:-1}
+  RABBITMQ_RETRY_DELAYS_MS: ${RABBITMQ_RETRY_DELAYS_MS:-5000,30000,120000}
   CURRENCY_RATES_USD: ${CURRENCY_RATES_USD:-USD:1,EUR:1.08,THB:0.031,BTC:95000}
-  SHUTDOWN_TIMEOUT_MS: ${SHUTDOWN_TIMEOUT_MS:-15000}
-  # Swagger в production-образе выключен по умолчанию; локальное окружение его включает.
-  SWAGGER_ENABLED: ${SWAGGER_ENABLED:-true}
+  CURRENCY_SCALES: ${CURRENCY_SCALES:-USD:2,EUR:2,THB:2,BTC:8}
+  CURRENCY_RATES_EFFECTIVE_FROM: ${CURRENCY_RATES_EFFECTIVE_FROM:-2026-01-01T00:00:00.000Z}
+  WORKER_PORT: "3002"
+  WORKER_METRICS_PORT: "9465"
+  EVENT_DIAGNOSTICS_RETENTION_HOURS: ${EVENT_DIAGNOSTICS_RETENTION_HOURS:-72}
+
+# Один образ для API, Worker и CLI-скриптов (infrastructure/docker/backend.Dockerfile).
+x-backend-build: &backend-build
+  context: .
+  dockerfile: infrastructure/docker/backend.Dockerfile
+  target: runtime
 
 services:
-  app:
-    build:
-      context: .
-      target: runtime
+  api:
+    build: *backend-build
     image: tournament-betting:local
-    environment: *app-environment
-    depends_on:
+    environment:
+      <<: *backend-environment
+      SERVICE_NAME: tournament-betting-api
+      PORT: "3000"
+      METRICS_PORT: "9464"
+      # API входит своим пользователем: без записи ставок и журнала очков, без DDL (§31.4).
+      DATABASE_URL: postgresql://${API_DATABASE_USER:-tournament_api}:${API_DATABASE_PASSWORD:-tournament_api}@postgres:5432/${POSTGRES_DB:-tournament_betting}?schema=public
+      # Swagger в production-образе выключен по умолчанию; локальное окружение его включает.
+      SWAGGER_ENABLED: ${SWAGGER_ENABLED:-true}
+      # Аутентификация (§23): секрет только из .env, значения по умолчанию у него нет.
+      JWT_SECRET: ${JWT_SECRET:-}
+      JWT_ISSUER: ${JWT_ISSUER:-tournament-betting}
+      JWT_AUDIENCE: ${JWT_AUDIENCE:-tournament-betting-api}
+      JWT_ACCESS_TTL_SECONDS: ${JWT_ACCESS_TTL_SECONDS:-900}
+      JWT_ALGORITHM: ${JWT_ALGORITHM:-HS256}
+      REFRESH_TOKEN_TTL_DAYS: ${REFRESH_TOKEN_TTL_DAYS:-14}
+      AUTH_COOKIE_NAME: ${AUTH_COOKIE_NAME:-refresh_token}
+      # Браузеры принимают Secure cookie и с http://localhost.
+      AUTH_COOKIE_SECURE: ${AUTH_COOKIE_SECURE:-true}
+      AUTH_COOKIE_SAME_SITE: ${AUTH_COOKIE_SAME_SITE:-lax}
+      AUTH_RATE_LIMIT_TTL_SECONDS: ${AUTH_RATE_LIMIT_TTL_SECONDS:-60}
+      AUTH_RATE_LIMIT_MAX_ATTEMPTS: ${AUTH_RATE_LIMIT_MAX_ATTEMPTS:-10}
+      AUTH_LOGIN_MAX_FAILURES: ${AUTH_LOGIN_MAX_FAILURES:-5}
+      AUTH_LOGIN_LOCKOUT_SECONDS: ${AUTH_LOGIN_LOCKOUT_SECONDS:-900}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://localhost:5174}
+      HTTP_BODY_LIMIT: ${HTTP_BODY_LIMIT:-100kb}
+      DEV_TOOLS_ENABLED: ${DEV_TOOLS_ENABLED:-true}
+      DEV_TOOLS_BATCH_MAX: ${DEV_TOOLS_BATCH_MAX:-100}
+      LEADERBOARD_REQUIRE_PLAYER_HEADER: ${LEADERBOARD_REQUIRE_PLAYER_HEADER:-false}
+    depends_on: &backend-depends-on
       postgres:
         condition: service_healthy
       rabbitmq:
@@ -54,6 +93,7 @@ services:
     expose:
       - "9464"
     healthcheck:
+      # Готовность API: PostgreSQL и соединение публикации с RabbitMQ (§22.5).
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/health/ready >/dev/null || exit 1"]
       interval: 10s
       timeout: 3s
@@ -66,12 +106,43 @@ services:
     networks:
       - backend
 
+  worker:
+    build: *backend-build
+    image: tournament-betting:local
+    command: ["node", "apps/worker/dist/apps/worker/src/main.js"]
+    environment:
+      <<: *backend-environment
+      SERVICE_NAME: tournament-betting-worker
+      # Worker входит своим пользователем: ставки и журнал пишет, но не правит и не удаляет
+      # записи журнала и inbox, DDL не выполняет (§31.4).
+      DATABASE_URL: postgresql://${WORKER_DATABASE_USER:-tournament_worker}:${WORKER_DATABASE_PASSWORD:-tournament_worker}@postgres:5432/${POSTGRES_DB:-tournament_betting}?schema=public
+    depends_on: *backend-depends-on
+    # Наружу ничего не публикуется: health (3002) читает Docker, /metrics (9465) — Prometheus.
+    expose:
+      - "3002"
+      - "9465"
+    healthcheck:
+      # Готовность Worker: PostgreSQL, RabbitMQ и активный потребитель bet.events.queue (§22.5).
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3002/health/ready >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 20s
+    # Worker дожидается подтверждения текущего сообщения: SIGKILL раньше SHUTDOWN_TIMEOUT_MS
+    # вернул бы его в очередь посреди транзакции (повтор безопасен, но лишний).
+    stop_grace_period: ${APP_STOP_GRACE_PERIOD:-30s}
+    restart: unless-stopped
+    networks:
+      - backend
+
   migrate:
     build:
       context: .
+      dockerfile: infrastructure/docker/backend.Dockerfile
       target: migrator
     image: tournament-betting-migrator:local
     environment:
+      # Миграции применяет владелец схемы: только у него есть права на DDL.
       DATABASE_URL: postgresql://${POSTGRES_USER:-tournament}:${POSTGRES_PASSWORD:-tournament}@postgres:5432/${POSTGRES_DB:-tournament_betting}?schema=public
     depends_on:
       postgres:
@@ -80,8 +151,9 @@ services:
     networks:
       - backend
 
-  # Пользователи приложения и postgres_exporter: создаются и обновляются при каждом запуске
-  # (DEC-042). Права приложения задаёт миграция, поэтому сервис ждёт migrate.
+  # Пользователи API, Worker и postgres_exporter: создаются и обновляются при каждом запуске.
+  # Права процессов задаёт миграция (роли tournament_api_access, tournament_worker_access),
+  # поэтому сервис ждёт migrate.
   db-users:
     image: postgres:18.7-alpine3.25
     command: ["psql", "--no-psqlrc", "--quiet", "--file", "/scripts/db-users.sql"]
@@ -90,11 +162,13 @@ services:
       PGDATABASE: ${POSTGRES_DB:-tournament_betting}
       PGUSER: ${POSTGRES_USER:-tournament}
       PGPASSWORD: ${POSTGRES_PASSWORD:-tournament}
-      APP_DATABASE_USER: ${APP_DATABASE_USER:-tournament_app}
-      APP_DATABASE_PASSWORD: ${APP_DATABASE_PASSWORD:-tournament_app}
+      API_DATABASE_USER: ${API_DATABASE_USER:-tournament_api}
+      API_DATABASE_PASSWORD: ${API_DATABASE_PASSWORD:-tournament_api}
+      WORKER_DATABASE_USER: ${WORKER_DATABASE_USER:-tournament_worker}
+      WORKER_DATABASE_PASSWORD: ${WORKER_DATABASE_PASSWORD:-tournament_worker}
       POSTGRES_EXPORTER_PASSWORD: ${POSTGRES_EXPORTER_PASSWORD:-exporter}
     volumes:
-      - ./docker/postgres/db-users.sql:/scripts/db-users.sql:ro
+      - ./infrastructure/docker/postgres/db-users.sql:/scripts/db-users.sql:ro
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -138,8 +212,8 @@ services:
       RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS:-tournament}
     volumes:
       - rabbitmq_data:/var/lib/rabbitmq
-      - ./docker/rabbitmq/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
-      - ./docker/rabbitmq/rabbitmq.conf:/etc/rabbitmq/conf.d/20-tournament.conf:ro
+      - ./infrastructure/rabbitmq/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
+      - ./infrastructure/rabbitmq/rabbitmq.conf:/etc/rabbitmq/conf.d/20-tournament.conf:ro
     ports:
       - "${BIND_ADDRESS:-127.0.0.1}:${RABBITMQ_PORT:-5672}:5672"
       - "${BIND_ADDRESS:-127.0.0.1}:${RABBITMQ_MANAGEMENT_PORT:-15672}:15672"
@@ -160,7 +234,7 @@ services:
       - --datasource.uri=postgres:5432/${POSTGRES_DB:-tournament_betting}?sslmode=disable
       - --extend.query-path=/etc/postgres-exporter/queries.yml
     volumes:
-      - ./docker/postgres-exporter/queries.yml:/etc/postgres-exporter/queries.yml:ro
+      - ./infrastructure/docker/postgres-exporter/queries.yml:/etc/postgres-exporter/queries.yml:ro
     environment:
       DATA_SOURCE_USER: postgres_exporter
       DATA_SOURCE_PASS: ${POSTGRES_EXPORTER_PASSWORD:-exporter}
@@ -179,7 +253,7 @@ services:
       - --storage.tsdb.retention.time=7d
     volumes:
       # prometheus.yml, alerts.yml и alerts.test.yml (тесты правил для promtool).
-      - ./docker/prometheus:/etc/prometheus:ro
+      - ./infrastructure/prometheus:/etc/prometheus:ro
       - prometheus_data:/prometheus
     ports:
       - "${BIND_ADDRESS:-127.0.0.1}:${PROMETHEUS_PORT:-9090}:9090"
@@ -206,7 +280,7 @@ services:
       # Сердцебиение Watchdog: в production — адрес внешнего dead man's switch.
       ALERT_HEARTBEAT_URL: ${ALERT_HEARTBEAT_URL:-http://alert-receiver:8080/heartbeat}
     volumes:
-      - ./docker/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - ./infrastructure/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
       - alertmanager_data:/alertmanager
     ports:
       - "${BIND_ADDRESS:-127.0.0.1}:${ALERTMANAGER_PORT:-9093}:9093"
@@ -224,7 +298,7 @@ services:
     environment:
       HEARTBEAT_TIMEOUT_SECONDS: ${ALERT_HEARTBEAT_TIMEOUT_SECONDS:-300}
     volumes:
-      - ./docker/alert-receiver/server.mjs:/srv/server.mjs:ro
+      - ./infrastructure/docker/alert-receiver/server.mjs:/srv/server.mjs:ro
     restart: unless-stopped
     networks:
       - backend
@@ -242,8 +316,8 @@ services:
       # Дополнительные плагины не нужны: окружение не ходит на grafana.com при старте.
       GF_PLUGINS_PREINSTALL_DISABLED: "true"
     volumes:
-      - ./docker/grafana/provisioning:/etc/grafana/provisioning:ro
-      - ./docker/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - ./infrastructure/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./infrastructure/grafana/dashboards:/var/lib/grafana/dashboards:ro
       - grafana_data:/var/lib/grafana
     ports:
       - "${BIND_ADDRESS:-127.0.0.1}:${GRAFANA_PORT:-3001}:3000"

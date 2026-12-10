@@ -1,0 +1,370 @@
+# Правила алертов Tournament Betting Service (§22.6).
+#
+# Пороговые значения — стартовые, демонстрационные, а не универсальные production-нормы:
+# их нужно подбирать под фактическую нагрузку. Имена метрик сверены с реальными
+# сериями приложения, RabbitMQ Prometheus plugin (/metrics/per-object) и postgres_exporter.
+# Тесты правил: infrastructure/prometheus/alerts.test.yml (pnpm test:alerts).
+#
+# Приложение — два процесса (§4.1): API (component="api") и Worker (component="worker"),
+# метку component задаёт цель сбора в prometheus.yml. Обработка событий, retry и DLQ — только
+# у Worker, Leaderboard API — только у API; остальные серии есть у обоих процессов.
+#
+# Доли и квантили считаются только при минимальном объёме за окно: столько наблюдений, чтобы
+# порог соответствовал хотя бы одному плохому (5 % → 20, 1 % → 100). Иначе одна ошибка из двух
+# событий выглядела бы как 50 % сбоев. Единичные сбои при малом трафике видны по
+# DLQMessagesDetected, ConsumerUnavailable и логам.
+#
+# Метка service используется в inhibit_rules Alertmanager.
+
+groups:
+  - name: availability
+    rules:
+      # Отдельно для каждого процесса: недоступный Worker не обрабатывает события,
+      # недоступный API не отвечает клиентам.
+      - alert: ApplicationDown
+        expr: up{job="tournament-betting"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          service: tournament-betting
+        annotations:
+          summary: "Tournament Betting {{ $labels.component }} is down"
+          description: "Prometheus cannot scrape the {{ $labels.component }} process {{ $labels.instance }} for more than 1 minute."
+
+      # Только наблюдения самой базы: pg_up от postgres_exporter и проверка из приложения.
+      # Недоступный exporter — отдельный алерт PostgresExporterDown: сама база при этом может
+      # работать, и ложный critical заглушал бы через inhibit_rules реальные проблемы.
+      - alert: PostgresDown
+        expr: >-
+          pg_up{job="postgres"} == 0
+          or app_dependency_up{job="tournament-betting", dependency="postgres"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          service: tournament-betting
+        annotations:
+          summary: "PostgreSQL is unavailable"
+          description: "PostgreSQL is not reachable from {{ $labels.job }} ({{ $labels.instance }}) for more than 1 minute."
+
+      - alert: PostgresExporterDown
+        expr: up{job="postgres"} == 0
+        for: 1m
+        labels:
+          severity: warning
+          service: tournament-betting
+        annotations:
+          summary: "postgres_exporter is down"
+          description: "Prometheus cannot scrape {{ $labels.instance }} for more than 1 minute: database metrics (pg_up, deadlocks) are not collected. PostgreSQL availability is still checked by the application (app_dependency_up)."
+
+      - alert: RabbitMQDown
+        expr: >-
+          up{job="rabbitmq"} == 0
+          or app_dependency_up{job="tournament-betting", dependency="rabbitmq"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          service: tournament-betting
+        annotations:
+          summary: "RabbitMQ is unavailable"
+          description: "RabbitMQ is not reachable from {{ $labels.job }} ({{ $labels.instance }}) for more than 1 minute."
+
+      # Consumer — только у Worker (§4.1): bet.events.queue без подписчиков значит, что Worker
+      # не работает или не подписан. Очереди нет вовсе (удалена) — серии тоже нет: это ловит
+      # absent(). Consumer на паузе из-за недоступной зависимости (DEC-037) тоже даёт 0 —
+      # причину показывает app_consumers_paused Worker-а. DLQ и retry-очереди consumers не имеют.
+      - alert: ConsumerUnavailable
+        expr: >-
+          rabbitmq_queue_consumers{queue="bet.events.queue"} == 0
+          or absent(rabbitmq_queue_consumers{job="rabbitmq", queue="bet.events.queue"})
+        for: 2m
+        labels:
+          severity: critical
+          service: tournament-betting
+        annotations:
+          summary: "No active consumers on {{ $labels.queue }}"
+          description: 'Queue {{ $labels.queue }} has had no consumers (or does not exist) for more than 2 minutes: the worker does not process bet events. If the worker paused its consumer, app_consumers_paused{component="worker"} shows the reason.'
+
+  - name: queues
+    rules:
+      - alert: QueueBacklogHigh
+        expr: rabbitmq_queue_messages_ready{queue="bet.events.queue"} > 1000
+        for: 5m
+        labels:
+          severity: warning
+          service: tournament-betting
+        annotations:
+          summary: "Backlog is growing in {{ $labels.queue }}"
+          description: "{{ $labels.queue }} has {{ $value }} ready messages (threshold 1000) for more than 5 minutes."
+
+      - alert: QueueBacklogHigh
+        expr: rabbitmq_queue_messages_ready{queue="bet.events.queue"} > 10000
+        for: 5m
+        labels:
+          severity: critical
+          service: tournament-betting
+        annotations:
+          summary: "Backlog is critical in {{ $labels.queue }}"
+          description: "{{ $labels.queue }} has {{ $value }} ready messages (threshold 10000) for more than 5 minutes."
+
+      # Новые сообщения в DLQ, а не уровень очереди: каждый новый случай даёт уведомление,
+      # алерт сам разрешается через 5 минут без новых. Уровень — DLQNotEmpty (info, без push).
+      - alert: DLQMessagesDetected
+        expr: sum by (event_type, error_code) (increase(bet_event_dlq_total{job="tournament-betting"}[5m])) > 0
+        labels:
+          severity: warning
+          service: tournament-betting
+        annotations:
+          summary: "Events sent to the dead-letter queue"
+          description: "New {{ $labels.event_type }} events with errorCode {{ $labels.error_code }} were sent to the dead-letter queue in the last 5 minutes. See the worker logs; after fixing the cause return them with pnpm dlq:redrive."
+
+      # DLQ по типу события (§29.1): bet.settled.dlq и bet.rollback.dlq.
+      - alert: DLQNotEmpty
+        expr: rabbitmq_queue_messages{queue=~"bet\\.settled\\.dlq|bet\\.rollback\\.dlq"} > 0
+        for: 1h
+        labels:
+          severity: info
+          service: tournament-betting
+        annotations:
+          summary: "The dead-letter queue {{ $labels.queue }} is not empty"
+          description: "{{ $value }} message(s) have stayed in {{ $labels.queue }} for more than 1 hour. Investigate them, then return them with pnpm dlq:redrive or remove them."
+
+  - name: event-processing
+    rules:
+      # BET_NOT_FOUND — штатная ситуация: rollback пришёл раньше settlement и ушёл в retry.
+      # Если ставка так и не появится, событие попадёт в DLQ и сработает DLQMessagesDetected.
+      - alert: EventProcessingErrorsHigh
+        expr: >-
+          sum by (event_type) (rate(bet_events_failed_total{error_code!="BET_NOT_FOUND"}[5m]))
+          / sum by (event_type) (rate(bet_events_received_total[5m]))
+          > 0.05
+          and sum by (event_type) (increase(bet_events_received_total[5m])) >= 20
+        for: 5m
+        labels:
+          severity: warning
+          service: tournament-betting
+        annotations:
+          summary: "Event processing errors are elevated for {{ $labels.event_type }}"
+          description: "{{ $value | humanizePercentage }} of {{ $labels.event_type }} events fail (threshold 5%, at least 20 events in 5 minutes)."
+
+      - alert: EventProcessingErrorsHigh
+        expr: >-
+          sum by (event_type) (rate(bet_events_failed_total{error_code!="BET_NOT_FOUND"}[5m]))
+          / sum by (event_type) (rate(bet_events_received_total[5m]))
+          > 0.25
+          and sum by (event_type) (increase(bet_events_received_total[5m])) >= 20
+        for: 5m
+        labels:
+          severity: critical
+          service: tournament-betting
+        annotations:
+          summary: "Event processing errors are critical for {{ $labels.event_type }}"
+          description: "{{ $value | humanizePercentage }} of {{ $labels.event_type }} events fail (threshold 25%, at least 20 events in 5 minutes)."
+
+      - alert: EventProcessingLatencyHigh
+        expr: >-
+          histogram_quantile(0.95, sum by (le) (rate(bet_event_processing_duration_seconds_bucket[5m])))
+          > 1
+          and on () sum(increase(bet_event_processing_duration_seconds_count[5m])) >= 20
+        for: 5m
+        labels:
+          severity: warning
+          service: tournament-betting
+          quantile: "0.95"
+        annotations:
+          summary: "Event processing p95 latency is above 1 second"
+          description: "p95 bet event processing time is {{ $value | humanizeDuration }} (SLO 1s, at least 20 events in 5 minutes)."
+
+      - alert: EventProcessingLatencyHigh
+        expr: >-
+          histogram_quantile(0.99, sum by (le) (rate(bet_event_processing_duration_seconds_bucket[5m])))
+          > 2.5
+          and on () sum(increase(bet_event_processing_duration_seconds_count[5m])) >= 100
+        for: 5m
+        labels:
+          severity: warning
+          service: tournament-betting
+          quantile: "0.99"
+        annotations:
+          summary: "Event processing p99 latency is above 2.5 seconds"
+          description: "p99 bet event processing time is {{ $value | humanizeDuration }} (SLO 2.5s, at least 100 events in 5 minutes)."
+
+  - name: database
+    rules:
+      - alert: DatabaseDeadlocksDetected
+        expr: increase(pg_stat_database_deadlocks[5m]) > 0
+        labels:
+          severity: warning
+          service: tournament-betting
+        annotations:
+          summary: "Deadlocks detected in database {{ $labels.datname }}"
+          description: "New deadlocks in the last 5 minutes. Transactions are retried as a whole, but the lock order should be reviewed."
+
+      # Пулы events (обработка событий) и api (рейтинг, readiness) — отдельно (DEC-036),
+      # у каждого процесса свои (instance различает API и Worker).
+      - alert: DatabasePoolExhausted
+        expr: >-
+          database_pool_connections{state="waiting"} > 0
+          and on (job, instance, pool)
+          database_pool_connections{state="total"} >= on (job, instance, pool) database_pool_max_connections
+        for: 1m
+        labels:
+          severity: critical
+          service: tournament-betting
+        annotations:
+          summary: "Database connection pool {{ $labels.pool }} is exhausted"
+          description: "All connections of the {{ $labels.pool }} pool of {{ $labels.instance }} are busy and requests are waiting for more than 1 minute."
+
+  - name: leaderboard-api
+    rules:
+      - alert: HighApiErrorRate
+        expr: >-
+          sum(rate(leaderboard_request_total{status_code=~"5.."}[5m]))
+          / sum(rate(leaderboard_request_total[5m]))
+          > 0.01
+          and on () sum(increase(leaderboard_request_total[5m])) >= 100
+        for: 5m
+        labels:
+          severity: warning
+          service: tournament-betting
+        annotations:
+          summary: "Leaderboard API 5xx rate is above 1%"
+          description: "{{ $value | humanizePercentage }} of leaderboard requests fail with 5xx (threshold 1%, at least 100 requests in 5 minutes)."
+
+      - alert: HighApiErrorRate
+        expr: >-
+          sum(rate(leaderboard_request_total{status_code=~"5.."}[5m]))
+          / sum(rate(leaderboard_request_total[5m]))
+          > 0.05
+          and on () sum(increase(leaderboard_request_total[5m])) >= 100
+        for: 5m
+        labels:
+          severity: critical
+          service: tournament-betting
+        annotations:
+          summary: "Leaderboard API 5xx rate is above 5%"
+          description: "{{ $value | humanizePercentage }} of leaderboard requests fail with 5xx (threshold 5%, at least 100 requests in 5 minutes)."
+
+      - alert: HighApiLatency
+        expr: >-
+          histogram_quantile(0.95, sum by (le) (rate(leaderboard_request_duration_seconds_bucket[5m])))
+          > 0.5
+          and on () sum(increase(leaderboard_request_duration_seconds_count[5m])) >= 20
+        for: 5m
+        labels:
+          severity: warning
+          service: tournament-betting
+        annotations:
+          summary: "Leaderboard API p95 latency is above 500 ms"
+          description: "p95 leaderboard response time is {{ $value | humanizeDuration }} (SLO 500ms, at least 20 requests in 5 minutes)."
+
+  - name: infrastructure
+    rules:
+      # Свободное место файловой системы с данными (тома Docker) по метрикам RabbitMQ:
+      # брокер блокирует публикацию, когда места меньше disk_free_limit (1 GB, rabbitmq.conf).
+      - alert: DiskSpaceLow
+        expr: rabbitmq_disk_space_available_bytes < 3 * rabbitmq_disk_space_available_limit_bytes
+        for: 5m
+        labels:
+          severity: warning
+          service: tournament-betting
+        annotations:
+          summary: "Free disk space is low"
+          description: "{{ $value | humanize1024 }}B free on the data volume (warning below 3x the RabbitMQ disk_free_limit)."
+
+      - alert: DiskSpaceLow
+        expr: rabbitmq_disk_space_available_bytes < 1.5 * rabbitmq_disk_space_available_limit_bytes
+        for: 1m
+        labels:
+          severity: critical
+          service: tournament-betting
+        annotations:
+          summary: "Free disk space is critically low"
+          description: "{{ $value | humanize1024 }}B free on the data volume; RabbitMQ blocks publishers below its disk_free_limit."
+
+  # Мониторинг следит за собой: сломанный путь уведомлений иначе выглядел бы как тишина.
+  - name: monitoring
+    rules:
+      # Срабатывает всегда. Его уведомления — сердцебиение всего пути Prometheus →
+      # Alertmanager → получатель: dead man's switch поднимает тревогу, когда они перестают
+      # приходить. Локально эту роль играет alert-receiver (DEC-030).
+      - alert: Watchdog
+        expr: vector(1)
+        labels:
+          severity: none
+          service: tournament-betting
+        annotations:
+          summary: "Alerting pipeline heartbeat"
+          description: "This alert always fires. If its notifications stop arriving, Prometheus, Alertmanager or the notification channel is broken."
+
+      - alert: MonitoringTargetDown
+        expr: up{job=~"prometheus|alertmanager"} == 0
+        for: 5m
+        labels:
+          severity: warning
+          service: tournament-betting
+        annotations:
+          summary: "{{ $labels.job }} is not scraped"
+          description: "Prometheus cannot scrape {{ $labels.job }} ({{ $labels.instance }}) for more than 5 minutes."
+
+      # Правило, которое не вычисляется, молчит: его алерт не сработает.
+      - alert: PrometheusRuleEvaluationFailures
+        expr: increase(prometheus_rule_evaluation_failures_total[5m]) > 0
+        labels:
+          severity: critical
+          service: tournament-betting
+        annotations:
+          summary: "Prometheus fails to evaluate alert rules"
+          description: "Rules of group {{ $labels.rule_group }} failed to evaluate in the last 5 minutes: their alerts may not fire."
+
+      - alert: PrometheusRuleEvaluationsMissed
+        expr: increase(prometheus_rule_group_iterations_missed_total[5m]) > 0
+        labels:
+          severity: warning
+          service: tournament-betting
+        annotations:
+          summary: "Prometheus skips rule evaluations"
+          description: "Group {{ $labels.rule_group }} took longer than its evaluation interval and skipped evaluations in the last 5 minutes."
+
+      # Prometheus не передаёт алерты в Alertmanager: уведомлений нет вовсе, алерт виден
+      # только в Prometheus и Grafana, а снаружи — по пропавшему сердцебиению Watchdog.
+      # Watchdog отправляется постоянно, поэтому знаменатель не бывает нулевым.
+      - alert: PrometheusNotificationsFailing
+        expr: >-
+          sum by (job, instance) (rate(prometheus_notifications_errors_total[5m]))
+          / sum by (job, instance) (rate(prometheus_notifications_sent_total[5m]))
+          > 0.01
+        for: 10m
+        labels:
+          severity: critical
+          service: tournament-betting
+        annotations:
+          summary: "Prometheus cannot send alerts to Alertmanager"
+          description: "{{ $value | humanizePercentage }} of alerts sent by Prometheus to Alertmanager fail: notifications are not delivered."
+
+      # Alertmanager не доставляет уведомления получателю. Если отказал тот же канал,
+      # этот алерт тоже не дойдёт: его видно в Prometheus и Grafana.
+      - alert: AlertmanagerNotificationsFailing
+        expr: >-
+          sum by (job, instance, integration) (rate(alertmanager_notifications_failed_total[5m]))
+          / sum by (job, instance, integration) (rate(alertmanager_notifications_total[5m]))
+          > 0.01
+        for: 5m
+        labels:
+          severity: critical
+          service: tournament-betting
+        annotations:
+          summary: "Alertmanager fails to deliver notifications via {{ $labels.integration }}"
+          description: "{{ $value | humanizePercentage }} of {{ $labels.integration }} notifications failed in the last 5 minutes."
+
+      # Новая конфигурация не применилась: компонент работает со старой.
+      - alert: MonitoringConfigReloadFailed
+        expr: >-
+          prometheus_config_last_reload_successful == 0
+          or alertmanager_config_last_reload_successful == 0
+        for: 5m
+        labels:
+          severity: warning
+          service: tournament-betting
+        annotations:
+          summary: "{{ $labels.job }} failed to reload its configuration"
+          description: "{{ $labels.job }} ({{ $labels.instance }}) could not load its new configuration and keeps running with the previous one."

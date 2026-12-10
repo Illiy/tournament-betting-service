@@ -1,26 +1,43 @@
 import type { GetMessage } from 'amqplib';
 import type { PinoLogger } from 'nestjs-pino';
 
-import { HEADERS, QUEUES } from '../../../src/infrastructure/rabbitmq/rabbitmq.constants';
-import type { RabbitMQService } from '../../../src/infrastructure/rabbitmq/rabbitmq.service';
+import type { PrismaService } from '../../../apps/api/src/infrastructure/database/prisma.service';
+import {
+  DEAD_LETTER_QUEUES,
+  HEADERS,
+} from '../../../apps/api/src/infrastructure/rabbitmq/rabbitmq.constants';
+import type { RabbitMQService } from '../../../apps/api/src/infrastructure/rabbitmq/rabbitmq.service';
 import {
   DeadLetterRedriveService,
+  describeDeadLetter,
+  DLQ_REPLAY_AUDIT_ACTION,
   type RedriveOptions,
-  originQueueOf,
-} from '../../../src/modules/events/dead-letter-redrive.service';
+  ReplayNotAuthorizedError,
+} from '../../../apps/api/src/modules/events/dead-letter-redrive.service';
+
+const EVENT_ID = 'f11a2d1a-6e8f-4d6c-a6c4-9c52b6d45d1e';
+const BET_ID = '8c8f1e6a-93f5-4b13-9bb0-0e9d7e2a1b01';
 
 let deliveryTag = 0;
 
-/** Сообщение DLQ с заголовками, которые ставит RabbitMQ при dead-lettering. */
-function dlqMessage(headers: Record<string, unknown>, messageId = `m-${deliveryTag + 1}`) {
+interface DlqMessageOptions {
+  headers?: Record<string, unknown>;
+  messageId?: string;
+  payload?: unknown;
+}
+
+/** Копия в DLQ, опубликованная consumer'ом явно (§29.3): метаданные отказа в заголовках. */
+function dlqMessage(options: DlqMessageOptions = {}): GetMessage {
   deliveryTag += 1;
+  const messageId =
+    options.messageId ?? `0000000${deliveryTag}-0000-4000-8000-000000000000`.slice(-36);
   return {
-    content: Buffer.from(JSON.stringify({ messageId }), 'utf8'),
+    content: Buffer.from(JSON.stringify(options.payload ?? { betId: BET_ID }), 'utf8'),
     fields: {
       deliveryTag,
       redelivered: false,
-      exchange: 'bet.events.dlx',
-      routingKey: 'bet.settled',
+      exchange: 'bet.dlx',
+      routingKey: 'failed.settled',
       messageCount: 0,
     },
     properties: {
@@ -31,103 +48,103 @@ function dlqMessage(headers: Record<string, unknown>, messageId = `m-${deliveryT
       type: 'bet.settled',
       appId: 'tournament-betting',
       timestamp: 1_700_000_000,
-      headers,
+      headers: options.headers ?? {},
     },
   } as unknown as GetMessage;
 }
 
-function rejectedFrom(queue: string, extra: Record<string, unknown> = {}): Record<string, unknown> {
+function failed(errorCode: string, extra: Record<string, unknown> = {}): Record<string, unknown> {
   return {
-    'x-death': [{ count: 1, reason: 'rejected', queue, exchange: '', 'routing-keys': [queue] }],
-    'x-first-death-queue': queue,
-    'x-first-death-reason': 'rejected',
-    'x-first-death-exchange': '',
-    'x-last-death-queue': queue,
-    'x-last-death-reason': 'rejected',
-    'x-last-death-exchange': '',
+    [HEADERS.errorCode]: errorCode,
+    [HEADERS.errorCategory]: 'RETRYABLE',
+    [HEADERS.retryAttempt]: 3,
+    [HEADERS.failedAt]: '2026-12-10T10:00:00.000Z',
+    [HEADERS.originalRoutingKey]: 'bet.settled',
+    [HEADERS.eventId]: EVENT_ID,
+    [HEADERS.lastErrorCode]: errorCode,
+    [HEADERS.lastErrorAt]: '2026-12-10T09:59:00.000Z',
+    [HEADERS.traceparent]: '00-0123456789abcdef0123456789abcdef-0123456789abcdef-01',
+    [HEADERS.publishId]: 'old-publish-id',
+    'x-death': [{ count: 1, reason: 'expired', queue: 'bet.retry.2m.queue' }],
     ...extra,
   };
 }
 
-/** Событие, которое прошло retry-очередь (умерло там по TTL), а затем отклонено из основной. */
-function rejectedAfterRetries(errorCode: string): Record<string, unknown> {
-  return {
-    'x-death': [
-      { count: 1, reason: 'rejected', queue: QUEUES.settled, exchange: 'bet.events' },
-      { count: 3, reason: 'expired', queue: QUEUES.settledRetry, exchange: 'bet.events.retry' },
-    ],
-    'x-first-death-queue': QUEUES.settledRetry,
-    'x-first-death-reason': 'expired',
-    'x-last-death-queue': QUEUES.settled,
-    'x-last-death-reason': 'rejected',
-    [HEADERS.retryAttempt]: 3,
-    [HEADERS.lastErrorCode]: errorCode,
-    [HEADERS.traceparent]: '00-0123456789abcdef0123456789abcdef-0123456789abcdef-01',
-    [HEADERS.publishId]: 'old-publish-id',
-  };
-}
+const authorization = { actor: 'ops@example.com', reason: 'rates fixed, incident #12' };
 
-describe('originQueueOf', () => {
-  it('takes the newest rejected death, not the retry queue the event first died in', () => {
-    expect(originQueueOf(dlqMessage(rejectedAfterRetries('DATABASE_TIMEOUT')))).toBe(
-      QUEUES.settled,
-    );
-  });
-
-  it('finds the queue from x-death when the broker sets no x-last-death headers', () => {
-    // RabbitMQ до 3.13 не ставит x-last-death-*, а x-first-death-queue указывает на retry-очередь.
-    const headers = rejectedAfterRetries('DATABASE_TIMEOUT');
-    delete headers['x-last-death-queue'];
-    delete headers['x-last-death-reason'];
-
-    expect(originQueueOf(dlqMessage(headers))).toBe(QUEUES.settled);
-  });
-
-  it('falls back to x-last-death-queue and then x-first-death-queue', () => {
-    expect(originQueueOf(dlqMessage({ 'x-last-death-queue': QUEUES.rollback }))).toBe(
-      QUEUES.rollback,
-    );
-    expect(originQueueOf(dlqMessage({ 'x-first-death-queue': QUEUES.settled }))).toBe(
-      QUEUES.settled,
-    );
-  });
-
-  it('ignores malformed deaths and queues the service does not consume', () => {
+describe('describeDeadLetter', () => {
+  it('reads the failure metadata of an explicit DLQ copy', () => {
     expect(
-      originQueueOf(
-        dlqMessage({
-          'x-death': [null, 'broken', { reason: 'rejected', queue: 'other.queue' }],
-          'x-last-death-queue': QUEUES.settledRetry,
-        }),
+      describeDeadLetter(
+        DEAD_LETTER_QUEUES.settled,
+        dlqMessage({ headers: failed('BET_NOT_FOUND') }),
       ),
+    ).toMatchObject({
+      queue: DEAD_LETTER_QUEUES.settled,
+      eventId: EVENT_ID,
+      betId: BET_ID,
+      routingKey: 'bet.settled',
+      errorCode: 'BET_NOT_FOUND',
+      errorCategory: 'RETRYABLE',
+      retryAttempt: 3,
+      failedAt: '2026-12-10T10:00:00.000Z',
+      redriveCount: 0,
+    });
+  });
+
+  it('takes the type of a copy that came through the queue DLX from its DLQ', () => {
+    // Fallback через DLX очереди: метаданных отказа нет, тип — по DLQ (§29.1).
+    expect(
+      describeDeadLetter(
+        DEAD_LETTER_QUEUES.rollback,
+        dlqMessage({ messageId: EVENT_ID, headers: { [HEADERS.lastErrorCode]: 'BET_NOT_FOUND' } }),
+      ),
+    ).toMatchObject({ routingKey: 'bet.rollback', eventId: EVENT_ID, errorCode: 'BET_NOT_FOUND' });
+  });
+
+  it('leaves the type unknown when the original routing key is not the type of its DLQ', () => {
+    expect(
+      describeDeadLetter(
+        DEAD_LETTER_QUEUES.settled,
+        dlqMessage({ headers: { [HEADERS.originalRoutingKey]: 'bet.events.queue' } }),
+      ).routingKey,
     ).toBeUndefined();
-    expect(originQueueOf(dlqMessage({}))).toBeUndefined();
+    expect(
+      describeDeadLetter(
+        DEAD_LETTER_QUEUES.settled,
+        dlqMessage({ headers: { [HEADERS.originalRoutingKey]: 'bet.rollback' } }),
+      ).routingKey,
+    ).toBeUndefined();
+  });
+
+  it('ignores a betId that is not a UUID and a body that is not JSON', () => {
+    expect(
+      describeDeadLetter(DEAD_LETTER_QUEUES.settled, dlqMessage({ payload: { betId: 'x' } })).betId,
+    ).toBeUndefined();
+    const notJson = dlqMessage();
+    (notJson as { content: Buffer }).content = Buffer.from('{', 'utf8');
+    expect(describeDeadLetter(DEAD_LETTER_QUEUES.settled, notJson).betId).toBeUndefined();
   });
 });
 
 describe('DeadLetterRedriveService', () => {
-  let queue: GetMessage[];
-  let channel: {
-    get: jest.Mock;
-    ack: jest.Mock;
-    nack: jest.Mock;
-    close: jest.Mock;
-  };
+  let queues: Record<string, GetMessage[]>;
+  let channel: { get: jest.Mock; ack: jest.Mock; nack: jest.Mock; close: jest.Mock };
   let rabbitmq: { openChannel: jest.Mock; publishEvent: jest.Mock };
+  let prisma: { $executeRaw: jest.Mock };
   let logger: { info: jest.Mock; error: jest.Mock; warn: jest.Mock };
   let service: DeadLetterRedriveService;
 
   const options = (overrides: Partial<RedriveOptions> = {}): RedriveOptions => ({
     limit: 100,
     scanLimit: 1000,
-    dryRun: false,
     ...overrides,
   });
 
   beforeEach(() => {
-    queue = [];
+    queues = { [DEAD_LETTER_QUEUES.settled]: [], [DEAD_LETTER_QUEUES.rollback]: [] };
     channel = {
-      get: jest.fn(() => Promise.resolve(queue.shift() ?? false)),
+      get: jest.fn((queue: string) => Promise.resolve(queues[queue]?.shift() ?? false)),
       ack: jest.fn(),
       nack: jest.fn(),
       close: jest.fn().mockResolvedValue(undefined),
@@ -136,16 +153,45 @@ describe('DeadLetterRedriveService', () => {
       openChannel: jest.fn().mockResolvedValue(channel),
       publishEvent: jest.fn().mockResolvedValue(undefined),
     };
+    prisma = { $executeRaw: jest.fn().mockResolvedValue(1) };
     logger = { info: jest.fn(), error: jest.fn(), warn: jest.fn() };
     service = new DeadLetterRedriveService(
       rabbitmq as unknown as RabbitMQService,
+      prisma as unknown as PrismaService,
       logger as unknown as PinoLogger,
     );
   });
 
-  it('returns an event to its queue with a fresh retry budget and acks it only after confirm', async () => {
-    const message = dlqMessage(rejectedAfterRetries('DATABASE_TIMEOUT'), 'event-1');
-    queue.push(message);
+  it('is a dry run by default: nothing is published, acked or audited', async () => {
+    queues[DEAD_LETTER_QUEUES.settled]!.push(dlqMessage({ headers: failed('BET_NOT_FOUND') }));
+
+    const report = await service.redrive(options());
+
+    expect(report).toMatchObject({ dryRun: true, scanned: 1, wouldRedrive: 1, redriven: 0 });
+    expect(report.items[0]).toMatchObject({ action: 'would_redrive', eventId: EVENT_ID });
+    expect(rabbitmq.publishEvent).not.toHaveBeenCalled();
+    expect(channel.ack).not.toHaveBeenCalled();
+    expect(channel.nack).toHaveBeenCalledTimes(1);
+    expect(prisma.$executeRaw).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['no authorization', undefined],
+    ['an empty actor', { actor: ' ', reason: 'fix' }],
+    ['an empty reason', { actor: 'ops', reason: '' }],
+    ['an actorId that is not a UUID', { actor: 'ops', reason: 'fix', actorId: 'admin' }],
+  ])('refuses a real replay with %s before touching the DLQ', async (_case, auth) => {
+    await expect(
+      service.redrive(options({ dryRun: false, authorization: auth })),
+    ).rejects.toBeInstanceOf(ReplayNotAuthorizedError);
+
+    expect(rabbitmq.openChannel).not.toHaveBeenCalled();
+    expect(prisma.$executeRaw).not.toHaveBeenCalled();
+  });
+
+  it('audits the replay before returning the event, keeps eventId and clears failure metadata', async () => {
+    const message = dlqMessage({ messageId: EVENT_ID, headers: failed('DATABASE_TIMEOUT') });
+    queues[DEAD_LETTER_QUEUES.settled]!.push(message);
     let acked = false;
     rabbitmq.publishEvent.mockImplementation(() => {
       // Подтверждение DLQ-копии только после publisher confirm новой публикации.
@@ -156,180 +202,133 @@ describe('DeadLetterRedriveService', () => {
       acked = true;
     });
 
-    const report = await service.redrive(options());
+    const report = await service.redrive(options({ dryRun: false, authorization }));
 
-    expect(channel.get).toHaveBeenCalledWith('bet.events.dlq', { noAck: false });
-    expect(rabbitmq.publishEvent).toHaveBeenCalledTimes(1);
+    expect(report).toMatchObject({ dryRun: false, redriven: 1, scanned: 1 });
+    expect(prisma.$executeRaw).toHaveBeenCalledTimes(1);
+    expect(prisma.$executeRaw.mock.invocationCallOrder[0]).toBeLessThan(
+      rabbitmq.publishEvent.mock.invocationCallOrder[0] ?? 0,
+    );
+    const [sql, ...params] = prisma.$executeRaw.mock.calls[0] as [
+      TemplateStringsArray,
+      ...unknown[],
+    ];
+    expect(sql.join('?')).toContain('INSERT INTO admin_audit_log');
+    expect(params).toEqual([
+      null,
+      authorization.actor,
+      DLQ_REPLAY_AUDIT_ACTION,
+      `${DEAD_LETTER_QUEUES.settled},${DEAD_LETTER_QUEUES.rollback}`,
+      authorization.reason,
+      null,
+      expect.any(String),
+    ]);
+
     const [routingKey, content, properties] = rabbitmq.publishEvent.mock.calls[0] as [
       string,
       Buffer,
-      { headers: Record<string, unknown> } & Record<string, unknown>,
+      { messageId: string; headers: Record<string, unknown> },
     ];
     expect(routingKey).toBe('bet.settled');
     expect(content).toBe(message.content);
-    expect(properties).toMatchObject({
-      messageId: 'event-1',
-      correlationId: 'corr-event-1',
-      contentType: 'application/json',
-      timestamp: 1_700_000_000,
-    });
+    expect(properties.messageId).toBe(EVENT_ID);
     expect(properties.headers).toEqual({
+      [HEADERS.eventId]: EVENT_ID,
       [HEADERS.traceparent]: '00-0123456789abcdef0123456789abcdef-0123456789abcdef-01',
       [HEADERS.redriveCount]: 1,
     });
     expect(channel.ack).toHaveBeenCalledWith(message);
-    expect(channel.nack).not.toHaveBeenCalled();
-    expect(channel.close).toHaveBeenCalled();
-    expect(report).toEqual({
-      dryRun: false,
-      scanned: 1,
-      redriven: 1,
-      wouldRedrive: 0,
-      skipped: 0,
-      unknownOrigin: 0,
-      items: [
-        {
-          messageId: 'event-1',
-          queue: QUEUES.settled,
-          routingKey: 'bet.settled',
-          lastErrorCode: 'DATABASE_TIMEOUT',
-          retryAttempt: 3,
-          redriveCount: 0,
-          action: 'redriven',
-        },
-      ],
-    });
   });
 
-  it('increments the redrive counter of an event that was already returned once', async () => {
-    queue.push(dlqMessage(rejectedFrom(QUEUES.rollback, { [HEADERS.redriveCount]: 2 })));
+  it('reads both DLQs by default and one DLQ with --queue', async () => {
+    queues[DEAD_LETTER_QUEUES.settled]!.push(dlqMessage({ headers: failed('BET_NOT_FOUND') }));
+    queues[DEAD_LETTER_QUEUES.rollback]!.push(
+      dlqMessage({
+        headers: failed('BET_NOT_FOUND', { [HEADERS.originalRoutingKey]: 'bet.rollback' }),
+      }),
+    );
 
-    await service.redrive(options());
+    const both = await service.redrive(options());
+    expect(both.items.map((item) => item.routingKey)).toEqual(['bet.settled', 'bet.rollback']);
 
-    const [routingKey, , properties] = rabbitmq.publishEvent.mock.calls[0] as [
+    const callsBefore = channel.get.mock.calls.length;
+    const settledOnly = await service.redrive(options({ queue: 'settled' }));
+    expect(channel.get.mock.calls.slice(callsBefore).map(([queue]) => queue as string)).toEqual([
+      DEAD_LETTER_QUEUES.settled,
+    ]);
+    expect(settledOnly.scanned).toBe(0);
+  });
+
+  it('filters by error code, eventId and betId; others stay in the DLQ', async () => {
+    const target = dlqMessage({ messageId: EVENT_ID, headers: failed('RATE_SNAPSHOT_NOT_FOUND') });
+    const otherCode = dlqMessage({
+      headers: failed('PLAYER_NOT_FOUND', { [HEADERS.eventId]: undefined }),
+    });
+    queues[DEAD_LETTER_QUEUES.settled]!.push(otherCode, target);
+
+    const byCode = await service.redrive(
+      options({
+        errorCode: 'RATE_SNAPSHOT_NOT_FOUND',
+        eventId: EVENT_ID.toUpperCase(),
+        betId: BET_ID,
+      }),
+    );
+
+    expect(byCode).toMatchObject({ skipped: 1, wouldRedrive: 1 });
+    expect(byCode.items.map((item) => item.action)).toEqual(['skipped', 'would_redrive']);
+    expect(channel.nack).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps an event of unknown type in the DLQ', async () => {
+    queues[DEAD_LETTER_QUEUES.settled]!.push(
+      dlqMessage({ headers: { [HEADERS.originalRoutingKey]: 'bet.events.queue' } }),
+    );
+
+    const report = await service.redrive(options({ dryRun: false, authorization }));
+
+    expect(report).toMatchObject({ unknownType: 1, redriven: 0 });
+    expect(rabbitmq.publishEvent).not.toHaveBeenCalled();
+    expect(channel.nack).toHaveBeenCalledTimes(1);
+  });
+
+  it('stops and keeps the message in the DLQ when the copy is not confirmed', async () => {
+    const first = dlqMessage({ headers: failed('BET_NOT_FOUND') });
+    const second = dlqMessage({ headers: failed('BET_NOT_FOUND') });
+    queues[DEAD_LETTER_QUEUES.settled]!.push(first, second);
+    rabbitmq.publishEvent.mockRejectedValue(new Error('publisher nack'));
+
+    await expect(service.redrive(options({ dryRun: false, authorization }))).rejects.toThrow(
+      'publisher nack',
+    );
+
+    expect(channel.ack).not.toHaveBeenCalled();
+    expect(channel.nack).toHaveBeenCalledWith(first, false, true);
+    // Второе сообщение не читалось: команда остановилась на первом сбое.
+    expect(channel.get).toHaveBeenCalledTimes(1);
+    expect(channel.close).toHaveBeenCalledTimes(1);
+  });
+
+  it('respects the limit and the scan limit', async () => {
+    for (let index = 0; index < 5; index += 1) {
+      queues[DEAD_LETTER_QUEUES.settled]!.push(dlqMessage({ headers: failed('BET_NOT_FOUND') }));
+    }
+
+    expect((await service.redrive(options({ limit: 2 }))).wouldRedrive).toBe(2);
+    expect((await service.redrive(options({ scanLimit: 1, queue: 'settled' }))).scanned).toBe(1);
+  });
+
+  it('increments the redrive counter of an event returned before', async () => {
+    queues[DEAD_LETTER_QUEUES.settled]!.push(
+      dlqMessage({ headers: failed('BET_NOT_FOUND', { [HEADERS.redriveCount]: 2 }) }),
+    );
+
+    await service.redrive(options({ dryRun: false, authorization }));
+
+    const [, , properties] = rabbitmq.publishEvent.mock.calls[0] as [
       string,
       Buffer,
       { headers: Record<string, unknown> },
     ];
-    expect(routingKey).toBe('bet.rollback');
     expect(properties.headers[HEADERS.redriveCount]).toBe(3);
-  });
-
-  it('only reports what it would return in dry-run and leaves the DLQ untouched', async () => {
-    const first = dlqMessage(rejectedFrom(QUEUES.settled));
-    const second = dlqMessage(rejectedFrom(QUEUES.rollback));
-    queue.push(first, second);
-
-    const report = await service.redrive(options({ dryRun: true }));
-
-    expect(rabbitmq.publishEvent).not.toHaveBeenCalled();
-    expect(channel.ack).not.toHaveBeenCalled();
-    expect(channel.nack.mock.calls).toEqual([
-      [first, false, true],
-      [second, false, true],
-    ]);
-    expect(report).toMatchObject({ dryRun: true, scanned: 2, redriven: 0, wouldRedrive: 2 });
-    expect(report.items.map((item) => item.action)).toEqual(['would_redrive', 'would_redrive']);
-  });
-
-  it('keeps messages that do not match the queue or error code filters', async () => {
-    const settledTimeout = dlqMessage(rejectedAfterRetries('DATABASE_TIMEOUT'));
-    const settledValidation = dlqMessage(
-      rejectedFrom(QUEUES.settled, { [HEADERS.lastErrorCode]: 'VALIDATION_FAILED' }),
-    );
-    const rollback = dlqMessage(rejectedFrom(QUEUES.rollback));
-    queue.push(settledTimeout, settledValidation, rollback);
-
-    const report = await service.redrive(
-      options({ queue: QUEUES.settled, errorCode: 'DATABASE_TIMEOUT' }),
-    );
-
-    expect(rabbitmq.publishEvent).toHaveBeenCalledTimes(1);
-    expect(channel.ack).toHaveBeenCalledWith(settledTimeout);
-    expect(channel.nack.mock.calls).toEqual([
-      [settledValidation, false, true],
-      [rollback, false, true],
-    ]);
-    expect(report).toMatchObject({ scanned: 3, redriven: 1, skipped: 2 });
-  });
-
-  it('leaves a message whose origin queue is unknown in the DLQ', async () => {
-    const message = dlqMessage({ 'x-first-death-queue': 'someone.else.queue' });
-    queue.push(message);
-
-    const report = await service.redrive(options());
-
-    expect(rabbitmq.publishEvent).not.toHaveBeenCalled();
-    expect(channel.nack).toHaveBeenCalledWith(message, false, true);
-    expect(report).toMatchObject({ scanned: 1, unknownOrigin: 1 });
-    expect(report.items[0]?.action).toBe('unknown_origin');
-  });
-
-  it('stops after the limit of returned messages and after the scan limit', async () => {
-    queue.push(
-      dlqMessage(rejectedFrom(QUEUES.settled)),
-      dlqMessage(rejectedFrom(QUEUES.settled)),
-      dlqMessage(rejectedFrom(QUEUES.settled)),
-    );
-
-    const limited = await service.redrive(options({ limit: 2 }));
-
-    expect(limited).toMatchObject({ scanned: 2, redriven: 2 });
-    expect(queue).toHaveLength(1);
-
-    queue.push(
-      dlqMessage(rejectedFrom(QUEUES.rollback)),
-      dlqMessage(rejectedFrom(QUEUES.rollback)),
-    );
-    const scanned = await service.redrive(options({ scanLimit: 2, queue: QUEUES.settled }));
-
-    expect(scanned).toMatchObject({ scanned: 2, redriven: 1, skipped: 1 });
-    expect(queue).toHaveLength(1);
-  });
-
-  it('stops and keeps the message in the DLQ when the copy is not confirmed', async () => {
-    const failed = dlqMessage(rejectedFrom(QUEUES.settled));
-    const untouched = dlqMessage(rejectedFrom(QUEUES.settled));
-    queue.push(failed, untouched);
-    rabbitmq.publishEvent.mockRejectedValueOnce(new Error('publish timeout'));
-
-    await expect(service.redrive(options())).rejects.toThrow('publish timeout');
-
-    expect(channel.ack).not.toHaveBeenCalled();
-    expect(channel.nack).toHaveBeenCalledWith(failed, false, true);
-    expect(queue).toEqual([untouched]);
-    expect(channel.close).toHaveBeenCalled();
-    expect(logger.error).toHaveBeenCalledWith(
-      expect.objectContaining({ queue: QUEUES.settled }),
-      'Failed to redrive a DLQ message',
-    );
-  });
-
-  it('reports a channel closed after the copy was published instead of claiming success', async () => {
-    queue.push(dlqMessage(rejectedFrom(QUEUES.settled)));
-    channel.ack.mockImplementation(() => {
-      throw new Error('Channel closed');
-    });
-
-    await expect(service.redrive(options())).rejects.toThrow('Channel closed');
-
-    expect(logger.error).toHaveBeenCalledWith(
-      expect.objectContaining({ queue: QUEUES.settled }),
-      'DLQ channel closed after the copy was published, the original stays in the DLQ',
-    );
-    expect(logger.info).not.toHaveBeenCalledWith(expect.anything(), 'DLQ redrive finished');
-  });
-
-  it('still returns kept messages when the channel breaks while reading the DLQ', async () => {
-    const kept = dlqMessage(rejectedFrom(QUEUES.settled));
-    queue.push(kept);
-    channel.get
-      .mockImplementationOnce(() => Promise.resolve(queue.shift() ?? false))
-      .mockRejectedValueOnce(new Error('Channel closed'));
-
-    await expect(service.redrive(options({ dryRun: true }))).rejects.toThrow('Channel closed');
-
-    expect(channel.nack).toHaveBeenCalledWith(kept, false, true);
-    expect(channel.close).toHaveBeenCalled();
   });
 });

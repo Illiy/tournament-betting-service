@@ -1,15 +1,16 @@
-# CI Tournament Betting Service (§16, этап 8).
+# CI Tournament Betting Service (§33.5).
 #
 # Рассчитан на репозиторий, корнем которого является этот проект: GitHub читает workflow только
 # из .github/workflows в корне репозитория. Если проект лежит в подкаталоге большого
 # репозитория, перенесите этот файл в его корневой .github/workflows и укажите подкаталог
-# в PROJECT_DIR: от него зависят рабочий каталог шагов, ключ кэша npm, контекст сборки образов
+# в PROJECT_DIR: от него зависят рабочий каталог шагов, ключ кэша pnpm, контекст сборки образов
 # и путь к отчёту о покрытии.
 #
-#   quality         — форматирование, ESLint, typecheck, сборка, unit-тесты с покрытием;
-#   audit           — известные уязвимости зависимостей (npm audit);
+#   quality         — форматирование, ESLint, typecheck, сборка API и Worker, unit-тесты;
+#   migrations      — prisma validate и совпадение миграций со схемой (shadow database);
 #   integration-e2e — integration- и E2E-тесты на PostgreSQL и RabbitMQ (service containers
 #                     с теми же базой, пользователями и портами, что в .env.test);
+#   security        — секреты в истории репозитория (gitleaks) и уязвимости зависимостей;
 #   monitoring      — конфигурация Prometheus и Alertmanager, тесты правил, маршрутизации
 #                     и подавления уведомлений;
 #   docker          — сборка образов приложения и миграций.
@@ -32,6 +33,8 @@ env:
   NODE_VERSION: 22.24.0
   # Каталог проекта относительно корня репозитория.
   PROJECT_DIR: .
+  # Prisma CLI не проверяет обновления и не отправляет телеметрию.
+  CHECKPOINT_DISABLE: "1"
 
 jobs:
   quality:
@@ -43,17 +46,22 @@ jobs:
         working-directory: ${{ env.PROJECT_DIR }}
     steps:
       - uses: actions/checkout@v5
+      # Версия pnpm — из поля packageManager в package.json.
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: ${{ env.PROJECT_DIR }}/package.json
       - uses: actions/setup-node@v5
         with:
           node-version: ${{ env.NODE_VERSION }}
-          cache: npm
-          cache-dependency-path: ${{ env.PROJECT_DIR }}/package-lock.json
-      - run: npm ci
-      - run: npm run format:check
-      - run: npm run lint
-      - run: npm run typecheck
-      - run: npm run build
-      - run: npm run test:cov
+          cache: pnpm
+          cache-dependency-path: ${{ env.PROJECT_DIR }}/pnpm-lock.yaml
+      # postinstall генерирует Prisma Client.
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm format:check
+      - run: pnpm lint
+      - run: pnpm typecheck
+      - run: pnpm build
+      - run: pnpm test:cov
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -61,30 +69,75 @@ jobs:
           path: ${{ env.PROJECT_DIR }}/coverage/unit
           if-no-files-found: ignore
 
-  audit:
-    name: Dependency audit
+  migrations:
+    name: Prisma schema and migrations
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     defaults:
       run:
         working-directory: ${{ env.PROJECT_DIR }}
+    services:
+      # Пустой сервер для shadow database: на нём Prisma применяет все миграции с нуля.
+      postgres:
+        image: postgres:18.7-alpine3.25
+        env:
+          POSTGRES_DB: prisma_main
+          POSTGRES_USER: prisma_ci
+          POSTGRES_PASSWORD: prisma_ci
+        ports:
+          - 55433:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U prisma_ci -d prisma_main"
+          --health-interval 3s
+          --health-timeout 3s
+          --health-retries 30
+    env:
+      DATABASE_URL: postgresql://prisma_ci:prisma_ci@localhost:55433/prisma_main?schema=public
+      SHADOW_DATABASE_URL: postgresql://prisma_ci:prisma_ci@localhost:55433/prisma_shadow?schema=public
     steps:
       - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: ${{ env.PROJECT_DIR }}/package.json
       - uses: actions/setup-node@v5
         with:
           node-version: ${{ env.NODE_VERSION }}
-      # Аудит читает package-lock.json, установка зависимостей не нужна.
-      # Зависимости образа приложения (те же флаги, что у npm ci в стадии prod-deps
-      # Dockerfile) — без известных уязвимостей уровня moderate и выше.
-      - run: npm audit --omit=dev --omit=optional --audit-level=moderate
-      # Всё дерево, включая инструменты разработки и Prisma CLI из образа миграций, —
-      # без уязвимостей уровня high и critical.
-      - run: npm audit --audit-level=high
+          cache: pnpm
+          cache-dependency-path: ${{ env.PROJECT_DIR }}/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - name: Validate the Prisma schema
+        run: pnpm db:validate
+      - name: Create the shadow database
+        run: docker exec ${{ job.services.postgres.id }} createdb -U prisma_ci prisma_shadow
+      # Prisma 7 берёт shadow database только из конфигурации: временный конфиг рядом с основным
+      # (пути в нём — относительно файла конфигурации).
+      - name: Migrations produce exactly prisma/schema.prisma
+        run: |
+          cat > prisma.shadow.config.ts <<'EOF'
+          import { defineConfig } from 'prisma/config';
+
+          export default defineConfig({
+            schema: 'prisma/schema.prisma',
+            migrations: { path: 'prisma/migrations' },
+            datasource: {
+              url: process.env.DATABASE_URL ?? '',
+              shadowDatabaseUrl: process.env.SHADOW_DATABASE_URL ?? '',
+            },
+          });
+          EOF
+          # Код 2 — миграции и схема расходятся: недостающая миграция выводится как SQL.
+          if ! pnpm prisma migrate diff --config prisma.shadow.config.ts \
+              --from-migrations prisma/migrations --to-schema prisma/schema.prisma --exit-code; then
+            echo "::error::prisma/migrations do not match prisma/schema.prisma. Missing migration SQL:"
+            pnpm prisma migrate diff --config prisma.shadow.config.ts \
+              --from-migrations prisma/migrations --to-schema prisma/schema.prisma --script || true
+            exit 1
+          fi
 
   integration-e2e:
     name: Integration and E2E tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     defaults:
       run:
         working-directory: ${{ env.PROJECT_DIR }}
@@ -111,6 +164,7 @@ jobs:
           RABBITMQ_DEFAULT_PASS: tournament_test
         ports:
           - 55672:5672
+          - 55673:15672
         options: >-
           --health-cmd "rabbitmq-diagnostics -q check_port_connectivity"
           --health-interval 5s
@@ -119,15 +173,52 @@ jobs:
           --health-start-period 15s
     steps:
       - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: ${{ env.PROJECT_DIR }}/package.json
       - uses: actions/setup-node@v5
         with:
           node-version: ${{ env.NODE_VERSION }}
-          cache: npm
-          cache-dependency-path: ${{ env.PROJECT_DIR }}/package-lock.json
-      - run: npm ci
-      # Тесты сами применяют миграции к тестовой базе (test/support/global-setup.ts).
-      - run: npm run test:integration
-      - run: npm run test:e2e
+          cache: pnpm
+          cache-dependency-path: ${{ env.PROJECT_DIR }}/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      # Окружение тестов — .env.test (в репозитории, только тестовые значения). Тесты сами
+      # применяют миграции к тестовой базе (test/support/global-setup.ts).
+      - run: pnpm test:integration
+      # E2E поднимает API и Worker в процессе теста (test/support/e2e.ts).
+      - run: pnpm test:e2e
+
+  security:
+    name: Secrets and dependency audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: ${{ env.PROJECT_DIR }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          # Вся история: секрет, удалённый более поздним коммитом, всё равно опубликован.
+          fetch-depth: 0
+      # gitleaks из образа: без лицензии gitleaks-action и без установки на runner.
+      # Найденные значения в лог не выводятся (--redact).
+      - name: Secrets in the git history (gitleaks)
+        run: >-
+          docker run --rm -v "${{ github.workspace }}:/repo" ghcr.io/gitleaks/gitleaks:v8.28.0
+          git /repo --config /repo/${{ env.PROJECT_DIR }}/.github/gitleaks.toml
+          --redact --no-banner --exit-code 1
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: ${{ env.PROJECT_DIR }}/package.json
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      # Аудит читает pnpm-lock.yaml, установка зависимостей не нужна.
+      # Зависимости образа приложения — без известных уязвимостей уровня moderate и выше.
+      - run: pnpm audit --prod --audit-level moderate
+      # Всё дерево, включая инструменты разработки и Prisma CLI из образа миграций, —
+      # без уязвимостей уровня high и critical.
+      - run: pnpm audit --audit-level high
 
   monitoring:
     name: Monitoring configuration
@@ -138,20 +229,37 @@ jobs:
         working-directory: ${{ env.PROJECT_DIR }}
     steps:
       - uses: actions/checkout@v5
-      # Скрипты запускают promtool и amtool из образов docker-compose.yml; npm ci не нужен.
-      - run: npm run check:monitoring
-      - run: npm run test:alerts
-      - run: npm run test:alert-routing
-      - run: npm run test:alert-inhibition
+      # Скрипты запускают promtool и amtool из образов docker-compose.yml: зависимости Node
+      # не нужны, только pnpm для запуска скриптов package.json.
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: ${{ env.PROJECT_DIR }}/package.json
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - run: pnpm check:monitoring
+      - run: pnpm test:alerts
+      - run: pnpm test:alert-routing
+      - run: pnpm test:alert-inhibition
 
   docker:
     name: Docker images
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: ${{ env.PROJECT_DIR }}
     steps:
       - uses: actions/checkout@v5
-      - run: docker build --target runtime -t tournament-betting:ci .
-      - run: docker build --target migrator -t tournament-betting-migrator:ci .
+      # Один образ для API, Worker и CLI; отдельный образ миграций.
+      - run: >-
+          docker build -f infrastructure/docker/backend.Dockerfile --target runtime
+          -t tournament-betting:ci .
+      - run: >-
+          docker build -f infrastructure/docker/backend.Dockerfile --target migrator
+          -t tournament-betting-migrator:ci .
+      # Оба процесса запускаются из образа: скомпилированные точки входа на месте.
+      - name: Entry points exist in the runtime image
+        run: >-
+          docker run --rm --entrypoint sh tournament-betting:ci -c
+          'test -f apps/api/dist/apps/api/src/main.js && test -f apps/worker/dist/apps/worker/src/main.js'

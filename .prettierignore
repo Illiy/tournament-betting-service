@@ -1,6 +1,6 @@
 dist
 coverage
 node_modules
-package-lock.json
-src/infrastructure/database/generated
-src/infrastructure/database/migrations
+pnpm-lock.yaml
+apps/api/src/infrastructure/database/generated
+prisma/migrations

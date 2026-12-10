@@ -1,6 +1,6 @@
-import { ErrorCode } from '../../src/common/exceptions/error-codes';
-import { sqlStateOf } from '../../src/infrastructure/database/database-errors';
-import { BetsRepository } from '../../src/modules/bets/bets.repository';
+import { ErrorCode } from '../../apps/api/src/common/exceptions/error-codes';
+import { sqlStateOf } from '../../apps/api/src/infrastructure/database/database-errors';
+import { BetsRepository } from '../../apps/api/src/modules/bets/bets.repository';
 import {
   countRows,
   findBet,
@@ -10,7 +10,7 @@ import {
   scoreLedgerMismatches,
   waitForBlockedSessions,
 } from '../support/database';
-import { rollbackEvent, settledEvent, uuid } from '../support/events';
+import { registerPlayersOf, rollbackEvent, settledEvent } from '../support/events';
 import { lockTaken, PausingBetsRepository } from '../support/failpoints';
 import { metricValue } from '../support/metrics';
 import {
@@ -19,6 +19,7 @@ import {
   type IntegrationContext,
   withIntegrationContext,
 } from '../support/integration';
+import { createTestUser } from '../support/players';
 import { barrier } from '../support/wait';
 
 /**
@@ -47,6 +48,7 @@ describe('Concurrent processing on PostgreSQL', () => {
   describe('one bet', () => {
     it('applies parallel deliveries of the same event exactly once', async () => {
       const event = settledEvent();
+      await registerPlayersOf(ctx.prisma, event);
 
       const outcomes = await Promise.all(
         Array.from({ length: 8 }, () => ctx.settled.handle(event)),
@@ -60,6 +62,7 @@ describe('Concurrent processing on PostgreSQL', () => {
 
     it('settles a bet once when different settlement events arrive in parallel', async () => {
       const first = settledEvent();
+      await registerPlayersOf(ctx.prisma, first);
       const events = [
         first,
         ...Array.from({ length: 7 }, (_, index) =>
@@ -77,14 +80,19 @@ describe('Concurrent processing on PostgreSQL', () => {
       const conflicts = results.filter((r) => r.status === 'rejected');
       expect(processed).toEqual([{ status: 'fulfilled', value: { outcome: 'processed' } }]);
       expect(conflicts).toHaveLength(7);
+      const ledger = await ledgerEntries(ctx.prisma, { betId: first.betId });
+      expect(ledger).toHaveLength(1);
+      // Каждый проигравший видит версию 1 уже применённой — тем событием, что попало в журнал.
       for (const conflict of conflicts) {
         expect(conflict).toMatchObject({
-          reason: { code: ErrorCode.STALE_EVENT_VERSION, category: 'conflict' },
+          reason: {
+            code: ErrorCode.BET_VERSION_CONFLICT,
+            category: 'conflict',
+            details: { appliedVersion: 1, betVersion: 1, appliedEventId: ledger[0]?.eventId },
+          },
         });
       }
 
-      const ledger = await ledgerEntries(ctx.prisma, { betId: first.betId });
-      expect(ledger).toHaveLength(1);
       const bet = await findBet(ctx.prisma, first.betId);
       // Начислено ровно столько, сколько записано в применённой ставке.
       expect(ledger[0]?.amount).toBe(bet?.scoreAwarded);
@@ -94,9 +102,10 @@ describe('Concurrent processing on PostgreSQL', () => {
 
     it('debits a bet once when two different rollback events arrive at the same time', async () => {
       const settled = settledEvent();
+      await registerPlayersOf(ctx.prisma, settled);
       await ctx.settled.handle(settled);
       const rollback = rollbackEvent(settled);
-      const anotherRollback = rollbackEvent(settled, { eventVersion: 3 });
+      const anotherRollback = rollbackEvent(settled, { betVersion: 3 });
 
       await withIntegrationContext(
         { overrides: [{ provide: BetsRepository, useClass: PausingBetsRepository }] },
@@ -130,7 +139,7 @@ describe('Concurrent processing on PostgreSQL', () => {
 
   describe('one player', () => {
     it('adds up 20 parallel settlements of one player exactly', async () => {
-      const playerId = uuid();
+      const playerId = await createTestUser(ctx.prisma);
       // Выигрыши 1.000001, 2.000002 … 20.000020 USD: сумма 210.000210.
       const events = Array.from({ length: 20 }, (_, index) => {
         const n = index + 1;
@@ -145,7 +154,7 @@ describe('Concurrent processing on PostgreSQL', () => {
     });
 
     it('keeps the score exact when settlements and rollbacks of one player interleave', async () => {
-      const playerId = uuid();
+      const playerId = await createTestUser(ctx.prisma);
       const settled = Array.from({ length: 10 }, () =>
         settledEvent({ playerId, winAmount: '10.000001' }),
       );
@@ -166,6 +175,7 @@ describe('Concurrent processing on PostgreSQL', () => {
     it('retries the whole transaction after a deadlock', async () => {
       const a = settledEvent();
       const b = settledEvent();
+      await registerPlayersOf(ctx.prisma, a, b);
       await ctx.settled.handle(a);
       await ctx.settled.handle(b);
 

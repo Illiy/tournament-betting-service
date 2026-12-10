@@ -1,13 +1,18 @@
+# Контекст сборки образа (infrastructure/docker/backend.Dockerfile): только то, что нужно для
+# установки зависимостей и компиляции. Секреты, артефакты и мониторинг в образ не попадают.
 .git
 .github
 .env
 .env.*
 !.env.example
-node_modules
-dist
+**/node_modules
+**/dist
 coverage
+backups
 *.tsbuildinfo
-src/infrastructure/database/generated
+apps/api/src/infrastructure/database/generated
+apps/user-frontend
+apps/developer-console
 test
-docker
+infrastructure
 *.md
