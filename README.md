@@ -1118,8 +1118,10 @@ docker compose up --build -d --wait
 Образ `runtime` — скомпилированный код API, Worker и CLI-скриптов и только те production-пакеты,
 которые достижимы из зависимостей `apps/api` и `apps/worker`
 (`infrastructure/docker/prune-runtime-modules.mjs`): без Prisma CLI, Prisma Studio, TypeScript и
-`node_modules/.bin`. Размер — около 447 MB вместо 744 MB, `node_modules` — 156 MB вместо 386 MB
-(DEC-075). Prisma CLI есть только в `migrator`. CLI-скрипты — в том же образе:
+`node_modules/.bin`. `node_modules` образа — 156 MB вместо 386 MB. Размер всего образа зависит от
+хранилища Docker: с хранилищем containerd (по умолчанию в Docker Desktop) `docker image ls`
+показывает 447 MB вместо 744 MB, CI (GitHub Actions) печатает 301 MB (DEC-075). Prisma CLI есть
+только в `migrator`. CLI-скрипты — в том же образе:
 
 - с RabbitMQ (`redrive-dlq`, `publish-settled`, `publish-rollback`, `seed`) — сервис `cli`:
   `docker compose run --rm cli apps/api/dist/scripts/<имя>.js [опции]`
