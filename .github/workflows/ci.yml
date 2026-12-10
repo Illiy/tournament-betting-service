@@ -10,7 +10,8 @@
 #   audit           — известные уязвимости зависимостей (npm audit);
 #   integration-e2e — integration- и E2E-тесты на PostgreSQL и RabbitMQ (service containers
 #                     с теми же базой, пользователями и портами, что в .env.test);
-#   monitoring      — конфигурация Prometheus и Alertmanager, тесты правил и маршрутизации;
+#   monitoring      — конфигурация Prometheus и Alertmanager, тесты правил, маршрутизации
+#                     и подавления уведомлений;
 #   docker          — сборка образов приложения и миграций.
 name: CI
 
@@ -141,6 +142,7 @@ jobs:
       - run: npm run check:monitoring
       - run: npm run test:alerts
       - run: npm run test:alert-routing
+      - run: npm run test:alert-inhibition
 
   docker:
     name: Docker images

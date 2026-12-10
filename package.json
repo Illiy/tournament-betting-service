@@ -30,6 +30,7 @@
     "test:cov": "jest --config test/jest-unit.json --coverage",
     "test:alerts": "docker compose run --rm --no-deps --entrypoint promtool prometheus test rules /etc/prometheus/alerts.test.yml",
     "test:alert-routing": "docker compose run --rm --no-deps -v \"$(pwd)/docker/alertmanager/routes.test.sh:/etc/alertmanager/routes.test.sh:ro\" --entrypoint sh alertmanager /etc/alertmanager/routes.test.sh",
+    "test:alert-inhibition": "docker compose run --rm --no-deps -v \"$(pwd)/docker/alertmanager/inhibit.test.sh:/etc/alertmanager/inhibit.test.sh:ro\" --entrypoint sh alertmanager /etc/alertmanager/inhibit.test.sh",
     "check:monitoring": "docker compose run --rm --no-deps --entrypoint promtool prometheus check config /etc/prometheus/prometheus.yml && docker compose run --rm --no-deps --entrypoint amtool alertmanager check-config /etc/alertmanager/alertmanager.yml",
     "publish:settled": "ts-node scripts/publish-settled.ts",
     "publish:rollback": "ts-node scripts/publish-rollback.ts",

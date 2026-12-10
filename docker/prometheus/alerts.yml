@@ -5,6 +5,11 @@
 # сериями приложения, RabbitMQ Prometheus plugin (/metrics/per-object) и postgres_exporter.
 # Тесты правил: docker/prometheus/alerts.test.yml (npm run test:alerts).
 #
+# Доли и квантили считаются только при минимальном объёме за окно: столько наблюдений, чтобы
+# порог соответствовал хотя бы одному плохому (5 % → 20, 1 % → 100). Иначе одна ошибка из двух
+# событий выглядела бы как 50 % сбоев. Единичные сбои при малом трафике видны по
+# DLQMessagesDetected, ConsumerUnavailable и логам.
+#
 # Метка service используется в inhibit_rules Alertmanager.
 
 groups:
@@ -124,31 +129,34 @@ groups:
           sum by (event_type) (rate(bet_events_failed_total{error_code!="BET_NOT_FOUND"}[5m]))
           / sum by (event_type) (rate(bet_events_received_total[5m]))
           > 0.05
+          and sum by (event_type) (increase(bet_events_received_total[5m])) >= 20
         for: 5m
         labels:
           severity: warning
           service: tournament-betting
         annotations:
           summary: "Event processing errors are elevated for {{ $labels.event_type }}"
-          description: "{{ $value | humanizePercentage }} of {{ $labels.event_type }} events fail (threshold 5%)."
+          description: "{{ $value | humanizePercentage }} of {{ $labels.event_type }} events fail (threshold 5%, at least 20 events in 5 minutes)."
 
       - alert: EventProcessingErrorsHigh
         expr: >-
           sum by (event_type) (rate(bet_events_failed_total{error_code!="BET_NOT_FOUND"}[5m]))
           / sum by (event_type) (rate(bet_events_received_total[5m]))
           > 0.25
+          and sum by (event_type) (increase(bet_events_received_total[5m])) >= 20
         for: 5m
         labels:
           severity: critical
           service: tournament-betting
         annotations:
           summary: "Event processing errors are critical for {{ $labels.event_type }}"
-          description: "{{ $value | humanizePercentage }} of {{ $labels.event_type }} events fail (threshold 25%)."
+          description: "{{ $value | humanizePercentage }} of {{ $labels.event_type }} events fail (threshold 25%, at least 20 events in 5 minutes)."
 
       - alert: EventProcessingLatencyHigh
         expr: >-
           histogram_quantile(0.95, sum by (le) (rate(bet_event_processing_duration_seconds_bucket[5m])))
           > 1
+          and on () sum(increase(bet_event_processing_duration_seconds_count[5m])) >= 20
         for: 5m
         labels:
           severity: warning
@@ -156,12 +164,13 @@ groups:
           quantile: "0.95"
         annotations:
           summary: "Event processing p95 latency is above 1 second"
-          description: "p95 bet event processing time is {{ $value | humanizeDuration }} (SLO 1s)."
+          description: "p95 bet event processing time is {{ $value | humanizeDuration }} (SLO 1s, at least 20 events in 5 minutes)."
 
       - alert: EventProcessingLatencyHigh
         expr: >-
           histogram_quantile(0.99, sum by (le) (rate(bet_event_processing_duration_seconds_bucket[5m])))
           > 2.5
+          and on () sum(increase(bet_event_processing_duration_seconds_count[5m])) >= 100
         for: 5m
         labels:
           severity: warning
@@ -169,7 +178,7 @@ groups:
           quantile: "0.99"
         annotations:
           summary: "Event processing p99 latency is above 2.5 seconds"
-          description: "p99 bet event processing time is {{ $value | humanizeDuration }} (SLO 2.5s)."
+          description: "p99 bet event processing time is {{ $value | humanizeDuration }} (SLO 2.5s, at least 100 events in 5 minutes)."
 
   - name: database
     rules:
@@ -203,38 +212,41 @@ groups:
           sum(rate(leaderboard_request_total{status_code=~"5.."}[5m]))
           / sum(rate(leaderboard_request_total[5m]))
           > 0.01
+          and on () sum(increase(leaderboard_request_total[5m])) >= 100
         for: 5m
         labels:
           severity: warning
           service: tournament-betting
         annotations:
           summary: "Leaderboard API 5xx rate is above 1%"
-          description: "{{ $value | humanizePercentage }} of leaderboard requests fail with 5xx."
+          description: "{{ $value | humanizePercentage }} of leaderboard requests fail with 5xx (threshold 1%, at least 100 requests in 5 minutes)."
 
       - alert: HighApiErrorRate
         expr: >-
           sum(rate(leaderboard_request_total{status_code=~"5.."}[5m]))
           / sum(rate(leaderboard_request_total[5m]))
           > 0.05
+          and on () sum(increase(leaderboard_request_total[5m])) >= 100
         for: 5m
         labels:
           severity: critical
           service: tournament-betting
         annotations:
           summary: "Leaderboard API 5xx rate is above 5%"
-          description: "{{ $value | humanizePercentage }} of leaderboard requests fail with 5xx."
+          description: "{{ $value | humanizePercentage }} of leaderboard requests fail with 5xx (threshold 5%, at least 100 requests in 5 minutes)."
 
       - alert: HighApiLatency
         expr: >-
           histogram_quantile(0.95, sum by (le) (rate(leaderboard_request_duration_seconds_bucket[5m])))
           > 0.5
+          and on () sum(increase(leaderboard_request_duration_seconds_count[5m])) >= 20
         for: 5m
         labels:
           severity: warning
           service: tournament-betting
         annotations:
           summary: "Leaderboard API p95 latency is above 500 ms"
-          description: "p95 leaderboard response time is {{ $value | humanizeDuration }} (SLO 500ms)."
+          description: "p95 leaderboard response time is {{ $value | humanizeDuration }} (SLO 500ms, at least 20 requests in 5 minutes)."
 
   - name: infrastructure
     rules:
@@ -259,3 +271,91 @@ groups:
         annotations:
           summary: "Free disk space is critically low"
           description: "{{ $value | humanize1024 }}B free on the data volume; RabbitMQ blocks publishers below its disk_free_limit."
+
+  # Мониторинг следит за собой: сломанный путь уведомлений иначе выглядел бы как тишина.
+  - name: monitoring
+    rules:
+      # Срабатывает всегда. Его уведомления — сердцебиение всего пути Prometheus →
+      # Alertmanager → получатель: dead man's switch поднимает тревогу, когда они перестают
+      # приходить. Локально эту роль играет alert-receiver (DEC-030).
+      - alert: Watchdog
+        expr: vector(1)
+        labels:
+          severity: none
+          service: tournament-betting
+        annotations:
+          summary: "Alerting pipeline heartbeat"
+          description: "This alert always fires. If its notifications stop arriving, Prometheus, Alertmanager or the notification channel is broken."
+
+      - alert: MonitoringTargetDown
+        expr: up{job=~"prometheus|alertmanager"} == 0
+        for: 5m
+        labels:
+          severity: warning
+          service: tournament-betting
+        annotations:
+          summary: "{{ $labels.job }} is not scraped"
+          description: "Prometheus cannot scrape {{ $labels.job }} ({{ $labels.instance }}) for more than 5 minutes."
+
+      # Правило, которое не вычисляется, молчит: его алерт не сработает.
+      - alert: PrometheusRuleEvaluationFailures
+        expr: increase(prometheus_rule_evaluation_failures_total[5m]) > 0
+        labels:
+          severity: critical
+          service: tournament-betting
+        annotations:
+          summary: "Prometheus fails to evaluate alert rules"
+          description: "Rules of group {{ $labels.rule_group }} failed to evaluate in the last 5 minutes: their alerts may not fire."
+
+      - alert: PrometheusRuleEvaluationsMissed
+        expr: increase(prometheus_rule_group_iterations_missed_total[5m]) > 0
+        labels:
+          severity: warning
+          service: tournament-betting
+        annotations:
+          summary: "Prometheus skips rule evaluations"
+          description: "Group {{ $labels.rule_group }} took longer than its evaluation interval and skipped evaluations in the last 5 minutes."
+
+      # Prometheus не передаёт алерты в Alertmanager: уведомлений нет вовсе, алерт виден
+      # только в Prometheus и Grafana, а снаружи — по пропавшему сердцебиению Watchdog.
+      # Watchdog отправляется постоянно, поэтому знаменатель не бывает нулевым.
+      - alert: PrometheusNotificationsFailing
+        expr: >-
+          sum by (job, instance) (rate(prometheus_notifications_errors_total[5m]))
+          / sum by (job, instance) (rate(prometheus_notifications_sent_total[5m]))
+          > 0.01
+        for: 10m
+        labels:
+          severity: critical
+          service: tournament-betting
+        annotations:
+          summary: "Prometheus cannot send alerts to Alertmanager"
+          description: "{{ $value | humanizePercentage }} of alerts sent by Prometheus to Alertmanager fail: notifications are not delivered."
+
+      # Alertmanager не доставляет уведомления получателю. Если отказал тот же канал,
+      # этот алерт тоже не дойдёт: его видно в Prometheus и Grafana.
+      - alert: AlertmanagerNotificationsFailing
+        expr: >-
+          sum by (job, instance, integration) (rate(alertmanager_notifications_failed_total[5m]))
+          / sum by (job, instance, integration) (rate(alertmanager_notifications_total[5m]))
+          > 0.01
+        for: 5m
+        labels:
+          severity: critical
+          service: tournament-betting
+        annotations:
+          summary: "Alertmanager fails to deliver notifications via {{ $labels.integration }}"
+          description: "{{ $value | humanizePercentage }} of {{ $labels.integration }} notifications failed in the last 5 minutes."
+
+      # Новая конфигурация не применилась: компонент работает со старой.
+      - alert: MonitoringConfigReloadFailed
+        expr: >-
+          prometheus_config_last_reload_successful == 0
+          or alertmanager_config_last_reload_successful == 0
+        for: 5m
+        labels:
+          severity: warning
+          service: tournament-betting
+        annotations:
+          summary: "{{ $labels.job }} failed to reload its configuration"
+          description: "{{ $labels.job }} ({{ $labels.instance }}) could not load its new configuration and keeps running with the previous one."

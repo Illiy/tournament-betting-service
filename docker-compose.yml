@@ -191,17 +191,20 @@ services:
 
   alertmanager:
     image: prom/alertmanager:v0.35.1
-    # Адрес получателя приходит из переменной окружения и пишется в файл,
-    # который читает webhook_configs.url_file: в конфиге адреса нет.
+    # Адреса получателей приходят из переменных окружения и пишутся в файлы,
+    # которые читает webhook_configs.url_file: в конфиге адресов нет.
     entrypoint: ["/bin/sh", "-c"]
     command:
       - >-
         printf '%s' "$$ALERT_WEBHOOK_URL" > /tmp/alert_webhook_url &&
+        printf '%s' "$$ALERT_HEARTBEAT_URL" > /tmp/alert_heartbeat_url &&
         exec /bin/alertmanager
         --config.file=/etc/alertmanager/alertmanager.yml
         --storage.path=/alertmanager
     environment:
       ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-http://alert-receiver:8080/alerts}
+      # Сердцебиение Watchdog: в production — адрес внешнего dead man's switch.
+      ALERT_HEARTBEAT_URL: ${ALERT_HEARTBEAT_URL:-http://alert-receiver:8080/heartbeat}
     volumes:
       - ./docker/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
       - alertmanager_data:/alertmanager
@@ -213,10 +216,13 @@ services:
     networks:
       - backend
 
-  # Демонстрационный получатель уведомлений Alertmanager: пишет алерты в свой лог.
+  # Демонстрационный получатель уведомлений Alertmanager: пишет алерты в свой лог и следит
+  # за сердцебиением Watchdog (dead man's switch).
   alert-receiver:
     image: node:22.24.0-alpine3.25
     command: ["node", "/srv/server.mjs"]
+    environment:
+      HEARTBEAT_TIMEOUT_SECONDS: ${ALERT_HEARTBEAT_TIMEOUT_SECONDS:-300}
     volumes:
       - ./docker/alert-receiver/server.mjs:/srv/server.mjs:ro
     restart: unless-stopped

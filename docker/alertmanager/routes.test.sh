@@ -29,6 +29,17 @@ route warning-notifications alertname=EventProcessingLatencyHigh severity=warnin
 route warning-notifications alertname=DatabaseDeadlocksDetected severity=warning service=tournament-betting
 route warning-notifications alertname=HighApiLatency severity=warning service=tournament-betting
 
+# Мета-алерты мониторинга: по своей severity, как остальные.
+route critical-notifications alertname=PrometheusRuleEvaluationFailures severity=critical service=tournament-betting
+route critical-notifications alertname=PrometheusNotificationsFailing severity=critical service=tournament-betting
+route critical-notifications alertname=AlertmanagerNotificationsFailing severity=critical service=tournament-betting integration=webhook
+route warning-notifications alertname=PrometheusRuleEvaluationsMissed severity=warning service=tournament-betting
+route warning-notifications alertname=MonitoringConfigReloadFailed severity=warning service=tournament-betting job=prometheus
+route warning-notifications alertname=MonitoringTargetDown severity=warning service=tournament-betting job=alertmanager
+
+# Сердцебиение Watchdog — только в dead man's switch, не в каналы уведомлений.
+route heartbeat alertname=Watchdog severity=none service=tournament-betting
+
 # Info — только мониторинг, без push. Синтетический набор labels проверяет, что любой новый
 # info-алерт тоже не начнёт слать уведомления.
 route dashboard-only alertname=DLQNotEmpty severity=info service=tournament-betting

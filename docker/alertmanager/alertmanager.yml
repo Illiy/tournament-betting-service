@@ -2,11 +2,12 @@
 #
 #   critical — немедленно: короткий group_wait, повтор раз в час;
 #   warning  — в рабочий канал: группировка дольше, повтор раз в 4 часа;
-#   info     — без push-уведомлений, только в Alertmanager UI и Grafana.
+#   info     — без push-уведомлений, только в Alertmanager UI и Grafana;
+#   Watchdog — сердцебиение пути уведомлений раз в минуту в dead man's switch.
 #
-# Адрес webhook не хранится в конфиге: docker-compose записывает ALERT_WEBHOOK_URL
-# в /tmp/alert_webhook_url, который читает url_file. Для демонстрации уведомления
-# получает сервис alert-receiver.
+# Адреса не хранятся в конфиге: docker-compose записывает ALERT_WEBHOOK_URL и
+# ALERT_HEARTBEAT_URL в /tmp/alert_webhook_url и /tmp/alert_heartbeat_url, которые читает
+# url_file. Для демонстрации и уведомления, и сердцебиение получает сервис alert-receiver.
 global:
   resolve_timeout: 5m
 
@@ -17,6 +18,13 @@ route:
   group_interval: 5m
   repeat_interval: 4h
   routes:
+    # Сердцебиение: отдельный получатель, повтор каждую минуту. Получатель поднимает тревогу,
+    # когда сердцебиение пропадает (DEC-030).
+    - matchers: ['alertname="Watchdog"']
+      receiver: heartbeat
+      group_wait: 0s
+      group_interval: 1m
+      repeat_interval: 1m
     - matchers: ['severity="critical"']
       receiver: critical-notifications
       group_wait: 10s
@@ -38,14 +46,21 @@ receivers:
         send_resolved: true
   # Без интеграций: алерт виден в мониторинге, уведомление не отправляется.
   - name: dashboard-only
+  - name: heartbeat
+    webhook_configs:
+      - url_file: /tmp/alert_heartbeat_url
+        send_resolved: false
 
 # Подавление вторичных алертов (§22.7).
 inhibit_rules:
-  # Критичный алерт заглушает предупреждение с тем же именем (например, QueueBacklogHigh
-  # уровня warning, когда тот же порог уже превышен на уровне critical).
+  # Критичный алерт заглушает предупреждение с тем же именем и о том же объекте (например,
+  # QueueBacklogHigh уровня warning, когда тот же порог уже превышен на уровне critical).
+  # В equal — все метки, которые различают экземпляры алерта: critical по одной очереди,
+  # типу события, пулу или цели не глушит warning по другой. Метки, которой нет у обоих
+  # алертов, Alertmanager считает равной.
   - source_matchers: ['severity="critical"']
     target_matchers: ['severity="warning"']
-    equal: ["alertname", "service", "queue"]
+    equal: ["alertname", "service", "job", "instance", "vhost", "queue", "event_type", "pool"]
 
   # Приложение недоступно: его собственные симптомы — следствие, а не причина.
   - source_matchers: ['alertname="ApplicationDown"']

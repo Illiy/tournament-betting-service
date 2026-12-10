@@ -5240,7 +5240,7 @@
       "id": 51,
       "type": "table",
       "title": "Firing alerts",
-      "description": "Alerts firing right now. Alertmanager sends critical and warning alerts to the webhook receiver; info alerts have no push notification and are only shown in monitoring, for example here.",
+      "description": "Alerts firing right now. Alertmanager sends critical and warning alerts to the webhook receiver; info alerts have no push notification and are only shown in monitoring, for example here. The always-firing Watchdog heartbeat is hidden.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -5258,7 +5258,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "ALERTS{alertstate=\"firing\"}",
+          "expr": "ALERTS{alertstate=\"firing\", alertname!=\"Watchdog\"}",
           "legendFormat": "__auto",
           "range": false,
           "instant": true,

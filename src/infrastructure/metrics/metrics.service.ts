@@ -28,6 +28,21 @@ const TRANSACTION_OUTCOMES = ['commit', 'rollback'] as const;
 /** Операции транзакций: обработка двух типов событий и чтение рейтинга. */
 export const LEADERBOARD_OPERATION = 'leaderboard';
 
+/**
+ * HTTP-статусы, которые отдаёт Leaderboard API: успех, ошибка запроса, сбой сервиса и
+ * недоступная база (AllExceptionsFilter). Их серии существуют с момента старта.
+ */
+const LEADERBOARD_STATUS_CODES = ['200', '400', '500', '503'] as const;
+
+/** Коды сбоев транзакции чтения рейтинга: только инфраструктура, бизнес-ошибок там нет. */
+const LEADERBOARD_TRANSACTION_ERROR_CODES = [
+  ErrorCode.DATABASE_UNAVAILABLE,
+  ErrorCode.DATABASE_TIMEOUT,
+  ErrorCode.DATABASE_TRANSACTION_FAILED,
+  ErrorCode.DATABASE_CONSTRAINT_VIOLATION,
+  ErrorCode.UNEXPECTED_ERROR,
+] as const;
+
 /** Ошибки RabbitMQ, которые видит приложение: label kind метрики rabbitmq_errors_total. */
 export const RABBITMQ_ERROR_KINDS = [
   'connection_lost',
@@ -266,6 +281,29 @@ export class MetricsService {
     for (const operation of [...EVENT_TYPE_LABELS, LEADERBOARD_OPERATION]) {
       for (const outcome of TRANSACTION_OUTCOMES) {
         this.databaseTransactionDuration.zero({ operation, outcome });
+      }
+    }
+    // Сбои транзакций: в транзакции события возможен любой код, в чтении рейтинга — только
+    // инфраструктурный.
+    for (const operation of EVENT_TYPE_LABELS) {
+      for (const errorCode of Object.values(ErrorCode)) {
+        this.databaseTransactionFailures.inc({ operation, error_code: errorCode }, 0);
+      }
+    }
+    for (const errorCode of LEADERBOARD_TRANSACTION_ERROR_CODES) {
+      this.databaseTransactionFailures.inc(
+        { operation: LEADERBOARD_OPERATION, error_code: errorCode },
+        0,
+      );
+    }
+
+    // Leaderboard API: доля 5xx в HighApiErrorRate видит и первую ошибку после старта,
+    // панели запросов и ошибок показывают ноль, а не «No data».
+    for (const statusCode of LEADERBOARD_STATUS_CODES) {
+      this.leaderboardRequests.inc({ status_code: statusCode }, 0);
+      this.leaderboardRequestDuration.zero({ status_code: statusCode });
+      if (Number(statusCode) >= 400) {
+        this.leaderboardRequestErrors.inc({ status_code: statusCode }, 0);
       }
     }
   }

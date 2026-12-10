@@ -68,6 +68,45 @@ describe('MetricsService', () => {
         outcome: 'commit',
       }),
     ).toBe(0);
+    for (const operation of ['bet.settled', 'bet.rollback']) {
+      for (const errorCode of ['DATABASE_UNAVAILABLE', 'PLAYER_MISMATCH', 'UNEXPECTED_ERROR']) {
+        expect(
+          metricValue(output, 'database_transaction_failures_total', {
+            operation,
+            error_code: errorCode,
+          }),
+        ).toBe(0);
+      }
+    }
+    expect(
+      metricValue(output, 'database_transaction_failures_total', {
+        operation: 'leaderboard',
+        error_code: 'DATABASE_TIMEOUT',
+      }),
+    ).toBe(0);
+    for (const statusCode of ['200', '400', '500', '503']) {
+      expect(metricValue(output, 'leaderboard_request_total', { status_code: statusCode })).toBe(0);
+      expect(
+        metricValue(output, 'leaderboard_request_duration_seconds_count', {
+          status_code: statusCode,
+        }),
+      ).toBe(0);
+    }
+    for (const statusCode of ['400', '500', '503']) {
+      expect(
+        metricValue(output, 'leaderboard_request_errors_total', { status_code: statusCode }),
+      ).toBe(0);
+    }
+  });
+
+  it('does not create series that can never change', async () => {
+    const output = await new MetricsService().render();
+
+    // Чтение рейтинга не выполняет бизнес-операций, успешный ответ — не ошибка.
+    expect(output).not.toContain(
+      'database_transaction_failures_total{operation="leaderboard",error_code="PLAYER_MISMATCH"}',
+    );
+    expect(output).not.toContain('leaderboard_request_errors_total{status_code="200"}');
   });
 
   it('uses only bounded labels: no player, bet or event identifiers', async () => {
