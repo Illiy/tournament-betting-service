@@ -350,9 +350,13 @@ score = winAmount × rateToUsd(currency, снимок курсов на settledA
 - `stake > 0` — в DTO и в БД (`CHECK chk_bets_stake_positive`).
 - Суммы — десятичные строки: до 12 цифр до точки, после точки — не больше scale валюты из
   `CURRENCY_SCALES` (`USD:2,EUR:2,THB:2,BTC:8`). Лишние знаки — `DECIMAL_SCALE_EXCEEDED` (DLQ),
-  молчаливого округления нет (DEC-056). JSON-числа не принимаются.
-- Валюты нет в `CURRENCY_RATES_USD` — `UNSUPPORTED_CURRENCY` (DLQ), курс по умолчанию не
-  подставляется.
+  молчаливого округления нет (DEC-056). JSON-числа не принимаются. Валюты нет в текущем
+  `CURRENCY_SCALES` (её убрали из конфигурации, а событие отложено) — не больше 8 знаков, точности
+  хранения `NUMERIC(20,8)` (DEC-070).
+- Поддерживается ли валюта, решает снимок курсов, действовавший на `settledAt`, а не текущая
+  конфигурация Worker: валюты нет в этом снимке — `UNSUPPORTED_CURRENCY` (DLQ), курс по умолчанию
+  не подставляется. Событие, отложенное до удаления валюты из конфигурации, рассчитывается по
+  снимку на свой `settledAt` (DEC-070).
 - Очки хранятся с 6 знаками (`NUMERIC(20,6)`); очки ставки или итог игрока, которые туда не
   помещаются (≥ 10^14), — `SCORE_OUT_OF_RANGE`.
 
@@ -371,8 +375,14 @@ score = winAmount × rateToUsd(currency, снимок курсов на settledA
   - Новая версия принимается, только если её `effective_from` строго позже последней
     зарегистрированной; иначе Worker не запускается с ошибкой `CURRENCY_RATES_EFFECTIVE_FROM must
 be later than the latest registered snapshot…`.
-  - Новая версия начинает действовать раньше `settledAt` уже рассчитанных ставок — только
-    предупреждение в логе: рассчитанные ставки сохраняют свои курсы.
+  - Курс не меняется задним числом: если уже есть рассчитанные ставки с `settled_at` не раньше
+    `effective_from` новой версии, Worker не запускается с ошибкой `CURRENCY_RATES_EFFECTIVE_FROM
+… is not after bets that are already settled: N bet(s) settled at or after it, the latest at …`
+    (DEC-069). Иначе такое же событие с тем же `settledAt`, обработанное после регистрации,
+    получило бы другой курс, чем уже рассчитанное.
+  - Регистрация берёт advisory-блокировку эксклюзивно, расчёт ставки — разделяемо от выбора курса
+    до `COMMIT`: новая версия не появляется между выбором курса и записью ставки, а проверка видит
+    ставки расчётов, которые шли во время старта.
   - Строки снимков не меняются и не удаляются: у роли Worker на таблицу только `SELECT` и
     `INSERT`.
 - При старте Worker пишет info-лог с версией, `effective_from`, списком валют, признаком
@@ -380,8 +390,9 @@ be later than the latest registered snapshot…`.
   = 1.
 - Для settlement выбирается снимок с наибольшим `effective_from ≤ settledAt` (граница
   включительно), курс — строка валюты в той же версии. Курс берётся из истории снимков в БД, а
-  не из конфигурации Worker, который обрабатывает событие (§28.3). Нет версии или валюты в ней —
-  `RATE_SNAPSHOT_NOT_FOUND` (PERMANENT, DLQ), без подстановки из другой версии.
+  не из конфигурации Worker, который обрабатывает событие (§28.3). Нет версии на `settledAt` —
+  `RATE_SNAPSHOT_NOT_FOUND`, в версии нет валюты ставки — `UNSUPPORTED_CURRENCY` (обе PERMANENT,
+  DLQ), без подстановки из другой версии.
 - В ставке сохраняются курс (`exchange_rate_usd`) и версия снимка (`rate_config_version`);
   rollback списывает сохранённые `score_awarded` и курс не пересчитывает.
 
@@ -389,11 +400,13 @@ be later than the latest registered snapshot…`.
 
 1. Задать новые `CURRENCY_RATES_USD` (для новой валюты — и её scale в `CURRENCY_SCALES`) и более
    поздний `CURRENCY_RATES_EFFECTIVE_FROM` — с явным `Z` или смещением, например
-   `2027-01-01T00:00:00.000Z`.
+   `2027-01-01T00:00:00.000Z`. Момент должен быть позже последней рассчитанной ставки: надёжнее
+   всего — момент в будущем.
 2. Перезапустить Worker: он зарегистрирует новую версию (в логе — `Currency rate snapshot
 registered`, метрика — новая `version`).
 3. Старые версии остаются: события с `settledAt` раньше новой даты считаются по старым курсам, с
-   `settledAt` от новой даты — по новым.
+   `settledAt` от новой даты — по новым. Валюта, убранная из новой версии, для отложенных событий
+   с ранним `settledAt` по-прежнему считается по старой версии.
 
 **Состояния ставки и версии:**
 
@@ -944,7 +957,7 @@ SQL.
 | `RABBITMQ_MANAGEMENT_URL`          | —                          | URL management API RabbitMQ (необязательна): конфигурация его принимает, приложение пока не вызывает; в Docker Compose процессам не передаётся                     |
 | `CURRENCY_RATES_USD`               | — (обязательна)            | Курсы `CODE:RATE` через запятую, например `USD:1,EUR:1.08,THB:0.031,BTC:95000`; USD обязателен и равен 1                                                           |
 | `CURRENCY_SCALES`                  | `USD:2,EUR:2,THB:2,BTC:8`  | Допустимое число знаков после точки в суммах по валютам; должно покрывать все валюты курсов                                                                        |
-| `CURRENCY_RATES_EFFECTIVE_FROM`    | `2026-01-01T00:00:00.000Z` | Начало действия снимка `CURRENCY_RATES_USD` (ISO 8601 с `Z` или смещением); новый набор курсов — только с более поздним моментом (DEC-046)                         |
+| `CURRENCY_RATES_EFFECTIVE_FROM`    | `2026-01-01T00:00:00.000Z` | Начало действия снимка `CURRENCY_RATES_USD` (ISO 8601 с `Z` или смещением); новый набор — позже последней версии и рассчитанных ставок (DEC-046, DEC-069)          |
 | `CLI_LOG_LEVEL`                    | `warn`                     | Уровень логов CLI-скриптов; `LOG_LEVEL` на CLI не влияет                                                                                                           |
 
 ### API
@@ -1185,6 +1198,11 @@ pnpm typecheck         # tsc --noEmit
 pnpm reconcile        # dry-run: JSON-отчёт в stdout, данные не меняются; код выхода 2 — расхождения
 ```
 
+Отчёт проверяет журнал против `player_scores` и ставок, а также курсы ставок: `rateIssues` —
+рассчитанные ставки, у которых `rate_config_version` или `exchange_rate_usd` не совпадает со
+снимком, действовавшим на их `settled_at` (DEC-069). Такое расхождение rebuild не исправляет:
+очки ставки — бизнес-данные, нужен разбор и корректирующее событие.
+
 Пересчёт проекции из журнала — только после dry-run и backup, с подтверждением, причиной,
 исполнителем и ссылкой на backup:
 
@@ -1266,15 +1284,18 @@ auth. Игроков тесты создают через `test/support/players.
 
 - **Integration** (реальный PostgreSQL): settlement и rollback, журнал, агрегат, повторная
   доставка, уникальность `eventId` и `betId`, повторно использованный `eventId`, проверка версий
-  ставки, неизвестный игрок, снимки курсов, параллельная обработка одной ставки и одного игрока,
-  повтор транзакции при deadlock, `lock_timeout` и `statement_timeout`, атомарность при сбоях на
-  промежуточных шагах, рейтинг с игроками без очков, сверка и rebuild (`reconciliation.spec.ts`),
+  ставки, неизвестный игрок, снимки курсов (отказ версии задним числом, гонка регистрации и
+  расчёта, валюта, убранная из конфигурации — `rate-snapshots.spec.ts`), параллельная обработка
+  одной ставки и одного игрока, повтор транзакции при deadlock, `lock_timeout` и
+  `statement_timeout`, атомарность при сбоях на промежуточных шагах, рейтинг с игроками без
+  очков, сверка и rebuild, в том числе курсов ставок (`reconciliation.spec.ts`),
   права ролей БД (`database-privileges.spec.ts`), сессии и общие лимиты (`auth.spec.ts`,
   `rate-limits.spec.ts`). `rabbitmq-permissions.spec.ts` проверяет на реальном брокере каждое
   право и каждый отказ пользователей API, Worker и CLI: временных пользователей создаёт тот же
   `users.mjs` через management API на `localhost:55673` (другой адрес — `RABBITMQ_MANAGEMENT_API`).
 - **E2E** (Producer → RabbitMQ → Worker → PostgreSQL → API): полный поток обоих событий в обоих
-  форматах, delayed retry и DLQ по типам, нарушение порядка версий, регистрация, вход, refresh,
+  форматах, delayed retry и DLQ по типам, нарушение порядка версий, задержанная доставка после
+  смены курсов (`rate-change.e2e-spec.ts`), регистрация, вход, refresh,
   лидерборд по JWT, dev-tools, observability, отказ и восстановление PostgreSQL и RabbitMQ,
   graceful shutdown.
 
@@ -1631,9 +1652,9 @@ curl -s http://localhost:3000/api/v1/auth/register -H 'Content-Type: application
 | `UNSUPPORTED_SCHEMA_VERSION`    | PERMANENT         | `schemaVersion` не поддерживается → DLQ                                                                                    |
 | `VALIDATION_FAILED`             | PERMANENT         | Нарушены формат или обязательность полей, нет `message_id` или `x-bet-version` в исходном формате, время из будущего → DLQ |
 | `DECIMAL_SCALE_EXCEEDED`        | PERMANENT         | Знаков после точки больше scale валюты → DLQ                                                                               |
-| `UNSUPPORTED_CURRENCY`          | PERMANENT         | Валюты нет в конфигурации → DLQ                                                                                            |
+| `UNSUPPORTED_CURRENCY`          | PERMANENT         | Валюты нет в снимке курсов, действовавшем на `settledAt` → DLQ                                                             |
 | `PLAYER_NOT_FOUND`              | PERMANENT         | `playerId` не зарегистрированный `PLAYER` → DLQ                                                                            |
-| `RATE_SNAPSHOT_NOT_FOUND`       | PERMANENT         | Нет снимка курсов на `settledAt` или валюты в нём → DLQ                                                                    |
+| `RATE_SNAPSHOT_NOT_FOUND`       | PERMANENT         | На `settledAt` не действует ни один снимок курсов → DLQ                                                                    |
 | `SCORE_OUT_OF_RANGE`            | PERMANENT         | Очки не помещаются в `NUMERIC(20,6)` → DLQ                                                                                 |
 | `SCORE_INVARIANT_VIOLATION`     | PERMANENT         | Счёт игрока меньше списания → DLQ                                                                                          |
 | `DATABASE_CONSTRAINT_VIOLATION` | PERMANENT         | Нарушено ограничение БД → DLQ                                                                                              |
@@ -1828,8 +1849,8 @@ Stack trace, SQL, строки подключения и claims JWT в отве�
   `EVENT_DIAGNOSTICS_RETENTION_HOURS`; старый путь события виден только по журналу и логам.
 - **Курсы.** Новый снимок вступает в силу перезапуском Worker с новыми `CURRENCY_RATES_USD` и
   более поздним `CURRENCY_RATES_EFFECTIVE_FROM` ([раздел 4](#4-business-rules)). Задним числом
-  курс не исправляется: снимок с моментом не позже последнего зарегистрированного не принимается,
-  а уже рассчитанные ставки не пересчитываются.
+  курс не исправляется: снимок с моментом не позже последнего зарегистрированного или последней
+  рассчитанной ставки не принимается, а уже рассчитанные ставки не пересчитываются.
 - **Одно начисление и одно списание на ставку.** `UNIQUE (bet_id, type)` не допускает частичных
   корректировок и повторных расчётов (§27.2).
 - **Ранг уникален.** Игроки с равными очками получают разные места (tie-break по UUID).

@@ -113,7 +113,7 @@
 | ----------------------------------------------------------------------------- | -------------------------------------------------------------------- |
 | [DEC-044](#dec-044-net-winamount)                                             | `winAmount` — чистый выигрыш (P0)                                    |
 | [DEC-045](#dec-045-all-registered-players-are-ranked)                         | Все зарегистрированные `PLAYER` в рейтинге, в том числе с нулём (P0) |
-| [DEC-046](#dec-046-currency-rate-snapshots-selected-by-settledat)             | Snapshot курсов по `settledAt` (P0)                                  |
+| [DEC-046](#dec-046-currency-rate-snapshots-selected-by-settledat)             | Snapshot курсов по `settledAt` (P0) (частично заменено DEC-069, 070) |
 | [DEC-047](#dec-047-producer-order-guarantee-and-strict-betversion)            | Порядок Producer'а и строгий `betVersion` (P0)                       |
 | [DEC-048](#dec-048-event-identity-and-versions)                               | `eventId`, `schemaVersion`, `betVersion` (P0)                        |
 | [DEC-049](#dec-049-rabbitmq-topology-ordered-queue-delayed-retry-typed-dlqs)  | Топология RabbitMQ: одна очередь, delayed retry, DLQ по типу         |
@@ -136,6 +136,8 @@
 | [DEC-066](#dec-066-shared-rate-limits-in-postgresql)                          | Общие rate limit в PostgreSQL и `TRUST_PROXY`                        |
 | [DEC-067](#dec-067-separate-rabbitmq-users-for-api-worker-and-cli)            | Отдельные пользователи RabbitMQ для API, Worker и CLI                |
 | [DEC-068](#dec-068-audited-dlq-replay-limited-to-one-pass)                    | Replay из DLQ: dry-run, аудит, один проход                           |
+| [DEC-069](#dec-069-rates-are-never-changed-retroactively)                     | Курс не меняется задним числом: отказ версии и проверка в сверке     |
+| [DEC-070](#dec-070-currency-support-decided-by-the-snapshot-at-settledat)     | Поддержка валюты — по snapshot на `settledAt`                        |
 
 ---
 
@@ -938,6 +940,7 @@ failure на каждой попытке исчерпывает 3 повтора
 
 Status: Accepted
 Дополнено v1.4 (DEC-048): `betVersion` и `schemaVersion` вместо `eventVersion`, `eventType` сверяется с routing key, scale суммы — по валюте (DEC-056).
+Дополнено (DEC-070): шаг 5 перенесён в транзакцию settlement — валюта проверяется по snapshot курсов на `settledAt`, а не по текущей конфигурации; до транзакции проверяется только формат кода.
 
 Context:
 §5.3 перечисляет проверки, но не задаёт форматы: версию UUID, вид временной метки,
@@ -1265,6 +1268,7 @@ CLI-скрипты так же печатают её строкой `Error: …`
 | `eventPlayerId`                                     | `playerId` события                      | `PLAYER_MISMATCH`                                                     |
 | `eventVersion`, `appliedVersion`, `missingVersions` | версия события и версия ставки          | разрыв версий, `STALE_EVENT_VERSION`                                  |
 | `currency`, он же в `errorMessage`                  | код валюты (три заглавные буквы, DTO)   | `UNSUPPORTED_CURRENCY`                                                |
+| `settledAt`, `rateConfigVersion`                    | время расчёта и версия snapshot         | `UNSUPPORTED_CURRENCY`, `RATE_SNAPSHOT_NOT_FOUND`                     |
 | `receivedEventType`                                 | `eventType` события, первые 50 символов | `EVENT_TYPE_MISMATCH`                                                 |
 | `scoreAwarded`, `scoreDebited`, `score`, `amount`   | очки, рассчитанные из `winAmount`       | успешная обработка, `SCORE_OUT_OF_RANGE`, `SCORE_INVARIANT_VIOLATION` |
 | `exchangeRateUsd`                                   | курс из конфигурации                    | успешный settlement                                                   |
@@ -2188,7 +2192,9 @@ Consequences:
 
 ## DEC-046: Currency rate snapshots selected by settledAt
 
-Status: Accepted (P0 §34: «Момент выбора курса»; §28)
+Status: Superseded in part by DEC-069, DEC-070 (v1.4)
+Что изменилось: версия, которая начала бы действовать не позже уже рассчитанной ставки, не регистрируется (раньше — предупреждение в логе), а сверка проверяет курс каждой рассчитанной ставки (DEC-069); поддержку валюты решает snapshot на `settledAt`, а не текущая конфигурация Worker, и валюты нет в этом snapshot — `UNSUPPORTED_CURRENCY` вместо `RATE_SNAPSHOT_NOT_FOUND` (DEC-070); остальное — как здесь.
+Ранее: Accepted (P0 §34: «Момент выбора курса»; §28)
 
 Context:
 DEC-006 применял текущий курс процесса: отложенное или задержанное событие получало курс,
@@ -2556,6 +2562,7 @@ Consequences:
 ## DEC-056: Decimal policy and currency scale
 
 Status: Accepted (§25.12)
+Дополнено (DEC-070): сумма в валюте, которой нет в текущей конфигурации (событие отложено до её удаления), ограничена 8 знаками — точностью хранения `NUMERIC(20,8)`.
 
 Context:
 Замечание ревьюера и §25: правила точности должны быть явными. Формат `NUMERIC(20,8)` не
@@ -2745,6 +2752,7 @@ Consequences:
 ## DEC-062: Reconciliation and score projection rebuild
 
 Status: Accepted (§32)
+Дополнено (DEC-069): отчёт проверяет и курс ставок (`rateIssues`) — совпадает ли он со snapshot, действовавшим на `settled_at`.
 
 Context:
 `player_scores` — проекция `score_ledger`; нужна проверка согласованности и безопасное
@@ -3013,3 +3021,109 @@ Consequences:
   запуска событие не берётся снова, всё, что было в DLQ на старте, берётся) и E2E
   (`test/e2e/recovery.e2e-spec.ts`: событие с неизвестной валютой за запуск возвращается один раз,
   его копия в DLQ — с `x-redrive-count` 1).
+
+## DEC-069: Rates are never changed retroactively
+
+Status: Accepted (§28.2, §28.3, §32)
+
+Context:
+DEC-046 принимал новую версию курсов, если её `effective_from` позже последней
+зарегистрированной, даже когда уже были рассчитанные ставки с `settled_at` не раньше этого
+момента: в логе было только предупреждение. После такой регистрации два события с одним
+`settledAt` получали разные курсы в зависимости от того, когда их обработал Worker (замечание
+проверки F-01: 1.08 и 1.08375 для одного момента), а сверка этого не видела. Кроме того,
+регистрация не была выстроена с расчётом: версия могла появиться между выбором курса и `COMMIT`
+расчёта по прежней.
+
+Decision:
+
+- Новая версия не регистрируется, если есть ставки с `settled_at >= effective_from`, в том
+  числе для первой версии: Worker не запускается с ошибкой `CURRENCY_RATES_EFFECTIVE_FROM …
+is not after bets that are already settled: N bet(s) settled at or after it, the latest at …`.
+  Проверяются все ставки с `settled_at`, включая `ROLLED_BACK`: их курс тоже выбран по прежней
+  версии.
+- Регистрация и расчёт выстроены одной advisory-блокировкой: регистрация берёт её эксклюзивно
+  (`pg_advisory_xact_lock`), расчёт — разделяемо (`pg_advisory_xact_lock_shared`) в
+  `findRate`, до `COMMIT` своей транзакции. Расчёты друг другу не мешают; регистрация ждёт
+  начатые расчёты и видит их ставки (READ COMMITTED: снимок данных берётся после ожидания), а
+  расчёты, начатые во время регистрации, ждут её и выбирают курс уже с новой версией. Ожидание
+  ограничено `lock_timeout`: регистрация повторяется (до 5 попыток), расчёт уходит в
+  ограниченный retry (DEC-036).
+- `pnpm reconcile` проверяет курс каждой рассчитанной ставки (`SETTLED`, `ROLLED_BACK`): версия,
+  выбранная по `settled_at` тем же правилом, что при расчёте, и курс валюты в ней должны
+  совпадать с `rate_config_version` и `exchange_rate_usd` ставки. Расхождения — `rateIssues` в
+  отчёте, `consistent: false`, код выхода 2.
+
+Alternatives:
+
+- Предупреждение в логе (DEC-046): расхождение остаётся в данных и не видно в сверке.
+- Пересчитать уже рассчитанные ставки по новой версии: меняет начисленные очки задним числом,
+  §28.3 и неизменяемый журнал (DEC-001) этого не допускают.
+- Отсчитывать «задним числом» от времени регистрации, а не от `settled_at`: отложенные события с
+  ранним `settledAt` всё равно получили бы разные курсы.
+- `SERIALIZABLE` для расчёта и регистрации: конфликт обнаруживается только при `COMMIT`, ценой
+  serialization failure и повтора, а обработка событий построена на READ COMMITTED и явных
+  блокировках (§21.6, §21.7); блокировка выражает правило прямо.
+
+Rationale:
+Одно событие и один `settledAt` дают один курс независимо от длины очереди и момента
+перезапуска Worker. Ошибка оператора останавливает старт, а не портит данные.
+
+Consequences:
+
+- Новый курс вступает в силу с момента позже последней рассчитанной ставки; надёжнее всего —
+  момент в будущем (README, раздел 4). Исправить курс уже рассчитанной ставки можно только
+  корректирующим событием, rebuild агрегата расхождение курса не устраняет.
+- Каждый расчёт берёт разделяемую advisory-блокировку: пока регистрируется новая версия (доли
+  секунды при старте Worker), расчёты ждут.
+- Проверено unit-тестами (`currency-rate-snapshot.service.spec.ts`), integration-тестами
+  (`rate-snapshots.spec.ts`: отказ при ставке ровно в `effective_from` и раньше, регистрация
+  через 1 мс после неё; регистрация ждёт начатый расчёт и видит его ставку; расчёт ждёт начатую
+  регистрацию и берёт её курс; `reconciliation.spec.ts`: ставка с чужой версией или курсом — в
+  `rateIssues`). Без каждой из трёх частей соответствующие тесты падают.
+
+## DEC-070: Currency support decided by the snapshot at settledAt
+
+Status: Accepted (§26.2, §28.3, §28.4)
+
+Context:
+Парсер события отклонял валюту, которой нет в `CURRENCY_SCALES` текущей конфигурации Worker
+(`UNSUPPORTED_CURRENCY`), ещё до транзакции. Событие, отложенное до удаления валюты из
+конфигурации, уходило в DLQ, хотя snapshot, действовавший на его `settledAt`, курс этой валюты
+содержит (замечание проверки F-02). Это то же, от чего §28.3 защищает курс: результат зависел
+бы от того, когда событие обработано.
+
+Decision:
+
+- Парсер проверяет только формат кода (`^[A-Z]{3}$`). Поддерживается ли валюта, решает
+  `findRate` в транзакции settlement: версия, действовавшая на `settledAt`, есть, а валюты в ней
+  нет — `UNSUPPORTED_CURRENCY` (PERMANENT, DLQ) с `settledAt` и версией в деталях; версии на
+  `settledAt` нет — `RATE_SNAPSHOT_NOT_FOUND`. Список валют §26.2 — валюты snapshot на
+  `settledAt`.
+- Scale суммы проверяется по правилу валюты из `CURRENCY_SCALES`; у валюты, которой в текущей
+  конфигурации нет, правила нет, и сумма ограничена 8 знаками — точностью хранения
+  `NUMERIC(20,8)` (`AMOUNT_MAX_SCALE`), без молчаливого округления.
+
+Alternatives:
+
+- Проверять валюту по объединению валют всех версий: событие с поздним `settledAt` в убранной
+  валюте прошло бы парсер, но всё равно не получило бы курс.
+- Хранить scale в snapshot: точность сумм — правило контракта, а не курса; для этого пришлось
+  бы менять схему уже опубликованных версий.
+
+Rationale:
+Курс и поддержка валюты определяются одним источником — историей snapshot на `settledAt`, —
+поэтому отложенное событие рассчитывается так же, как если бы пришло вовремя.
+
+Consequences:
+
+- Событие в неизвестной валюте проходит разбор и отклоняется в транзакции settlement: с тем же
+  кодом `UNSUPPORTED_CURRENCY`, но после проверки игрока (неизвестный игрок — раньше,
+  `PLAYER_NOT_FOUND`).
+- Валюта, убранная из конфигурации, для событий с `settledAt` до новой версии считается по
+  старой версии, для более поздних — `UNSUPPORTED_CURRENCY`.
+- Проверено unit-тестами (`event-parser.spec.ts`, `currency-rate-snapshot.service.spec.ts`,
+  `bet-events.consumer.spec.ts`), integration-тестом (`rate-snapshots.spec.ts`: THB, убранная
+  из новой версии, рассчитывается по прежней) и E2E (`rate-change.e2e-spec.ts`: отложенное
+  событие в THB — по курсу v1, событие после смены — в DLQ с `UNSUPPORTED_CURRENCY`). Без
+  исправления E2E-тест падает.
