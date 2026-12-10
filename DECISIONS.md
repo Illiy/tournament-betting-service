@@ -8,46 +8,70 @@
 Здесь — почему сделано так. Что делает сервис, команды, параметры, таблицы ошибок, алертов
 и переменных — в [README](README.md); запись ссылается на его раздел, а не повторяет его.
 
-Записи разделены на три части:
+Актуальная версия требований — техническая документация v1.4. Решения, которые ей
+противоречат, не удалены: у них `Status: Superseded by DEC-NNN (v1.4)`, строка «Что
+изменилось» и прежний статус. Решения, которые остались в силе, но уточнены, имеют строку
+«Дополнено v1.4».
+
+Записи разделены на четыре части:
 
 1. [Обязательные решения](#часть-1-обязательные-решения-153) — таблица §15.3.
-2. [Открытые вопросы §20](#часть-2-открытые-вопросы-20) — выбранные допущения: уточнить
-   их у работодателя было нельзя, поэтому они зафиксированы здесь и реализованы последовательно.
+2. [Открытые вопросы §20](#часть-2-открытые-вопросы-20) — допущения первой версии; часть из них
+   v1.4 утвердила или заменила.
 3. [Решения, которых нет в технической документации](#часть-3-решения-которых-нет-в-технической-документации) —
    места, где документация не давала ответа или его пришлось уточнить при реализации.
+4. [Решения v1.4](#часть-4-решения-v14) — утверждённые P0 (§34), IAM, порядок событий, курсы,
+   retry-топология, безопасность и эксплуатация.
 
 ## Оглавление
 
 ### Таблица §15.3
 
-| Вопрос                                 | Решение                                   | Запись                                               |
-| -------------------------------------- | ----------------------------------------- | ---------------------------------------------------- |
-| Как избежать повторного начисления?    | `eventId` + уникальное ограничение        | [DEC-001](#dec-001-idempotency-strategy)             |
-| Где хранить историю очков?             | Append-only `score_ledger`                | [DEC-002](#dec-002-append-only-score-ledger)         |
-| Как быстро получать рейтинг?           | Агрегированная `player_scores`            | [DEC-003](#dec-003-aggregated-player-scores)         |
-| Как выполнять rollback?                | Компенсирующая запись `DEBIT`             | [DEC-004](#dec-004-rollback-as-compensating-debit)   |
-| Как хранить финансовые значения?       | `NUMERIC` и Decimal                       | [DEC-005](#dec-005-numeric-and-decimal-arithmetic)   |
-| Какой курс применять?                  | Курс из конфигурации на момент settlement | [DEC-006](#dec-006-exchange-rate-from-configuration) |
-| Как обрабатывать временные ошибки?     | Ограниченный retry + DLQ                  | [DEC-007](#dec-007-limited-retry-and-dlq)            |
-| Как сортировать одинаковые баллы?      | Детерминированный tie-break по UUID       | [DEC-008](#dec-008-tie-break-by-player-uuid)         |
-| Как обрабатывать out-of-order события? | Версии событий и переходы состояний       | [DEC-009](#dec-009-out-of-order-events)              |
-| Нужна ли отдельная таблица игроков?    | Не требуется для текущего контракта       | [DEC-010](#dec-010-no-players-table)                 |
-| Нужен ли внешний сервис курсов?        | Нет, курсы задаются конфигурацией         | [DEC-011](#dec-011-no-external-rates-service)        |
+| Вопрос                                 | Решение                                                         | Запись                                                                                                           |
+| -------------------------------------- | --------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| Как избежать повторного начисления?    | `eventId` + уникальное ограничение, отпечаток payload           | [DEC-001](#dec-001-idempotency-strategy), [DEC-048](#dec-048-event-identity-and-versions)                        |
+| Где хранить историю очков?             | Append-only `score_ledger`                                      | [DEC-002](#dec-002-append-only-score-ledger)                                                                     |
+| Как быстро получать рейтинг?           | Агрегированная `player_scores`                                  | [DEC-003](#dec-003-aggregated-player-scores)                                                                     |
+| Как выполнять rollback?                | Компенсирующая запись `DEBIT`                                   | [DEC-004](#dec-004-rollback-as-compensating-debit)                                                               |
+| Как хранить финансовые значения?       | `NUMERIC` и Decimal, scale по валюте                            | [DEC-005](#dec-005-numeric-and-decimal-arithmetic), [DEC-056](#dec-056-decimal-policy-and-currency-scale)        |
+| Какой курс применять?                  | Неизменяемый snapshot, действовавший на `settledAt`             | [DEC-046](#dec-046-currency-rate-snapshots-selected-by-settledat)                                                |
+| Как обрабатывать временные ошибки?     | Delayed retry 5 с / 30 с / 2 мин, затем DLQ по типу события     | [DEC-049](#dec-049-rabbitmq-topology-ordered-queue-delayed-retry-typed-dlqs)                                     |
+| Как сортировать одинаковые баллы?      | Уникальная позиция, tie-break по UUID                           | [DEC-008](#dec-008-tie-break-by-player-uuid)                                                                     |
+| Как обрабатывать out-of-order события? | Порядок Producer'а + `betVersion = current + 1` под блокировкой | [DEC-047](#dec-047-producer-order-guarantee-and-strict-betversion)                                               |
+| Нужна ли отдельная таблица игроков?    | Да: `users` (IAM), FK из scoring-таблиц                         | [DEC-052](#dec-052-iam-inside-the-modular-monolith-identity-from-jwt)                                            |
+| Нужен ли внешний сервис курсов?        | Нет: курсы из конфигурации, хранятся snapshot в БД              | [DEC-011](#dec-011-no-external-rates-service), [DEC-046](#dec-046-currency-rate-snapshots-selected-by-settledat) |
 
-### Открытые вопросы §20
+### Вопросы §20 и утверждённые решения §34
 
-| №   | Вопрос                                                                            | Принятое допущение                                                          | Запись                                                      |
-| --- | --------------------------------------------------------------------------------- | --------------------------------------------------------------------------- | ----------------------------------------------------------- |
-| 1   | `winAmount` — чистая прибыль или полная выплата?                                  | Используется как передано: очки = `winAmount` × курс, `stake` не вычитается | [DEC-012](#dec-012-winamount-is-used-as-reported)           |
-| 2   | Может ли `winAmount` быть равен нулю?                                             | Да; отрицательные значения отклоняются                                      | [DEC-013](#dec-013-zero-winamount-is-allowed)               |
-| 3   | Допускаются ли дробные очки и какая точность?                                     | Да, 6 знаков после точки                                                    | [DEC-014](#dec-014-fractional-points-with-6-decimal-places) |
-| 4   | Какое правило округления?                                                         | `ROUND_HALF_UP`, один раз, в `ScoringService`                               | [DEC-015](#dec-015-round_half_up-in-one-place)              |
-| 5   | Можно ли расширить контракт `eventId`, `eventType`, `eventVersion`, `occurredAt`? | Да; принимаются и расширенный контракт §5.1–5.2, и исходный формат задания  | [DEC-016](#dec-016-extended-event-contract)                 |
-| 6   | Может ли rollback прийти раньше settlement?                                       | Да, это штатная ситуация                                                    | [DEC-017](#dec-017-rollback-before-settlement)              |
-| 7   | Гарантируется ли порядок событий одной ставки?                                    | Нет; порядок восстанавливается по `eventVersion`                            | [DEC-009](#dec-009-out-of-order-events)                     |
-| 8   | Rollback неизвестной ставки: retry, parking queue или DLQ?                        | Ограниченный retry, затем DLQ; вернуть из DLQ — командой `dlq:redrive`      | [DEC-017](#dec-017-rollback-before-settlement)              |
-| 9   | Какой tie-break при одинаковых очках?                                             | UUID игрока по возрастанию                                                  | [DEC-008](#dec-008-tie-break-by-player-uuid)                |
-| 10  | Учитывать ли игроков с нулевым счётом?                                            | Да, пока у игрока есть строка в `player_scores`                             | [DEC-018](#dec-018-players-with-zero-score-stay-ranked)     |
+| №   | Вопрос                                                       | Решение                                                                                       | Запись                                                                           |
+| --- | ------------------------------------------------------------ | --------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| 1   | `winAmount` — чистая прибыль или полная выплата?             | Утверждено (P0): чистый выигрыш без ставки; `stake` не вычитается                             | [DEC-044](#dec-044-net-winamount)                                                |
+| 2   | Может ли `winAmount` быть равен нулю?                        | Утверждено (P0): да, 0 очков; отрицательные отклоняются                                       | [DEC-013](#dec-013-zero-winamount-is-allowed), [DEC-044](#dec-044-net-winamount) |
+| 3   | Допускаются ли дробные очки и какая точность?                | Допущение (не утверждено): да, 6 знаков                                                       | [DEC-014](#dec-014-fractional-points-with-6-decimal-places)                      |
+| 4   | Какое правило округления?                                    | Допущение (не утверждено): `ROUND_HALF_UP`, один раз                                          | [DEC-015](#dec-015-round_half_up-in-one-place)                                   |
+| 5   | Можно ли расширить контракт события?                         | Да: `eventId`, `eventType`, `schemaVersion`, `betVersion`, `occurredAt`; исходный формат тоже | [DEC-048](#dec-048-event-identity-and-versions)                                  |
+| 6   | Rollback неизвестной ставки: delayed retry, parking или DLQ? | Delayed retry (`BET_NOT_FOUND`), затем DLQ; возврат — `dlq:redrive`                           | [DEC-047](#dec-047-producer-order-guarantee-and-strict-betversion)               |
+| 7   | Гарантируется ли порядок событий одной ставки?               | Утверждено (P0): да, Producer; проверяется по `betVersion`                                    | [DEC-047](#dec-047-producer-order-guarantee-and-strict-betversion)               |
+| 8   | Какой tie-break при одинаковых очках?                        | Проектный default: уникальная позиция, UUID по возрастанию                                    | [DEC-008](#dec-008-tie-break-by-player-uuid)                                     |
+| 9   | Кто в рейтинге?                                              | Утверждено (P0): глобальный, все `PLAYER`, в том числе с нулём                                | [DEC-045](#dec-045-all-registered-players-are-ranked)                            |
+| 10  | Заблокированные `PLAYER` в рейтинге?                         | Допущение (не утверждено): остаются, события обрабатываются                                   | [DEC-051](#dec-051-blocked-players-stay-in-processing-and-ranking)               |
+| 11  | Частичный rollback, повторный settlement, корректировки?     | Не поддерживаются                                                                             | [DEC-047](#dec-047-producer-order-guarantee-and-strict-betversion)               |
+| 12  | Какой курс применять?                                        | Утверждено (P0): курс на момент settlement (`settledAt`)                                      | [DEC-046](#dec-046-currency-rate-snapshots-selected-by-settledat)                |
+
+### Заменённые решения
+
+| Запись  | Заменена           | Что изменилось                                               |
+| ------- | ------------------ | ------------------------------------------------------------ |
+| DEC-006 | DEC-046            | Курс по `settledAt` из snapshot, а не текущий курс обработки |
+| DEC-007 | DEC-049            | Одна очередь, три задержки retry, DLQ по типу события        |
+| DEC-009 | DEC-047            | Пропуск версии не применяется: delayed retry, затем DLQ      |
+| DEC-010 | DEC-052            | Таблица `users`, FK из scoring-таблиц                        |
+| DEC-012 | DEC-044            | `winAmount` — утверждённо net                                |
+| DEC-016 | DEC-048            | `betVersion` и `schemaVersion` вместо `eventVersion`         |
+| DEC-017 | DEC-047            | Окно ожидания — задержки `RABBITMQ_RETRY_DELAYS_MS`          |
+| DEC-018 | DEC-045            | Все `PLAYER` в рейтинге с регистрации                        |
+| DEC-026 | DEC-057, DEC-052   | Формат ошибок §26.5; identity из JWT                         |
+| DEC-042 | DEC-061 (частично) | Раздельные роли БД API и Worker                              |
 
 ### Решения, которых нет в технической документации
 
@@ -60,7 +84,7 @@
 | [DEC-023](#dec-023-event-validation-rules)                                        | Правила валидации событий                                   |
 | [DEC-024](#dec-024-business-conflicts-go-to-the-dlq)                              | Бизнес-конфликты уходят в DLQ                               |
 | [DEC-025](#dec-025-leaderboard-snapshot-and-query-plans)                          | Снимок лидерборда и планы запросов                          |
-| [DEC-026](#dec-026-http-errors-and-request-id)                                    | Ошибки HTTP и request ID                                    |
+| [DEC-026](#dec-026-http-errors-and-request-id)                                    | Ошибки HTTP и request ID (заменено DEC-057)                 |
 | [DEC-027](#dec-027-health-checks-and-graceful-shutdown)                           | Health checks и graceful shutdown                           |
 | [DEC-028](#dec-028-structured-logs-without-secrets)                               | Структурированные логи без секретов                         |
 | [DEC-029](#dec-029-metrics-on-a-separate-internal-port)                           | Метрики на отдельном внутреннем порту                       |
@@ -76,8 +100,34 @@
 | [DEC-039](#dec-039-resubscribe-after-the-broker-cancels-a-consumer)               | Повторная подписка после отмены брокером                    |
 | [DEC-040](#dec-040-event-identity-content-fingerprint-and-uuid-case)              | Идентичность события: отпечаток содержимого и регистр UUID  |
 | [DEC-041](#dec-041-returning-events-from-the-dlq)                                 | Возврат событий из DLQ                                      |
-| [DEC-042](#dec-042-least-privilege-environment)                                   | Минимальные права окружения                                 |
+| [DEC-042](#dec-042-least-privilege-environment)                                   | Минимальные права окружения (частично заменено DEC-061)     |
 | [DEC-043](#dec-043-dependency-audit-and-overrides)                                | Аудит зависимостей и overrides                              |
+
+### Решения v1.4
+
+| Запись                                                                       | Тема                                                                 |
+| ---------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| [DEC-044](#dec-044-net-winamount)                                            | `winAmount` — чистый выигрыш (P0)                                    |
+| [DEC-045](#dec-045-all-registered-players-are-ranked)                        | Все зарегистрированные `PLAYER` в рейтинге, в том числе с нулём (P0) |
+| [DEC-046](#dec-046-currency-rate-snapshots-selected-by-settledat)            | Snapshot курсов по `settledAt` (P0)                                  |
+| [DEC-047](#dec-047-producer-order-guarantee-and-strict-betversion)           | Порядок Producer'а и строгий `betVersion` (P0)                       |
+| [DEC-048](#dec-048-event-identity-and-versions)                              | `eventId`, `schemaVersion`, `betVersion` (P0)                        |
+| [DEC-049](#dec-049-rabbitmq-topology-ordered-queue-delayed-retry-typed-dlqs) | Топология RabbitMQ: одна очередь, delayed retry, DLQ по типу         |
+| [DEC-050](#dec-050-unknown-player-is-rejected)                               | Неизвестный игрок — `PLAYER_NOT_FOUND`                               |
+| [DEC-051](#dec-051-blocked-players-stay-in-processing-and-ranking)           | Заблокированные игроки                                               |
+| [DEC-052](#dec-052-iam-inside-the-modular-monolith-identity-from-jwt)        | IAM в монолите, identity из JWT                                      |
+| [DEC-053](#dec-053-access-and-refresh-tokens)                                | Access и refresh tokens                                              |
+| [DEC-054](#dec-054-passwords-login-protection-and-administrators)            | Пароли, защита входа, администраторы                                 |
+| [DEC-055](#dec-055-broker-trust-boundary-and-iam-scope)                      | Граница доверия брокера и scope IAM                                  |
+| [DEC-056](#dec-056-decimal-policy-and-currency-scale)                        | Decimal-политика и scale валют                                       |
+| [DEC-057](#dec-057-unified-api-error-format)                                 | Единый формат ошибок API                                             |
+| [DEC-058](#dec-058-dev-tools-and-truthful-event-lifecycle)                   | Dev-tools и правдивый жизненный цикл события                         |
+| [DEC-059](#dec-059-frontends-are-not-implemented)                            | Фронтенды не реализуются                                             |
+| [DEC-060](#dec-060-pnpm-monorepo-with-separate-api-and-worker-processes)     | Монорепо pnpm, отдельные процессы API и Worker                       |
+| [DEC-061](#dec-061-separate-database-roles-for-api-and-worker)               | Раздельные роли БД                                                   |
+| [DEC-062](#dec-062-reconciliation-and-score-projection-rebuild)              | Сверка и восстановление агрегата                                     |
+| [DEC-063](#dec-063-migration-v14-requires-empty-scoring-tables)              | Миграция v1.4 требует пустых scoring-таблиц                          |
+| [DEC-064](#dec-064-backup-and-restore-drill)                                 | Backup и проверочное восстановление                                  |
 
 ---
 
@@ -87,6 +137,7 @@
 
 Status: Accepted; дополнено 10.12.2026 — повтор `eventId` с другим содержимым считается
 конфликтом, а не дубликатом (DEC-040)
+Дополнено v1.4 (DEC-048): inbox хранит также `bet_id`, `bet_version`, `schema_version`; `payload_hash` обязателен.
 
 Context:
 RabbitMQ доставляет сообщения at-least-once: одно сообщение может прийти повторно —
@@ -173,6 +224,7 @@ Consequences:
 ## DEC-003: Aggregated player scores
 
 Status: Accepted
+Дополнено v1.4 (DEC-045): строка `player_scores` создаётся при регистрации игрока, а не первым начислением.
 
 Context:
 Лидерборд отдаёт топ-100 и позицию игрока; суммировать журнал на каждый запрос нельзя (§10.6).
@@ -207,6 +259,7 @@ Consequences:
 ## DEC-004: Rollback as compensating DEBIT
 
 Status: Accepted
+Дополнено v1.4 (DEC-047): rollback применяется только как следующая версия ставки (`betVersion = current + 1`).
 
 Context:
 `bet.rollback` отменяет очки, начисленные за ставку (§1, §3.2), а журнал неизменяем (DEC-002).
@@ -236,6 +289,7 @@ Consequences:
 ## DEC-005: NUMERIC and Decimal arithmetic
 
 Status: Accepted
+Дополнено v1.4 (DEC-056): входная сумма дополнительно проверяется по scale валюты (`CURRENCY_SCALES`).
 
 Context:
 JavaScript `number` не представляет десятичные дроби точно (§2.4). Суммы в BTC имеют
@@ -269,7 +323,9 @@ unit-тестами: максимальные суммы, округление, 
 
 ## DEC-006: Exchange rate from configuration
 
-Status: Accepted
+Status: Superseded by DEC-046 (v1.4)
+Что изменилось: курс выбирается из неизменяемого snapshot, действовавшего на `settledAt`, а не из текущей конфигурации на момент обработки.
+Ранее: Accepted
 
 Context:
 Суммы конвертируются в USD по курсам из конфигурации (§7.2); rollback должен компенсировать
@@ -301,9 +357,9 @@ Consequences:
 
 ## DEC-007: Limited retry and DLQ
 
-Status: Accepted; пересмотрено 10.12.2026 — недоступность PostgreSQL и сбой публикации
-копии больше не расходуют попытки (DEC-037), копия публикуется с routing key типа события
-(DEC-038), события из DLQ возвращаются командой (DEC-041)
+Status: Superseded by DEC-049 (v1.4)
+Что изменилось: одна очередь `bet.events.queue`, задержки `RABBITMQ_RETRY_DELAYS_MS` (5 с, 30 с, 2 мин) через `bet.retry`, DLQ по типу события через `bet.dlx`; `RABBITMQ_MAX_RETRIES` и `RABBITMQ_RETRY_DELAY_MS` удалены.
+Ранее: Accepted; пересмотрено 10.12.2026 — недоступность PostgreSQL и сбой публикации копии больше не расходуют попытки (DEC-037), копия публикуется с routing key типа события (DEC-038), события из DLQ возвращаются командой (DEC-041)
 
 Context:
 Временные ошибки нужно повторять ограниченно, постоянные — не повторять, без горячего
@@ -369,6 +425,7 @@ Consequences:
 ## DEC-008: Tie-break by player UUID
 
 Status: Accepted
+Дополнено v1.4 (DEC-045): tie-break `player_id ASC` подтверждён как проектный default §30.2 и §34.
 
 Context:
 Порядок при одинаковых очках не задан (§10.4, вопрос 9 §20).
@@ -394,7 +451,9 @@ Consequences:
 
 ## DEC-009: Out-of-order events
 
-Status: Accepted
+Status: Superseded by DEC-047 (v1.4)
+Что изменилось: Producer гарантирует порядок; применяется только `betVersion = current + 1` под блокировкой, пропуск версии не применяется (delayed retry, затем DLQ), а не пишет предупреждение.
+Ранее: Accepted
 
 Context:
 RabbitMQ не гарантирует порядок при нескольких consumers, повторных доставках и retry
@@ -432,7 +491,9 @@ rollback той же ставки, — конфликт (`STALE_EVENT_VERSION`),
 
 ## DEC-010: No players table
 
-Status: Accepted
+Status: Superseded by DEC-052 (v1.4)
+Что изменилось: появилась таблица `users`; `playerId` ставок, журнала и очков — FK на `users.id`.
+Ранее: Accepted
 
 Context:
 Кроме `playerId`, контракт не содержит данных игрока.
@@ -459,6 +520,7 @@ API не различает «такого игрока нет» и «у игр�
 ## DEC-011: No external rates service
 
 Status: Accepted
+Дополнено v1.4 (DEC-046): курсы из конфигурации регистрируются неизменяемыми snapshot в БД; внешнего сервиса по-прежнему нет.
 
 Context:
 Курсы задаются конфигурацией (§1, §7.2); внешний сервис курсов — в списке того, что не
@@ -485,7 +547,9 @@ Consequences:
 
 ## DEC-012: winAmount is used as reported
 
-Status: Accepted (допущение по вопросу 1 §20)
+Status: Superseded by DEC-044 (v1.4)
+Что изменилось: `winAmount` утверждён как чистый выигрыш без возвращённой ставки (net); формула прежняя, `stake` не вычитается.
+Ранее: Accepted (допущение по вопросу 1 §20)
 
 Context:
 Задание: «1 очко за каждый 1 USD выигрыша». Не уточнено, что такое `winAmount`: чистая
@@ -513,6 +577,7 @@ Consequences:
 ## DEC-013: Zero winAmount is allowed
 
 Status: Accepted (допущение по вопросу 2 §20)
+Дополнено v1.4 (DEC-044): ноль утверждён P0 §34 («проигрыш — 0 очков»); строка `player_scores` существует с регистрации (DEC-045).
 
 Context:
 Проигранная ставка может иметь нулевой выигрыш. Отрицательные значения нужно отклонять (§5.3).
@@ -540,6 +605,7 @@ Consequences:
 ## DEC-014: Fractional points with 6 decimal places
 
 Status: Accepted (допущение по вопросу 3 §20)
+Дополнено v1.4 (DEC-056): точность очков всё ещё не подтверждена (§34) — допущение сохраняется.
 
 Context:
 Конвертация даёт дробные значения: 0.01 BTC × 95000 = 950 USD, 1 THB × 0.031 = 0.031 USD.
@@ -571,6 +637,7 @@ unit-тестами: 1052631578.94736842 BTC даёт 99999999999999.999900 оч
 ## DEC-015: ROUND_HALF_UP in one place
 
 Status: Accepted (допущение по вопросу 4 §20)
+Дополнено v1.4 (DEC-056): правило округления всё ещё не подтверждено (§34) — допущение сохраняется.
 
 Context:
 Правило округления в задании не определено (§7.3).
@@ -594,8 +661,9 @@ Consequences:
 
 ## DEC-016: Extended event contract
 
-Status: Accepted (допущение по вопросу 5 §20); пересмотрено 10.12.2026 — принимается и
-исходный формат задания
+Status: Superseded by DEC-048 (v1.4)
+Что изменилось: `eventVersion` заменён на `betVersion` и отдельный `schemaVersion`; в исходном формате `betVersion` берётся из AMQP-заголовка `x-bet-version`, а не выводится по типу события.
+Ранее: Accepted (допущение по вопросу 5 §20); пересмотрено 10.12.2026 — принимается и исходный формат задания
 
 Context:
 Исходный формат `bet.settled` не содержит идентификатора события, а `betId` им считать
@@ -645,7 +713,9 @@ Consequences:
 
 ## DEC-017: Rollback before settlement
 
-Status: Accepted (допущения по вопросам 6 и 8 §20)
+Status: Superseded by DEC-047 (v1.4)
+Что изменилось: механизм прежний (`BET_NOT_FOUND`, delayed retry), но окно — задержки `RABBITMQ_RETRY_DELAYS_MS` (5 с + 30 с + 2 мин), затем DLQ `bet.rollback.dlq`.
+Ранее: Accepted (допущения по вопросам 6 и 8 §20)
 
 Context:
 Rollback может прийти раньше settlement: события доставляются независимо, settlement может
@@ -682,7 +752,9 @@ Consequences:
 
 ## DEC-018: Players with zero score stay ranked
 
-Status: Accepted (допущение по вопросу 10 §20)
+Status: Superseded by DEC-045 (v1.4)
+Что изменилось: в рейтинге каждый зарегистрированный `PLAYER` с момента регистрации: строка `player_scores` создаётся вместе с пользователем, а не первым settlement.
+Ранее: Accepted (допущение по вопросу 10 §20)
 
 Context:
 После отмены единственной ставки или после проигрышной ставки `total_score = 0`.
@@ -713,6 +785,7 @@ Consequences:
 ## DEC-019: NestJS 11 on Node.js 22
 
 Status: Accepted
+Дополнено v1.4 (DEC-060): версии закреплены в `package.json` и `pnpm-lock.yaml` (pnpm).
 
 Context:
 Стек §11: Node.js 22 LTS, NestJS, Jest и Supertest. На момент реализации последняя версия
@@ -782,6 +855,7 @@ Consequences:
 ## DEC-021: Prisma 7 with raw SQL for critical statements
 
 Status: Accepted
+Дополнено v1.4 (DEC-060): миграции — `prisma/migrations`, клиент — `apps/api/src/infrastructure/database/generated/prisma`.
 
 Context:
 §11 требует Prisma. §21 требует `INSERT … ON CONFLICT DO NOTHING RETURNING`,
@@ -855,6 +929,7 @@ failure на каждой попытке исчерпывает 3 повтора
 ## DEC-023: Event validation rules
 
 Status: Accepted
+Дополнено v1.4 (DEC-048): `betVersion` и `schemaVersion` вместо `eventVersion`, `eventType` сверяется с routing key, scale суммы — по валюте (DEC-056).
 
 Context:
 §5.3 перечисляет проверки, но не задаёт форматы: версию UUID, вид временной метки,
@@ -908,6 +983,7 @@ Consequences:
 ## DEC-024: Business conflicts go to the DLQ
 
 Status: Accepted
+Дополнено v1.4 (DEC-047): `STALE_EVENT_VERSION` → `STALE_BET_VERSION`, добавлены `BET_VERSION_CONFLICT` и `PLAYER_NOT_FOUND` (DEC-050); DLQ по типу события (DEC-049).
 
 Context:
 §8.4: несовместимый переход — «зафиксировать конфликт и отправить в DLQ/parking queue».
@@ -947,6 +1023,7 @@ DLQ содержит и некорректные сообщения, и конф
 ## DEC-025: Leaderboard snapshot and query plans
 
 Status: Accepted
+Дополнено v1.4 (DEC-045): в рейтинге все `PLAYER` с регистрации, `currentPlayer` — из JWT `sub` (DEC-052); запросы и планы не изменились.
 
 Context:
 §10.3–10.6: топ-100 и позиция игрока — из одного снимка, сортировка и подсчёт в PostgreSQL,
@@ -1041,7 +1118,9 @@ README). Путь масштабирования, от простого к сл�
 
 ## DEC-026: HTTP errors and request ID
 
-Status: Accepted
+Status: Superseded by DEC-057 и DEC-052 (v1.4)
+Что изменилось: ошибка — `{statusCode, code, message, details, requestId}`; identity — JWT `sub`, `X-Player-Id` только сверяется с ним. Правила `X-Request-Id` действуют.
+Ранее: Accepted
 
 Context:
 Формат ошибок API и связь запроса с логами в документации не заданы.
@@ -1079,6 +1158,7 @@ Consequences:
 ## DEC-027: Health checks and graceful shutdown
 
 Status: Accepted
+Дополнено v1.4 (DEC-060): API и Worker — разные процессы, у каждого свои `/health/live` и `/health/ready` (Worker — `WORKER_PORT`, 3002).
 
 Context:
 §22.5 описывает liveness и readiness, §8.2 — корректное закрытие соединений.
@@ -1207,6 +1287,7 @@ Consequences:
 ## DEC-029: Metrics on a separate internal port
 
 Status: Accepted
+Дополнено v1.4 (DEC-060): метрики API — порт 9464, Worker — `WORKER_METRICS_PORT` (9465).
 
 Context:
 §22.10: `/metrics` нельзя открывать публичному интернету.
@@ -1240,6 +1321,7 @@ Consequences:
 ## DEC-030: Monitoring stack and alert rules
 
 Status: Accepted
+Дополнено v1.4 (DEC-049, DEC-060): API (`api:9464`) и Worker (`worker:9465`) — цели одного job `tournament-betting` с меткой `component`; правила, их тесты и дашборд — на очередях `bet.events.queue`, `bet.retry.*.queue`, `bet.settled.dlq`, `bet.rollback.dlq`; подавление в Alertmanager учитывает `component`: отказ одного процесса не глушит симптомы другого. Файлы — в `infrastructure/prometheus` и `infrastructure/alertmanager`.
 
 Context:
 §22.1, §22.6–22.10: Prometheus, Grafana, Alertmanager, экспортеры PostgreSQL и RabbitMQ;
@@ -1363,6 +1445,7 @@ Consequences:
 ## DEC-032: Docker images and local environment
 
 Status: Accepted
+Дополнено v1.4 (DEC-060): `infrastructure/docker/backend.Dockerfile` на pnpm. Один образ `runtime` для API (CMD по умолчанию), Worker (`command` сервиса `worker`) и CLI (`node apps/api/dist/scripts/<имя>.js`); `migrator` содержит только пакеты Prisma CLI; production-зависимости — `pnpm install --prod --frozen-lockfile --ignore-scripts` вместо `--omit=dev --omit=optional`. Пользователей процессов создаёт сервис `db-users` (DEC-061); вне Docker миграции применяет `pnpm db:migrate`.
 
 Context:
 §14: приложение, PostgreSQL и RabbitMQ в Docker Compose, именованные volumes, health checks,
@@ -1406,6 +1489,7 @@ prisma:migrate:deploy`).
 ## DEC-033: Test infrastructure
 
 Status: Accepted
+Дополнено v1.4 (DEC-060): команды — `pnpm test:unit|test:integration|test:e2e`.
 
 Context:
 §12.2–12.3: integration- и E2E-тесты на реальных PostgreSQL и RabbitMQ без production-данных;
@@ -1465,6 +1549,7 @@ Tests»). Тесты проверены мутациями: при отключ�
 ## DEC-034: Producer CLI and seed script
 
 Status: Accepted
+Дополнено v1.4 (DEC-058): утверждение «публичного API для публикации нет» больше не верно: ADMIN публикует через `POST /api/v1/dev-tools/events/*` тем же Producer.
 
 Context:
 §1 требует собственный Producer тестовых событий; §17 допускает seed-скрипты.
@@ -1503,6 +1588,7 @@ Producer входит в приложение, но публичного API д�
 ## DEC-035: Continuous Integration
 
 Status: Accepted
+Дополнено v1.4 (DEC-060, §33.5): шаги — командами pnpm. Задачу `audit` заменила `security`: gitleaks по всей истории git и `pnpm audit` с той же политикой. Новая задача `migrations`: `prisma validate` и `prisma migrate diff --exit-code` на shadow database — миграции дают ровно `schema.prisma`. `monitoring` проверяет и подавление уведомлений, `docker` — точки входа API и Worker в runtime-образе. Список задач — README, раздел 12.
 
 Context:
 §16 (этап 8): GitHub Actions CI.
@@ -1544,6 +1630,7 @@ Consequences:
 ## DEC-036: Separate connection pools and database timeouts
 
 Status: Accepted (10.12.2026)
+Дополнено v1.4 (DEC-049): один consumer общей очереди, `RABBITMQ_PREFETCH` по умолчанию 1.
 
 Context:
 Первая версия работала с одним пулом на 10 соединений без таймаутов на стороне PostgreSQL.
@@ -1675,6 +1762,7 @@ Consequences:
 ## DEC-038: Mandatory publishing and the canonical retry routing key
 
 Status: Accepted (10.12.2026)
+Дополнено v1.4 (DEC-049): копия для повтора публикуется в `bet.retry` с ключом задержки, исходный ключ типа события — в заголовке `CC`.
 
 Context:
 Publisher confirm означает, что брокер принял сообщение, а не что оно попало хотя бы в одну
@@ -1772,6 +1860,7 @@ Consequences:
 ## DEC-040: Event identity: content fingerprint and UUID case
 
 Status: Accepted (10.12.2026)
+Дополнено v1.4 (DEC-048): `payload_hash` обязателен (NOT NULL); рядом хранятся `schema_version`, `bet_id`, `bet_version`.
 
 Context:
 Inbox (DEC-001) различал события только по `eventId`. Если источник по ошибке повторно
@@ -1834,6 +1923,7 @@ Consequences:
 ## DEC-041: Returning events from the DLQ
 
 Status: Accepted (10.12.2026)
+Дополнено v1.4 (DEC-049): DLQ две — `bet.settled.dlq` и `bet.rollback.dlq`; команда читает обе.
 
 Context:
 DLQ — конечная точка для событий, которые сервис не смог обработать (DEC-007, DEC-024).
@@ -1897,7 +1987,9 @@ Consequences:
 
 ## DEC-042: Least privilege environment
 
-Status: Accepted (10.12.2026)
+Status: Superseded in part by DEC-061 (v1.4)
+Что изменилось: общая роль `tournament_app_access` заменена ролями `tournament_api_access` и `tournament_worker_access`, у пользователя `tournament_app` снят LOGIN (сервис `db-users`); `BIND_ADDRESS`, Prometheus без lifecycle API и выключенный в production Swagger действуют.
+Ранее: Accepted (10.12.2026)
 
 Context:
 Первая версия Docker Compose публиковала порты PostgreSQL, RabbitMQ (AMQP и management),
@@ -1965,6 +2057,7 @@ Consequences:
 ## DEC-043: Dependency audit and overrides
 
 Status: Accepted (10.12.2026)
+Дополнено v1.4 (DEC-060): overrides — в `pnpm.overrides`, аудит — `pnpm audit`.
 
 Context:
 `npm audit` находил 22 уязвимости. Три уровня high — ReDoS в `effect` 3.20.0
@@ -2014,3 +2107,700 @@ Consequences:
   его нужно пересмотреть и убрать, когда зависимость сама потребует исправленную версию.
 - Уязвимость уровня moderate в инструментах разработки CI не останавливает, но печатается в
   отчёте шага `npm audit --audit-level=high`.
+
+---
+
+## Часть 4. Решения v1.4
+
+Техническая документация v1.4 утвердила P0-решения (§20, §27.3, §34) и добавила IAM (§23),
+порядок событий (§27.5), снимки курсов (§28), retry-топологию (§29), правила рейтинга (§30),
+границы безопасности (§31) и сверку (§32). Решения ниже реализуют их; записи частей 1–3, которые
+им противоречат, помечены `Superseded`, а не удалены.
+
+## DEC-044: Net winAmount
+
+Status: Accepted (P0 §34: «Семантика выигрыша», «Проигравшая ставка»)
+
+Context:
+Замечание ревьюера: DEC-012 оставлял `winAmount` неопределённым («как передал источник»).
+v1.4 утвердила: `winAmount` — чистый выигрыш (net winnings) без возвращённой ставки (§1, §5.1).
+
+Decision:
+`score = winAmount × rateToUsd`, однократное округление `ROUND_HALF_UP` до 6 знаков (DEC-015).
+`ScoringService` не вычитает `stake`: он хранится в `bets` для аудита. Пример: ставка
+`stake = "50.00"` EUR, общая выплата `120.50` → Producer отправляет `winAmount = "70.50"` →
+70.50 × 1.08 = `76.140000` очка. Проигрыш — `winAmount = "0"` → 0 очков (ставка рассчитана,
+`CREDIT` на 0). `stake > 0` (DTO и `CHECK chk_bets_stake_positive`), `winAmount >= 0`;
+отрицательное значение — `VALIDATION_FAILED`.
+
+Alternatives:
+
+- `winAmount − stake`: двойной вычет при утверждённой семантике net.
+- Gross payout в контракте с вычетом в сервисе: противоречит §34.
+
+Rationale:
+Утверждённое P0-решение; вычет на стороне сервиса дал бы двойное списание ставки.
+
+Consequences:
+Producer отвечает за то, что `winAmount` уже без ставки; сервис эту семантику проверить не
+может. Примеры README и тесты используют net-значения.
+
+## DEC-045: All registered players are ranked
+
+Status: Accepted (P0 §34: «Scope leaderboard», «Нулевые игроки»; §30)
+
+Context:
+P0 замечания ревьюера: игрок без settlement не имел строки `player_scores` и не попадал в
+рейтинг (DEC-018). v1.4: глобальный рейтинг всех зарегистрированных `PLAYER`, включая нулевых.
+
+Decision:
+
+- Регистрация `PLAYER` создаёт `users` и `player_scores (total_score = 0.000000)` в одной
+  транзакции; ошибка любой вставки откатывает регистрацию. `ADMIN` строки не получает и в
+  рейтинг не входит (`currentPlayer: null`).
+- Строка не удаляется при обнулении после rollback. `tournamentId` не вводится: рейтинг один.
+- Ранг — уникальная позиция `ORDER BY total_score DESC, player_id ASC` (DEC-008), не `RANK()`.
+- Нет строки у `PLAYER` — нарушение инварианта: `500 DATA_INTEGRITY_ERROR`, данные не
+  «чинятся» на read path.
+
+Alternatives:
+
+- Создавать строку первым settlement (DEC-018): игрок без ставок не видит своей позиции.
+- Считать рейтинг `LEFT JOIN users`: каждый запрос рейтинга читает и `users`.
+
+Rationale:
+Строка счёта существует ровно столько, сколько игрок, и запросы рейтинга не меняются.
+
+Consequences:
+`currentPlayer` у `PLAYER` всегда есть, в том числе `"0.000000"`. Атомарность регистрации
+проверяется integration-тестом.
+
+## DEC-046: Currency rate snapshots selected by settledAt
+
+Status: Accepted (P0 §34: «Момент выбора курса»; §28)
+
+Context:
+DEC-006 применял текущий курс процесса: отложенное или задержанное событие получало курс,
+действующий на момент обработки, и два Worker с разной конфигурацией могли посчитать одно
+событие по-разному.
+
+Decision:
+
+- Таблица `currency_rate_snapshots (rate_config_version, currency, rate_to_usd, effective_from)`,
+  `UNIQUE (rate_config_version, currency)`, `CHECK`: курс > 0, USD = 1. Строки только
+  добавляются: у роли Worker на таблицу только `SELECT` и `INSERT` (DEC-061).
+- Версия `rate_config_version` — SHA-256 (64 hex-символа) канонической записи набора: валюты по
+  алфавиту `CODE:курс` через запятую, `@` и `effective_from` в ISO 8601 UTC, например
+  `BTC:95000,EUR:1.08,THB:0.031,USD:1@2026-01-01T00:00:00.000Z`. Порядок валют в
+  `CURRENCY_RATES_USD` и запись курса на версию не влияют.
+- Worker при старте регистрирует набор из `CURRENCY_RATES_USD` и
+  `CURRENCY_RATES_EFFECTIVE_FROM` одной транзакцией под `pg_advisory_xact_lock` (до 5 попыток при
+  временных ошибках БД). Версия уже есть — её строки сверяются с конфигурацией, расхождение
+  останавливает старт. Новая версия принимается, только если её `effective_from` строго позже
+  последней зарегистрированной; иначе Worker не стартует (`CURRENCY_RATES_EFFECTIVE_FROM must be
+later than the latest registered snapshot…`). Новая версия, которая начинает действовать раньше
+  `settledAt` уже рассчитанных ставок, принимается с предупреждением в логе: эти ставки сохраняют
+  свои курсы.
+- Settlement выбирает снимок с наибольшим `effective_from <= settledAt` (граница включительно) и
+  курс валюты из той же версии — из истории в БД, а не из конфигурации обрабатывающего Worker.
+  Нет версии или валюты в ней — `RATE_SNAPSHOT_NOT_FOUND` (PERMANENT, DLQ), подстановки нет. В
+  `bets` сохраняются `exchange_rate_usd` и `rate_config_version`.
+- Rollback списывает сохранённое `score_awarded`, курс не выбирается заново.
+- Наблюдаемость: при старте — info-лог с версией, `effective_from`, валютами, признаком создания и
+  предыдущей версией; метрика `currency_rate_config_info{version="<sha256>"}` = 1.
+
+Alternatives:
+
+- Текущий курс (DEC-006): результат зависит от длины очереди.
+- Внешний сервис курсов: §17 и DEC-011.
+- Курс в событии: контракт его не содержит.
+- Изменяемая таблица курсов: пересчёт истории задним числом и разные результаты для одного
+  события.
+
+Rationale:
+Утверждённое P0-решение; расчёт воспроизводим по `rate_config_version` ставки, а одинаковые по
+смыслу конфигурации разных Worker дают одну версию.
+
+Consequences:
+Изменить курс — задать новые `CURRENCY_RATES_USD` (для новой валюты — и `CURRENCY_SCALES`) и
+более поздний `CURRENCY_RATES_EFFECTIVE_FROM` с явным `Z` или смещением, затем перезапустить
+Worker; старые версии остаются, события с `settledAt` до нового момента считаются по старым
+курсам (README, раздел 4). Исправить курс задним числом нельзя. `occurredAt` для выбора курса не
+используется; отдельного `calculatedAt` контракт не содержит.
+
+## DEC-047: Producer order guarantee and strict betVersion
+
+Status: Accepted (P0 §34: «Порядок событий»; §27.2, §27.5)
+
+Context:
+DEC-009 допускал любой порядок и применял событие с пропуском версии, записывая предупреждение.
+v1.4: Producer гарантирует публикацию событий одной ставки по порядку, но redelivery и retry
+меняют фактический порядок обработки, поэтому версия проверяется в Consumer.
+
+Decision:
+Под блокировкой строки ставки (`SELECT … FOR UPDATE`) событие применяется, только если
+`betVersion = current + 1` (новая ставка: `current = 0`, settlement — версия 1, rollback — 2):
+
+| Ситуация                               | Код                        | Категория         | Действие                   |
+| -------------------------------------- | -------------------------- | ----------------- | -------------------------- |
+| `betVersion > current + 1`             | `BET_VERSION_GAP`          | RETRYABLE         | delayed retry, затем DLQ   |
+| Rollback, ставки ещё нет               | `BET_NOT_FOUND`            | RETRYABLE         | delayed retry, затем DLQ   |
+| `betVersion < current`                 | `STALE_BET_VERSION`        | BUSINESS_CONFLICT | DLQ, состояние не меняется |
+| `betVersion = current`, другое событие | `BET_VERSION_CONFLICT`     | BUSINESS_CONFLICT | DLQ, состояние не меняется |
+| Версия следующая, переход недопустим   | `INVALID_STATE_TRANSITION` | BUSINESS_CONFLICT | DLQ                        |
+| Тот же `eventId` и payload             | —                          | дубликат          | ACK без эффекта (DEC-001)  |
+
+Ошибка откатывает транзакцию целиком, включая регистрацию `eventId`: повтор после retry не
+считается дубликатом. Повторный settlement, частичный rollback и повторное открытие ставки
+не поддерживаются (§27.2).
+
+Alternatives:
+
+- Применять с пропуском и предупреждением (DEC-009): нарушает утверждённую последовательность.
+- Parking-таблица ожидающих событий: ещё одно состояние и процедура; delayed retry достаточно
+  для MVP.
+- Только порядок очереди без версий: retry и redelivery всё равно меняют порядок.
+
+Rationale:
+Версия под блокировкой — единственная проверка, не зависящая от порядка доставки.
+
+Consequences:
+Окно ожидания предыдущей версии — сумма `RABBITMQ_RETRY_DELAYS_MS` (по умолчанию
+5 с + 30 с + 2 мин); дольше — DLQ, возврат командой `pnpm dlq:redrive` (DEC-041).
+
+## DEC-048: Event identity and versions
+
+Status: Accepted (P0 §34: «Идентификатор события», «Версии»; §5, §26.7, §27.1)
+
+Context:
+DEC-016 использовал одно поле `eventVersion` и для порядка ставки, и как версию формата, а в
+исходном формате выводил версию по типу события. v1.4 разделяет назначения полей.
+
+Decision:
+
+- `eventId` (UUID) — ключ inbox; в исходном формате — AMQP `messageId`. `betId` никогда не
+  идентификатор события.
+- `schemaVersion` — версия JSON-контракта, поддерживается `1`; другая —
+  `UNSUPPORTED_SCHEMA_VERSION` (PERMANENT, DLQ). В исходном формате отсутствует
+  (`processed_events.schema_version = NULL`).
+- `betVersion` — sequence ставки (DEC-047). В исходном формате — AMQP-заголовок
+  `x-bet-version`.
+- `eventType` сверяется с routing key сообщения (`EVENT_TYPE_MISMATCH`): очередь у обоих типов
+  общая (DEC-049).
+- Inbox `processed_events` хранит `event_id`, `event_type`, `payload_hash` (SHA-256
+  канонического бизнес-payload, NOT NULL), `schema_version`, `bet_id`, `bet_version` и
+  пишется только в успешной бизнес-транзакции. Повтор `eventId` с тем же отпечатком — дубликат
+  (ACK), с другим — `EVENT_ID_CONFLICT` (integrity error, DLQ).
+
+Alternatives:
+
+- Одно поле версии (DEC-016): изменение формата сдвигало бы sequence ставки.
+- Выводить `betVersion` по типу события: ломается при корректировках с версией выше 2.
+
+Rationale:
+Каждое поле отвечает за одно: идентичность события, совместимость формата, порядок ставки.
+
+Consequences:
+Исходный формат обрабатывается только с `messageId` и `x-bet-version`; без них —
+`VALIDATION_FAILED`. Новая версия формата требует обработчика `schemaVersion = 2` до выпуска
+Producer'а.
+
+## DEC-049: RabbitMQ topology: ordered queue, delayed retry, typed DLQs
+
+Status: Accepted (§29.1, §29.3, §29.5, §27.5)
+
+Context:
+Две очереди по типам (DEC-007) позволяли обработать rollback раньше settlement той же ставки,
+prefetch 10 и два consumer'а обрабатывали события параллельно, а одна задержка с
+`RABBITMQ_MAX_RETRIES` не соответствовала §29.1.
+
+Decision:
+
+```text
+bet.events (topic) ── bet.settled, bet.rollback ─▶ bet.events.queue
+                      (x-single-active-consumer, prefetch 1, DLX bet.dlx)
+bet.retry (direct) ── retry.5s / retry.30s / retry.2m ─▶ bet.retry.<delay>.queue
+                      (TTL, DLX bet.events, исходный ключ — заголовок CC)
+bet.dlx (direct) ── failed.settled ─▶ bet.settled.dlq
+                 └─ failed.rollback ─▶ bet.rollback.dlq
+```
+
+- Задержки — `RABBITMQ_RETRY_DELAYS_MS` (по умолчанию `5000,30000,120000`); их число — лимит
+  повторов. Номер попытки — заголовок `x-retry-attempt`; после последней задержки — DLQ.
+- Копия в DLQ публикуется явно (mandatory, publisher confirm) с заголовками `x-error-code`,
+  `x-error-category` (`RETRYABLE` | `PERMANENT` | `BUSINESS_CONFLICT`), `x-retry-attempt`,
+  `x-failed-at`, `x-original-routing-key`, `x-event-id`; только потом оригинал подтверждается.
+  DLX очереди — резервный путь, если явная публикация не удалась.
+- Бесконечного `nack(requeue=true)` нет; возврат в очередь — только вместе с паузой consumers
+  (DEC-037).
+- MVP обрабатывает события последовательно: один активный consumer, одно сообщение в работе.
+
+Alternatives:
+
+- Очереди по типам (DEC-007): нарушают порядок событий одной ставки.
+- Delayed-message plugin: не входит в стандартную поставку RabbitMQ.
+- Параллельные consumers без партиционирования: гонки за порядок ставки.
+
+Rationale:
+Одна очередь сохраняет порядок Producer'а; TTL-очереди с фиксированной задержкой истекают по
+FIFO; DLQ по типу упрощает разбор.
+
+Consequences:
+Пропускная способность ограничена одним сообщением в работе. Масштабирование: партиции по
+`betId` (consistent hash exchange, по consumer'у на партицию) — события одной ставки
+остаются в одной партиции. Задержки — в имени очереди (`bet.retry.5s.queue`): смена задержки
+создаёт новую очередь, а не конфликт аргументов существующей.
+
+## DEC-050: Unknown player is rejected
+
+Status: Accepted (§23.4, §27.3)
+
+Context:
+С таблицей `users` (DEC-052) событие может сослаться на несуществующего игрока. §27.3:
+неизвестный `playerId` автоматически не создаётся.
+
+Decision:
+Settlement проверяет, что `playerId` — существующий пользователь с ролью `PLAYER`. Иначе —
+`PLAYER_NOT_FOUND` (PERMANENT, DLQ без повторов); пользователь не создаётся. `playerId`
+администратора — тоже `PLAYER_NOT_FOUND`: `ADMIN` не игрок. Rollback проверяет `playerId`
+против ставки (`PLAYER_MISMATCH`).
+
+Alternatives:
+
+- Создавать пользователя из события: игрок без учётных данных и email.
+- Retry в ожидании регистрации: регистрация — не следствие события, ожидание бессмысленно.
+
+Rationale:
+Владельца ставки определяет IAM, а не payload события.
+
+Consequences:
+Регистрация игрока должна предшествовать его событиям. Ошибочные события видны в
+`bet.settled.dlq` с `x-error-code: PLAYER_NOT_FOUND` и возвращаются `pnpm dlq:redrive`.
+
+## DEC-051: Blocked players stay in processing and ranking
+
+Status: Accepted (допущение: политика не утверждена — §27.3, §30.1, §34)
+
+Context:
+Блокировка (`users.status = BLOCKED`) есть в IAM, но правило её влияния на начисления и
+рейтинг не утверждено; §30.1 запрещает молча менять scope рейтинга.
+
+Decision:
+События игрока со статусом `BLOCKED` обрабатываются как обычно; его строка остаётся в
+рейтинге. Блокировка действует только на IAM: вход, refresh и сессии (DEC-053).
+
+Alternatives:
+
+- Исключать из рейтинга: меняет утверждённый scope без требования.
+- Отклонять события: теряются начисления по ставкам, рассчитанным до блокировки.
+
+Rationale:
+Без утверждённого правила статус не должен менять бизнес-данные.
+
+Consequences:
+Исключение заблокированных — отдельное изменение запросов рейтинга и тестов после решения
+владельца требований.
+
+## DEC-052: IAM inside the modular monolith, identity from JWT
+
+Status: Accepted (§23.17, п. 1, 2, 6)
+
+Context:
+Замечание ревьюера: `X-Player-Id` — не аутентификация; любой клиент запрашивал позицию любого
+игрока, а таблицы пользователей не было (DEC-010, DEC-026).
+
+Decision:
+
+- Модули `auth` и `users` — часть того же NestJS-монолита, не отдельный сервис.
+- Таблицы `users` (роль `PLAYER` | `ADMIN`, статус `ACTIVE` | `BLOCKED`, email нормализован
+  `CHECK`), `auth_sessions`, `refresh_tokens`. `bets.player_id`, `score_ledger.player_id`,
+  `player_scores.player_id` — FK на `users.id` (`ON DELETE RESTRICT`).
+- Identity пользовательских endpoints — проверенный JWT `sub`. `GET /api/v1/leaderboard`
+  требует Bearer-токен; `currentPlayer` берётся из `sub`. `X-Player-Id` необязателен
+  (`LEADERBOARD_REQUIRE_PLAYER_HEADER=true` делает его обязательным для совместимости с
+  исходным контрактом); если передан — должен совпадать с `sub`, иначе
+  `403 PLAYER_ID_MISMATCH`.
+
+Alternatives:
+
+- Отдельный auth-сервис: избыточен для задания (§23.1).
+- Доверять `X-Player-Id`: подменяемый идентификатор.
+
+Rationale:
+Identity подтверждается подписью токена, а не заголовком клиента.
+
+Consequences:
+Формат ответа рейтинга прежний (`{top, currentPlayer}`); клиенту нужен access token.
+Физическое удаление пользователя со ставками запрещено FK.
+
+## DEC-053: Access and refresh tokens
+
+Status: Accepted (§23.17, п. 3, 4; §23.6–23.8, §23.12)
+
+Context:
+Нужны короткоживущий токен доступа, отзываемые сессии и защита от кражи refresh token.
+
+Decision:
+
+- Access — JWT HS256 (`JWT_ACCESS_TTL_SECONDS`, 900 с), claims `sub`, `iss`, `aud`, `iat`,
+  `exp`, `jti`, `role`; проверка подписи строго с разрешённым алгоритмом, `iss`, `aud`, `exp`,
+  `iat`, `sub` (UUID), роли и `jti`. Подпись и проверка — пакет `jsonwebtoken`: `@nestjs/jwt` 12
+  распространяется только как ESM и не загружается в Jest. Секрет `JWT_SECRET` (не короче 32
+  символов) обязателен для API, значения по умолчанию нет.
+- Refresh — opaque-токен из 32 случайных байт (base64url); в БД только SHA-256
+  (`refresh_tokens.token_hash`, `CHECK` на 64 hex). Каждый refresh — rotation под
+  `SELECT … FOR UPDATE` с тем же `family_id` и `replaced_by_id`; предъявление использованного
+  токена отзывает всю family и сессию (reuse detection).
+- Refresh передаётся только в cookie `HttpOnly`, `Secure` (`AUTH_COOKIE_SECURE`), `SameSite`
+  (`AUTH_COOKIE_SAME_SITE`) с `Path=/api/v1/auth`, в JSON не дублируется. Cookie-эндпоинты
+  требуют заголовок `X-CSRF-Protection: 1`, переданный `Origin` сверяется с `CORS_ORIGINS`.
+- `logout` отзывает текущую сессию, `logout-all` — все сессии пользователя; блокировка
+  отзывает сессии; заблокированный пользователь не обновляет токены.
+
+Alternatives:
+
+- RS256/EdDSA с `kid`: предпочтительнее в production, для задания достаточно HS256 (§23.6).
+- Refresh-JWT: его нельзя отозвать без хранения состояния.
+- Refresh в `localStorage`: доступен XSS.
+
+Rationale:
+Состояние сессии в БД позволяет отзыв и обнаружение повторного использования.
+
+Consequences:
+Выданный access token действует до `exp` даже после блокировки или logout (нет denylist,
+§23.12); действия администратора (блокировка, публикация dev-tools) перепроверяют его по базе.
+Два одновременных refresh с одним токеном — reuse: отзываются family и сессия. Ротация ключей
+подписи требует перевыпуска токенов.
+
+## DEC-054: Passwords, login protection and administrators
+
+Status: Accepted (§23.17, п. 5; §23.9, §23.11)
+
+Context:
+Пароли, перебор входа и назначение администратора.
+
+Decision:
+
+- Argon2id (`@node-rs/argon2`, m=19456, t=2, p=1); пароль и хеш не логируются и не
+  возвращаются в API. Ошибка входа нейтральная: `Invalid email or password`.
+- Rate limit `register`, `login`, `refresh` по IP (`@nestjs/throttler`:
+  `AUTH_RATE_LIMIT_MAX_ATTEMPTS` за `AUTH_RATE_LIMIT_TTL_SECONDS`), dev-tools — 60 запросов в
+  минуту → `429`. Временная блокировка входа после `AUTH_LOGIN_MAX_FAILURES` неудач на
+  `AUTH_LOGIN_LOCKOUT_SECONDS`.
+- Публичная регистрация создаёт только `PLAYER`. `ADMIN` создаётся CLI `pnpm create-admin`
+  (без строки рейтинга). Блокировка — `POST /api/v1/admin/users/:id/block|unblock` с `reason`,
+  только `ADMIN`, с записью в `admin_audit_log`.
+- `helmet`, лимит тела `HTTP_BODY_LIMIT`, CORS allowlist `CORS_ORIGINS` без `*`.
+
+Alternatives:
+
+- bcrypt: §23.9 требует Argon2id.
+- Общий storage лимитов (Redis): ещё одна система для одного процесса API.
+- Роль `ADMIN` в регистрации: повышение привилегий.
+
+Rationale:
+Стандартные средства NestJS и минимум инфраструктуры.
+
+Consequences:
+Счётчики throttler живут в памяти процесса: при нескольких репликах API лимит действует на
+каждую отдельно; для production нужен общий storage. За обратным прокси нужен `trust proxy`
+Express (настройки нет), иначе все клиенты делят лимит одного адреса.
+
+## DEC-055: Broker trust boundary and IAM scope
+
+Status: Accepted (§23.17, п. 7, 8)
+
+Context:
+Нужно определить, как пользовательская identity связана с событиями и что из IAM не делается.
+
+Decision:
+
+- JWT пользователя в сообщения RabbitMQ не передаётся. Producer и Worker аутентифицируются
+  учётными данными брокера; Worker валидирует каждое сообщение и сверяет `playerId` с `users`
+  (DEC-050).
+- Не реализуются: OAuth/SSO, 2FA, подтверждение email (`email_verified_at` не заполняется),
+  восстановление пароля, отдельный UI сессий, permissions сверх `PLAYER`/`ADMIN`.
+
+Alternatives:
+
+- Передавать JWT в событии: событие — сервисный контракт, а не запрос пользователя.
+
+Rationale:
+Границы §23.15; архитектура позволяет добавить их без изменения scoring.
+
+Consequences:
+Учётные данные брокера — граница доверия событий; публикация тестовых событий из API идёт
+через backend Producer (DEC-058).
+
+## DEC-056: Decimal policy and currency scale
+
+Status: Accepted (§25.12)
+
+Context:
+Замечание ревьюера и §25: правила точности должны быть явными. Формат `NUMERIC(20,8)` не
+означает, что любая валюта разрешает 8 знаков (§26.3).
+
+Decision:
+
+1. JavaScript `number` не используется для денег, курсов и очков (ESLint запрещает
+   `parseFloat`, `Math.round`).
+2. Хранение — PostgreSQL `NUMERIC`: суммы `(20,8)`, курсы `(20,10)`, очки `(20,6)`.
+3. Арифметика — decimal.js (`PreciseDecimal`, 64 значащие цифры) (DEC-005).
+4. В JSON событий и API decimal-значения — строки; JSON-число отклоняется.
+5. Округление одно: `ROUND_HALF_UP` до 6 знаков в `ScoringService` (DEC-015). Scale входной
+   суммы — по валюте (`CURRENCY_SCALES`, например `USD:2,EUR:2,THB:2,BTC:8`); лишние знаки —
+   отказ с кодом `DECIMAL_SCALE_EXCEEDED` (PERMANENT, DLQ; в HTTP — `reason` поля), без
+   молчаливого округления.
+6. BigInt для scoring не используется.
+
+Alternatives:
+
+- Округлять лишние знаки: искажает сумму источника.
+- Единый scale для всех валют: принимал бы `0.001 USD`.
+
+Rationale:
+Явные правила на каждой границе: транспорт, арифметика, хранение.
+
+Consequences:
+Валюта без scale в `CURRENCY_SCALES` не проходит проверку конфигурации. Точность очков и
+правило округления §34 оставляет неподтверждёнными — допущения DEC-014 и DEC-015.
+
+## DEC-057: Unified API error format
+
+Status: Accepted (§26.5)
+
+Context:
+DEC-026 отдавал `{statusCode, error, message, requestId}` без машинного кода и деталей полей.
+
+Decision:
+Все ошибки API — `{statusCode, code, message, details: [{field, reason}], requestId}`:
+`400` валидация, `401` аутентификация, `403` права и `PLAYER_ID_MISMATCH`, `404`, `409`
+конфликт, `413` размер тела, `422` семантически недопустимое значение, `429` rate limit,
+`500` без внутренних деталей, `503` недоступна зависимость. ValidationPipe — `whitelist`,
+`forbidNonWhitelisted`, без неявного приведения сумм. Stack trace, SQL, строки подключения и
+claims JWT в ответ не попадают.
+
+Alternatives:
+
+- RFC 9457 `application/problem+json`: §26.5 задаёт свой формат.
+- Формат Nest по умолчанию: без кода и `requestId`.
+
+Rationale:
+Клиент ветвится по `code`, оператор находит запрос по `requestId` (`X-Request-Id`).
+
+Consequences:
+Коды ошибок API — стабильный контракт; изменение кода — изменение API.
+
+## DEC-058: Dev-tools and truthful event lifecycle
+
+Status: Accepted (§24.4, §24.5, §24.11 п. 2, 4, 5, 6; §29.2, §31.2)
+
+Context:
+Нужна защищённая возможность публиковать тестовые события и видеть их судьбу без прямого
+доступа к RabbitMQ и PostgreSQL. Publisher confirm не означает обработку (§29.2).
+
+Decision:
+
+- Один backend: dev-tools — модуль того же API, `/api/v1/dev-tools/*`, только `ADMIN`,
+  включается `DEV_TOOLS_ENABLED` (по умолчанию выключен при `NODE_ENV=production`), rate limit,
+  batch не больше `DEV_TOOLS_BATCH_MAX`.
+- Публикация — `POST …/events/settled|rollback|batch` через тот же `BetEventProducer`, что и CLI.
+  Ответ — статус публикации (`PUBLISH_ACCEPTED` | `PUBLISH_FAILED` | `UNROUTABLE`), а не
+  обработки.
+- Обработку Worker пишет в `event_diagnostics` (`PROCESSING_SUCCEEDED`, `PROCESSING_FAILED`,
+  `DUPLICATE`, `RETRY_SCHEDULED`, `DEAD_LETTERED`), хранение — `EVENT_DIAGNOSTICS_RETENTION_HOURS`.
+  `GET …/events/:eventId` объединяет диагностику, `processed_events` и записи журнала.
+- Чтение: `GET …/events`, `…/bets`, `…/players/:playerId/ledger`, `…/users`. Нет SQL-редактора,
+  нет изменения `player_scores`; каждое действие пишет `admin_audit_log` (actor, action,
+  target, reason, requestId, time). Ответы не содержат паролей, хешей и токенов.
+
+Alternatives:
+
+- Публикация из браузера прямо в RabbitMQ: credentials в браузере (§31.1).
+- Статус обработки по ACK: ACK не виден клиенту и не равен бизнес-результату.
+
+Rationale:
+Источник истины — `score_ledger`/`player_scores`; диагностика лишь показывает путь события.
+
+Consequences:
+Диагностика ограничена retention; потеря записей диагностики не влияет на очки. Live logs,
+SSE и queue explorer не реализованы.
+
+## DEC-059: Frontends are not implemented
+
+Status: Accepted (решение пользователя; §24, §24.11 п. 1, 3, 7)
+
+Context:
+v1.4 описывает User Frontend (5173) и Developer Console (5174). Пользователь решил в этой
+поставке их не делать.
+
+Decision:
+`apps/user-frontend`, `apps/developer-console` и `packages/shared-types`, `api-client`,
+`shared-config` не создаются. Backend готов к ним: auth, leaderboard, dev-tools, CORS для
+5173/5174, cookie-refresh с CSRF-заголовком. Сценарии проверяются curl, Swagger и CLI
+(README, разделы 18–20).
+
+Alternatives:
+
+- Минимальные заглушки UI: видимость полноты без функциональности.
+
+Rationale:
+Явное решение пользователя; без UI backend-контракт полностью проверяем.
+
+Consequences:
+`pnpm dev` запускает только API и Worker. Добавление фронтендов не требует изменений
+backend, кроме сверки CORS и портов.
+
+## DEC-060: pnpm monorepo with separate API and Worker processes
+
+Status: Accepted (§4, §14)
+
+Context:
+Один процесс совмещал HTTP API и consumers; §4 требует monorepo, где API и Worker — разные
+runtime-процессы одной кодовой базы.
+
+Decision:
+
+- pnpm workspace (`pnpm-workspace.yaml`, `.npmrc` `node-linker=hoisted`). `apps/api` — весь
+  backend-код и процесс API (без consumers); `apps/worker` — процесс consumers (`main.ts`,
+  `worker.module.ts`), импортирует модули из `apps/api/src`. `prisma/`, `test/`, `scripts/`,
+  `infrastructure/` — в корне.
+- Порты: API 3000 (метрики 9464), Worker — health 3002 и метрики 9465 (внутренние).
+- Команды: `pnpm install`, `pnpm db:migrate`, `pnpm dev` (API + Worker через `concurrently`,
+  нужен корневой `.env`), `pnpm build` (`pnpm -r build`), `pnpm start:api`, `pnpm start:worker`,
+  `pnpm lint`, `pnpm typecheck`, `pnpm test:*`. Артефакты: `apps/api/dist/apps/api/src/main.js`,
+  `apps/worker/dist/apps/worker/src/main.js`, CLI — `apps/api/dist/scripts/<имя>.js`.
+
+Alternatives:
+
+- Отдельные пакеты `bets`/`scoring`/`events`: дробит модульный монолит без пользы.
+- Один процесс: API и обработка событий падают и масштабируются вместе.
+
+Rationale:
+Отказ или нагрузка consumers не влияет на API; бизнес-модули остаются общими.
+
+Consequences:
+Оба процесса валидируют конфигурацию при старте (`JWT_SECRET` обязателен только API).
+Hoisted-установка нужна Prisma Client и Jest, которые ищут пакеты от корня. pnpm 10 передаёт
+`--` в скрипт буквально; `parseCliArgs` отбрасывает ведущий `--`, поэтому
+`pnpm reconcile --rebuild …` и `pnpm reconcile -- --rebuild …` равнозначны. Документация
+использует форму без `--`.
+
+## DEC-061: Separate database roles for API and Worker
+
+Status: Accepted (§31.1, §31.4)
+
+Context:
+DEC-042 давал одну роль приложения. API и Worker делают разное: API — IAM и чтение,
+Worker — scoring.
+
+Decision:
+Миграция v1.4 создаёт роли без входа `tournament_api_access` и `tournament_worker_access`;
+пользователи `tournament_api` и `tournament_worker` входят в них. Миграции применяет владелец
+схемы. У runtime-ролей нет DDL. API: `users`, `auth_sessions`, `refresh_tokens` — SELECT,
+INSERT, UPDATE; `player_scores` — SELECT, INSERT; scoring-таблицы и снимки — SELECT;
+`event_diagnostics`, `admin_audit_log` — SELECT, INSERT. Worker: `bets`, `player_scores` —
+SELECT, INSERT, UPDATE; `score_ledger`, `processed_events`, `currency_rate_snapshots`,
+`admin_audit_log` — только SELECT, INSERT; `event_diagnostics` — DELETE только для retention.
+
+Alternatives:
+
+- Одна роль (DEC-042): компрометация API давала бы запись в журнал.
+
+Rationale:
+Минимальные права каждого процесса; журнал, inbox, снимки и аудит неизменяемы в правах.
+
+Consequences:
+Новая таблица или запрос требует `GRANT` нужной роли в миграции. С хоста (`pnpm dev`)
+процессы работают под пользователем из `DATABASE_URL` `.env`. В Docker Compose пользователей
+создаёт сервис `db-users` (`infrastructure/docker/postgres/db-users.sql`) при каждом `up`,
+пароли — из `.env`; одинаковые пользователи API и Worker останавливают запуск. RabbitMQ — один
+пользователь на оба процесса (README, раздел 16).
+
+## DEC-062: Reconciliation and score projection rebuild
+
+Status: Accepted (§32)
+
+Context:
+`player_scores` — проекция `score_ledger`; нужна проверка согласованности и безопасное
+восстановление.
+
+Decision:
+`pnpm reconcile` по умолчанию — dry-run: сравнивает сумму `CREDIT − DEBIT` журнала с
+`player_scores.total_score` (игроки без записей — 0) и ставки `SETTLED`/`ROLLED_BACK` с
+ожидаемыми записями журнала; печатает JSON-отчёт и ничего не меняет, код выхода 2 — найдены
+расхождения. Rebuild — только с `--rebuild --confirm --reason "<текст>" --actor <кто>
+--backup <файл backup>` (необязательно `--player <uuid>`, можно несколько): advisory lock и
+блокировка `player_scores` от параллельных начислений, пересчёт агрегата из журнала в одной
+транзакции, запись в `admin_audit_log`, повторная сверка. Журнал не меняется и не удаляется.
+В Docker Compose rebuild запускается в контейнере `worker`: у роли Worker есть `UPDATE`
+`player_scores`, у роли API — нет (DEC-061).
+
+Alternatives:
+
+- Автоисправление на read path: скрывает ошибки (§32.3).
+- Удалять записи журнала до совпадения сумм: уничтожает аудит.
+
+Rationale:
+Журнал — источник истины, агрегат пересоздаваем.
+
+Consequences:
+Rebuild блокирует начисления на время пересчёта; перед ним нужен backup базы (DEC-064).
+
+## DEC-063: Migration v1.4 requires empty scoring tables
+
+Status: Accepted (§33.1)
+
+Context:
+До v1.4 ставки и очки ссылались на произвольные UUID без пользователей. Внешние ключи на
+`users` для таких строк создать нельзя.
+
+Decision:
+Миграция `20261210170000_v1_4_users_rates_ordering` останавливается с ошибкой, если в `bets`,
+`player_scores`, `score_ledger` или `processed_events` есть строки. Пользователи не
+придумываются.
+
+Alternatives:
+
+- Создавать пользователей-заглушки по `player_id`: учётные записи без email и пароля.
+- Удалять старые данные в миграции: молчаливая потеря истории.
+
+Rationale:
+Данных до v1.4 — только локальные тестовые; честная ошибка лучше синтетических пользователей.
+
+Consequences:
+Локальное окружение пересоздаётся: `docker compose down -v`, затем миграции заново.
+
+## DEC-064: Backup and restore drill
+
+Status: Accepted (§33.1, §33.3)
+
+Context:
+§33.3: backup считается проверенным только после восстановления — восстановить БД отдельно,
+запустить совместимую версию приложения, выполнить health checks и reconciliation. Backup нужен
+перед destructive-миграцией (§33.1) и перед rebuild агрегата (DEC-062).
+
+Decision:
+
+- `pnpm db:backup` (`scripts/backup.sh`): `pg_dump` в формате custom в контейнере `postgres` от
+  имени владельца схемы; файл с правами 600 принимается, только если его читает
+  `pg_restore --list`.
+- `pnpm db:restore <файл> [база]` (`scripts/restore.sh`) восстанавливает только в новую базу:
+  существующую базу и `POSTGRES_DB` не трогает. Кластерные роли процессов в дамп не входят —
+  скрипт создаёт их без LOGIN, затем `pg_restore` одной транзакцией, health checks (миграции
+  применены полностью, число строк) и `reconcile` dry-run в одноразовом контейнере `worker`.
+
+Alternatives:
+
+- Восстанавливать поверх рабочей базы: ошибка в дампе или в команде уничтожает рабочие данные.
+- Архив WAL и PITR: нужны хранилище и инфраструктура вне локального окружения.
+
+Rationale:
+Проверка копии не трогает рабочую базу, а сверка тем же кодом, что в эксплуатации, показывает,
+совместима ли копия с версией приложения.
+
+Consequences:
+Расписание, retention, шифрование дампов и PITR не автоматизированы. Дамп содержит хеши паролей
+и сессии — хранится зашифрованным с ограниченным доступом. Сообщения RabbitMQ в backup не
+входят: топологию объявляет приложение при старте, конфигурация брокера — в
+`infrastructure/rabbitmq`. Команды и шаги — README, раздел 11.
