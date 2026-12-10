@@ -1,8 +1,5 @@
 import { ErrorCode } from '../../../apps/api/src/common/exceptions/error-codes';
-import {
-  InvalidEventError,
-  UnsupportedCurrencyError,
-} from '../../../apps/api/src/common/exceptions/event-processing.exceptions';
+import { InvalidEventError } from '../../../apps/api/src/common/exceptions/event-processing.exceptions';
 import type { BetEventType } from '../../../apps/api/src/modules/events/interfaces/bet-event.interface';
 import {
   contractOf,
@@ -348,11 +345,21 @@ describe('EventParser', () => {
       });
     });
 
-    it('rejects a currency outside the allowlist as UNSUPPORTED_CURRENCY', () => {
-      const { error, code, details } = failure(() => parse({ ...settled, currency: 'GBP' }));
-      expect(error).toBeInstanceOf(UnsupportedCurrencyError);
-      expect(code).toBe(ErrorCode.UNSUPPORTED_CURRENCY);
-      expect(details).toEqual({ currency: 'GBP' });
+    it('leaves a currency outside the current configuration to the rate snapshot (§28.3)', () => {
+      // Валюту могли убрать из конфигурации, пока событие ждало в retry: поддерживается ли
+      // она, решит snapshot, действовавший на settledAt, а не текущий список валют Worker.
+      expect(
+        parse({ ...settled, currency: 'GBP', stake: '50.123', winAmount: '0.12345678' }).event,
+      ).toMatchObject({ currency: 'GBP', stake: '50.123', winAmount: '0.12345678' });
+    });
+
+    it('still limits amounts of such a currency to the stored precision', () => {
+      const { error, code, details } = failure(() =>
+        parse({ ...settled, currency: 'GBP', winAmount: '0.123456789' }),
+      );
+      expect(error).toBeInstanceOf(InvalidEventError);
+      expect(code).toBe(ErrorCode.DECIMAL_SCALE_EXCEEDED);
+      expect(details).toMatchObject({ currency: 'GBP', maxScale: 8 });
     });
 
     it.each([

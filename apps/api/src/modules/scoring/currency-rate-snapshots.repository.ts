@@ -3,8 +3,10 @@ import { Injectable } from '@nestjs/common';
 import type { TransactionClient } from '../../infrastructure/database/transaction-runner.service';
 
 /**
- * Ключ pg_advisory_xact_lock регистрации snapshot: Worker-процессы, стартующие одновременно,
- * регистрируют версии по очереди (§28.2). Строка — чтобы bigint не проходил через JS number.
+ * Ключ advisory-блокировки истории курсов. Регистрация новой версии берёт её эксклюзивно
+ * (Worker-процессы, стартующие одновременно, регистрируют версии по очереди, §28.2), а расчёт
+ * ставки — разделяемо: версия не появляется, пока идёт расчёт по прежней. Строка — чтобы
+ * bigint не проходил через JS number.
  */
 const REGISTRATION_LOCK_KEY = '7310452998071263001';
 
@@ -27,6 +29,13 @@ export interface LatestSnapshot {
   candidateIsLater: boolean;
 }
 
+/** Ставки, уже рассчитанные с settled_at не раньше момента: их курс выбран по прежним версиям. */
+export interface SettledSince {
+  count: number;
+  /** Самый поздний settled_at среди них, ISO 8601 UTC; null — таких ставок нет. */
+  latestSettledAt: string | null;
+}
+
 /** Версия, действовавшая на settledAt, и курс валюты в ней (null — валюты в версии нет). */
 export interface EffectiveRateRow {
   rateConfigVersion: string;
@@ -42,10 +51,21 @@ const ISO_UTC = 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"';
  */
 @Injectable()
 export class CurrencyRateSnapshotsRepository {
-  /** Блокировка регистрации до конца транзакции. */
+  /**
+   * Эксклюзивная блокировка истории курсов до конца транзакции: ждёт завершения начатых
+   * расчётов ставок и не пускает новые, пока регистрация не закончится.
+   */
   async lockRegistration(tx: TransactionClient): Promise<void> {
     // $executeRaw: результат pg_advisory_xact_lock имеет тип void, читать его не нужно.
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(${REGISTRATION_LOCK_KEY}::bigint)`;
+  }
+
+  /**
+   * Разделяемая блокировка истории курсов до конца транзакции расчёта ставки: расчёты не
+   * мешают друг другу, но новая версия не регистрируется между выбором курса и COMMIT.
+   */
+  async lockForRateLookup(tx: TransactionClient): Promise<void> {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(${REGISTRATION_LOCK_KEY}::bigint)`;
   }
 
   /** Строки версии; пустой массив — версия не зарегистрирована. */
@@ -95,12 +115,16 @@ export class CurrencyRateSnapshotsRepository {
     }
   }
 
-  /** Сколько ставок уже рассчитано с settled_at не раньше указанного момента. */
-  async countBetsSettledSince(tx: TransactionClient, since: Date): Promise<number> {
-    const rows = await tx.$queryRaw<Array<{ count: number }>>`
-      SELECT COUNT(*)::int AS count FROM bets WHERE settled_at >= ${since.toISOString()}::timestamptz
+  /** Ставки, уже рассчитанные с settled_at не раньше указанного момента. */
+  async findSettledSince(tx: TransactionClient, since: Date): Promise<SettledSince> {
+    const rows = await tx.$queryRaw<SettledSince[]>`
+      SELECT
+        COUNT(*)::int AS count,
+        to_char(MAX(settled_at) AT TIME ZONE 'UTC', ${ISO_UTC}) AS "latestSettledAt"
+      FROM bets
+      WHERE settled_at >= ${since.toISOString()}::timestamptz
     `;
-    return rows[0]?.count ?? 0;
+    return rows[0] ?? { count: 0, latestSettledAt: null };
   }
 
   /**

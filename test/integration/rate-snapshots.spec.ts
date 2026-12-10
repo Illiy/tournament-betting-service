@@ -3,6 +3,7 @@ import type { PinoLogger } from 'nestjs-pino';
 import { Client } from 'pg';
 
 import { ErrorCode } from '../../apps/api/src/common/exceptions/error-codes';
+import { UnsupportedCurrencyError } from '../../apps/api/src/common/exceptions/event-processing.exceptions';
 import { loadAppConfig } from '../../apps/api/src/config/configuration';
 import type { PrismaService } from '../../apps/api/src/infrastructure/database/prisma.service';
 import { MetricsService } from '../../apps/api/src/infrastructure/metrics/metrics.service';
@@ -17,12 +18,15 @@ import {
   RateSnapshotConfigError,
   RateSnapshotNotFoundError,
 } from '../../apps/api/src/modules/scoring/rate-snapshot.errors';
+import { findBet, resetDatabase } from '../support/database';
+import { registerPlayersOf, settledEvent } from '../support/events';
 import {
   createIntegrationContext,
   failureOf,
   type IntegrationContext,
   withIntegrationContext,
 } from '../support/integration';
+import { createTestUser } from '../support/players';
 
 /** SQLSTATE «insufficient_privilege». */
 const INSUFFICIENT_PRIVILEGE = '42501';
@@ -121,15 +125,35 @@ describe('Currency rate snapshots', () => {
   });
 
   afterAll(async () => {
-    // Версии с другими курсами не должны достаться следующим файлам.
+    // Версии с другими курсами не должны достаться следующим файлам. Ставки тестов удаляются
+    // первыми: версию из .env.test нельзя зарегистрировать раньше уже рассчитанных ставок.
+    await resetDatabase(ctx.prisma);
     await truncateSnapshots();
     await workerWith(ctx.prisma).registerConfiguredSnapshot();
     await ctx.close();
   });
 
   beforeEach(async () => {
+    // Ставки других файлов тоже убираются: от них зависит, можно ли зарегистрировать версию.
+    await resetDatabase(ctx.prisma);
     await truncateSnapshots();
   });
+
+  /** Ставка, рассчитанная в settledAt по версии v (как её записал бы settlement). */
+  async function insertSettledBet(
+    client: Pick<PrismaService, '$executeRaw'>,
+    playerId: string,
+    settledAt: string,
+    version: string,
+  ): Promise<void> {
+    await client.$executeRaw`
+      INSERT INTO bets (bet_id, player_id, currency, stake, win_amount, exchange_rate_usd,
+                        rate_config_version, score_awarded, status, bet_version, settled_at)
+      VALUES (gen_random_uuid(), ${playerId}::uuid, 'EUR', 10, 10, 1.08, ${version}, 10.8,
+              'SETTLED'::bet_status, 1, ${settledAt}::timestamptz)`;
+  }
+
+  const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
   describe('registration at Worker start', () => {
     it('registers the configured rates as one version with one effective time', async () => {
@@ -234,6 +258,129 @@ describe('Currency rate snapshots', () => {
       },
     );
 
+    it('refuses a version that would cover bets already settled with earlier rates', async () => {
+      const v1 = await workerWith(ctx.prisma).registerConfiguredSnapshot();
+      // Ставка рассчитана настоящим settlement по v1 (EUR 1.08).
+      const event = settledEvent({
+        currency: 'EUR',
+        winAmount: '100.00',
+        settledAt: '2026-06-15T10:00:00.000Z',
+        occurredAt: '2026-06-15T10:00:00.000Z',
+      });
+      await registerPlayersOf(ctx.prisma, event);
+      await ctx.settled.handle(event);
+      expect(await findBet(ctx.prisma, event.betId)).toMatchObject({
+        rateConfigVersion: v1.rateConfigVersion,
+      });
+      const rows = await snapshotRows();
+
+      // Версия, начинающаяся до или ровно в settledAt ставки, изменила бы курс задним числом:
+      // такое же событие, обработанное после неё, получило бы 1.10 вместо 1.08.
+      for (const effectiveFrom of ['2026-06-01T00:00:00.000Z', event.settledAt]) {
+        const failure = await failureOf(
+          workerWith(ctx.prisma, {
+            ...V2,
+            CURRENCY_RATES_EFFECTIVE_FROM: effectiveFrom,
+          }).registerConfiguredSnapshot(),
+        );
+        expect(failure).toBeInstanceOf(RateSnapshotConfigError);
+        expect((failure as Error).message).toContain(
+          `CURRENCY_RATES_EFFECTIVE_FROM ${effectiveFrom} is not after bets that are already ` +
+            'settled: 1 bet(s) settled at or after it, the latest at 2026-06-15T10:00:00.000Z.',
+        );
+      }
+      expect(await snapshotRows()).toEqual(rows);
+
+      // Сразу после последней рассчитанной ставки — можно.
+      await expect(
+        workerWith(ctx.prisma, {
+          ...V2,
+          CURRENCY_RATES_EFFECTIVE_FROM: '2026-06-15T10:00:00.001Z',
+        }).registerConfiguredSnapshot(),
+      ).resolves.toMatchObject({ created: true, previousVersion: v1.rateConfigVersion });
+    });
+
+    it('waits for a settlement in progress and sees its bet before registering', async () => {
+      const v1 = await workerWith(ctx.prisma).registerConfiguredSnapshot();
+      const playerId = await createTestUser(ctx.prisma);
+      let rateRead!: () => void;
+      const read = new Promise<void>((resolve) => (rateRead = resolve));
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+
+      // Расчёт ставки: курс выбран (разделяемая блокировка взята), COMMIT ещё впереди.
+      const settlement = ctx.prisma.$transaction(
+        async (tx) => {
+          await workerWith(ctx.prisma).findRate(tx, 'EUR', new Date('2026-06-15T10:00:00.000Z'));
+          rateRead();
+          await gate;
+          await insertSettledBet(tx, playerId, '2026-06-15T10:00:00.000Z', v1.rateConfigVersion);
+        },
+        { timeout: 30_000 },
+      );
+      await read;
+
+      const registration = workerWith(ctx.prisma, V2).registerConfiguredSnapshot();
+      const outcome = registration.then(
+        () => 'registered',
+        () => 'refused',
+      );
+      // Регистрация ждёт COMMIT начатого расчёта. Транзакция расчёта закрывается и при падении
+      // проверки: иначе она держит таблицу snapshots и следующие тесты не могут её очистить.
+      let first: string;
+      try {
+        first = await Promise.race([outcome, delay(500).then(() => 'waiting')]);
+      } finally {
+        release();
+        await settlement;
+      }
+      expect(first).toBe('waiting');
+
+      // После COMMIT ставка видна: v2 (с 2026-06-01) охватила бы её задним числом.
+      await expect(registration).rejects.toThrow('is not after bets that are already settled');
+    });
+
+    it('makes a settlement wait for a registration in progress and use the new version', async () => {
+      const v1 = await workerWith(ctx.prisma).registerConfiguredSnapshot();
+      const repository = new CurrencyRateSnapshotsRepository();
+      let locked!: () => void;
+      const lockTaken = new Promise<void>((resolve) => (locked = resolve));
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+
+      // Регистрация v2: эксклюзивная блокировка взята, строки версии ещё не вставлены.
+      const registration = ctx.prisma.$transaction(
+        async (tx) => {
+          await repository.lockRegistration(tx);
+          locked();
+          await gate;
+          await repository.insertVersion(tx, 'f'.repeat(64), new Date('2026-06-01T00:00:00.000Z'), [
+            { currency: 'USD', rateToUsd: '1' },
+            { currency: 'EUR', rateToUsd: '1.1' },
+          ]);
+        },
+        { timeout: 30_000 },
+      );
+      await lockTaken;
+
+      const lookup = ctx.prisma.$transaction((tx) =>
+        workerWith(ctx.prisma).findRate(tx, 'EUR', new Date('2026-06-15T10:00:00.000Z')),
+      );
+      const outcome = lookup.then((rate) => rate.rateConfigVersion);
+      // Расчёт ждёт, а не выбирает курс прежней версии. Регистрация завершается и при падении
+      // проверки, чтобы не держать блокировку до конца прогона.
+      let first: string;
+      try {
+        first = await Promise.race([outcome, delay(500).then(() => 'waiting')]);
+      } finally {
+        release();
+        await registration;
+      }
+      expect(first).toBe('waiting');
+      await expect(outcome).resolves.toBe('f'.repeat(64));
+      expect(v1.rateConfigVersion).not.toBe('f'.repeat(64));
+    });
+
     it('lets a Worker with an already registered older version start', async () => {
       const v1 = await workerWith(ctx.prisma).registerConfiguredSnapshot();
       await workerWith(ctx.prisma, V2).registerConfiguredSnapshot();
@@ -325,21 +472,34 @@ describe('Currency rate snapshots', () => {
       });
     });
 
-    it('fails with RATE_SNAPSHOT_NOT_FOUND when the effective version has no such currency', async () => {
+    it('fails with UNSUPPORTED_CURRENCY when the effective version has no such currency', async () => {
       // THB есть в v1, но не в v2: курс старой версии не подставляется.
-      await expect(
+      const failure = await failureOf(
         rateAt(workerWith(ctx.prisma), 'THB', '2026-06-01T00:00:00.000Z'),
-      ).rejects.toMatchObject({
-        code: ErrorCode.RATE_SNAPSHOT_NOT_FOUND,
+      );
+      expect(failure).toBeInstanceOf(UnsupportedCurrencyError);
+      expect(failure).toMatchObject({
+        code: ErrorCode.UNSUPPORTED_CURRENCY,
         category: 'permanent',
-        details: { currency: 'THB', rateConfigVersion: v2 },
+        details: {
+          currency: 'THB',
+          settledAt: '2026-06-01T00:00:00.000Z',
+          rateConfigVersion: v2,
+        },
       });
       await expect(
         rateAt(workerWith(ctx.prisma), 'GBP', '2026-05-01T00:00:00.000Z'),
       ).rejects.toMatchObject({
-        code: ErrorCode.RATE_SNAPSHOT_NOT_FOUND,
+        code: ErrorCode.UNSUPPORTED_CURRENCY,
         details: { currency: 'GBP', rateConfigVersion: v1 },
       });
+    });
+
+    it('settles a currency removed from the configuration by the version in force at settledAt', async () => {
+      // Worker уже с v2, где THB нет; событие с settledAt до v2 считается по курсу THB из v1.
+      await expect(
+        rateAt(workerWith(ctx.prisma, V2), 'THB', '2026-05-31T23:59:59.999Z'),
+      ).resolves.toEqual({ rate: '0.031', version: v1 });
     });
 
     it('keeps the selected rate exact after the round trip through NUMERIC(20,10)', async () => {

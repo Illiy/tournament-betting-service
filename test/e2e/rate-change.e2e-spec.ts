@@ -1,3 +1,5 @@
+import { ErrorCode } from '../../apps/api/src/common/exceptions/error-codes';
+import { HEADERS } from '../../apps/api/src/infrastructure/rabbitmq/rabbitmq.constants';
 import { BrokerProbe } from '../support/broker';
 import { findBet, ledgerEntries, resetDatabase } from '../support/database';
 import { createE2eApp, type E2eApp } from '../support/e2e';
@@ -36,6 +38,8 @@ describe('Rate change after settlement', () => {
     const playerId = await createTestUser(e2e.prisma);
     const freshPlayerId = await createTestUser(e2e.prisma);
     const latePlayerId = await createTestUser(e2e.prisma);
+    const lateThbPlayerId = await createTestUser(e2e.prisma);
+    const freshThbPlayerId = await createTestUser(e2e.prisma);
 
     // Версия 1 (.env.test): EUR = 1.08 USD.
     const settled = await e2e.producer.publishSettled({
@@ -47,12 +51,12 @@ describe('Rate change after settlement', () => {
     await e2e.waitForScore(playerId, '108.000000');
     const v1 = await findBet(e2e.prisma, settled.betId);
 
-    // Версия 2: EUR = 2 USD начиная с момента после первой ставки.
+    // Версия 2: EUR = 2 USD, THB больше не принимается — начиная с момента после первой ставки.
     const switchAt = new Date(Date.now() + 1);
     await e2e.restartWorker({
       env: {
-        CURRENCY_RATES_USD: 'USD:1,EUR:2,THB:0.031,BTC:95000',
-        CURRENCY_SCALES: 'USD:2,EUR:2,THB:2,BTC:8',
+        CURRENCY_RATES_USD: 'USD:1,EUR:2,BTC:95000',
+        CURRENCY_SCALES: 'USD:2,EUR:2,BTC:8',
         CURRENCY_RATES_EFFECTIVE_FROM: switchAt.toISOString(),
       },
     });
@@ -83,6 +87,34 @@ describe('Rate change after settlement', () => {
       exchangeRateUsd: '1.0800000000',
       rateConfigVersion: v1?.rateConfigVersion,
     });
+
+    // Валюту убрали из конфигурации, а событие с settledAt до смены пришло позже: Worker с
+    // версией 2 считает его по курсу THB версии 1, а не отклоняет по своему списку валют.
+    const lateThb = await e2e.producer.publishSettled({
+      playerId: lateThbPlayerId,
+      currency: 'THB',
+      stake: '1000.00',
+      winAmount: '1000.00',
+      settledAt: new Date(switchAt.getTime() - 1000).toISOString(),
+    });
+    await e2e.waitForScore(lateThbPlayerId, '31.000000');
+    await expect(findBet(e2e.prisma, lateThb.betId)).resolves.toMatchObject({
+      exchangeRateUsd: '0.0310000000',
+      rateConfigVersion: v1?.rateConfigVersion,
+    });
+
+    // THB с settledAt после смены: в версии 2 курса нет — DLQ без fallback.
+    const freshThb = await e2e.producer.publishSettled({
+      playerId: freshThbPlayerId,
+      currency: 'THB',
+      stake: '1000.00',
+      winAmount: '1000.00',
+      settledAt: new Date(switchAt.getTime() + 1000).toISOString(),
+    });
+    const [rejected] = await broker.takeDeadLetters(1);
+    expect(rejected?.messageId).toBe(freshThb.eventId);
+    expect(rejected?.headers[HEADERS.errorCode]).toBe(ErrorCode.UNSUPPORTED_CURRENCY);
+    expect(await findBet(e2e.prisma, freshThb.betId)).toBeNull();
 
     // Rollback ставки версии 1 списывает начисленные 108, а не 100 × 2.
     await e2e.producer.publishRollback({ betId: settled.betId, playerId });

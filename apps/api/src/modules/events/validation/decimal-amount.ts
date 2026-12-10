@@ -10,6 +10,12 @@ export const DECIMAL_STRING_PATTERN = /^-?(0|[1-9]\d*)(\.\d+)?$/;
 /** Суммы ставки хранятся в NUMERIC(20,8): не больше 12 цифр целой части (§25.3). */
 export const AMOUNT_MAX_INTEGER_DIGITS = 12;
 
+/**
+ * И не больше 8 дробных знаков: больше NUMERIC(20,8) округлил бы молча. Предел для валюты без
+ * своего правила scale в текущей конфигурации (CURRENCY_SCALES тоже не допускает больше 8).
+ */
+export const AMOUNT_MAX_SCALE = 8;
+
 export function isDecimalString(value: unknown): value is string {
   return typeof value === 'string' && DECIMAL_STRING_PATTERN.test(value);
 }

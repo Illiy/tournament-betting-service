@@ -2,7 +2,9 @@ import { ErrorCode } from '../../common/exceptions/error-codes';
 import { EventProcessingError } from '../../common/exceptions/event-processing.exceptions';
 
 /**
- * На момент settledAt нет snapshot курсов или в нём нет валюты ставки (§28.3).
+ * На момент settledAt не действует ни одна версия snapshot курсов (§28.3): settledAt раньше
+ * первой зарегистрированной версии. Если версия есть, но в ней нет валюты ставки, —
+ * UnsupportedCurrencyError.
  *
  * Курс не подбирается из другой версии и не берётся из конфигурации Worker: settlement
  * без исторического курса не рассчитывается. Ошибка постоянная — повтор дал бы тот же
@@ -15,15 +17,15 @@ export class RateSnapshotNotFoundError extends EventProcessingError {
   constructor(
     readonly currency: string,
     readonly settledAt: Date,
-    /** Версия, действовавшая на settledAt, если она есть (тогда в ней нет валюты). */
-    readonly rateConfigVersion: string | null,
   ) {
     super(
       ErrorCode.RATE_SNAPSHOT_NOT_FOUND,
-      rateConfigVersion === null
-        ? 'No currency rate snapshot is effective at settledAt'
-        : `Currency rate snapshot effective at settledAt has no rate for "${currency}"`,
-      { currency, settledAt: settledAt.toISOString(), rateConfigVersion },
+      'No currency rate snapshot is effective at settledAt',
+      {
+        currency,
+        settledAt: settledAt.toISOString(),
+        rateConfigVersion: null,
+      },
     );
   }
 }

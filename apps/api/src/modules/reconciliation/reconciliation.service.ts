@@ -34,6 +34,26 @@ export interface BetLedgerIssue {
   debitAmount: string | null;
 }
 
+/**
+ * Рассчитанная ставка, курс которой не совпадает со snapshot, действовавшим на её settled_at
+ * (§28.3): версия курсов зарегистрирована задним числом после расчёта или данные правили в
+ * обход приложения. Rebuild это не исправляет: очки ставки — бизнес-данные, нужен разбор и
+ * корректирующее событие.
+ */
+export interface BetRateIssue {
+  betId: string;
+  playerId: string;
+  currency: string;
+  /** ISO 8601 UTC. */
+  settledAt: string;
+  /** Версия и курс, по которым ставка рассчитана. */
+  rateConfigVersion: string | null;
+  exchangeRateUsd: string | null;
+  /** Версия, действовавшая на settled_at, и курс валюты в ней; null — версии или валюты нет. */
+  expectedRateConfigVersion: string | null;
+  expectedRateUsd: string | null;
+}
+
 export interface ReconciliationReport {
   checkedAt: string;
   /** Проверено строк player_scores и игроков, встречающихся в журнале. */
@@ -45,6 +65,7 @@ export interface ReconciliationReport {
   /** Строки player_scores у пользователей, которые не PLAYER (ADMIN не участвует в рейтинге). */
   scoreRowsOfNonPlayers: string[];
   betIssues: BetLedgerIssue[];
+  rateIssues: BetRateIssue[];
   consistent: boolean;
 }
 
@@ -66,6 +87,9 @@ export interface RebuildResult {
 
 /** Сколько строк каждого вида печатать в отчёте. */
 const REPORT_LIMIT = 1000;
+
+// Время в отчёте — строкой в UTC: не зависит от часового пояса сессии.
+const ISO_UTC = 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"';
 
 interface CountRow {
   players: bigint;
@@ -253,6 +277,34 @@ export class ReconciliationService {
       ORDER BY b.bet_id
       LIMIT ${REPORT_LIMIT}`;
 
+    // Версия, действовавшая на settled_at, выбирается так же, как при расчёте
+    // (CurrencyRateSnapshotsRepository.findEffectiveRate): последняя по effective_from.
+    const rateIssues = await tx.$queryRaw<BetRateIssue[]>`
+      SELECT b.bet_id::text AS "betId",
+             b.player_id::text AS "playerId",
+             b.currency,
+             to_char(b.settled_at AT TIME ZONE 'UTC', ${ISO_UTC}) AS "settledAt",
+             b.rate_config_version AS "rateConfigVersion",
+             b.exchange_rate_usd::text AS "exchangeRateUsd",
+             effective.rate_config_version AS "expectedRateConfigVersion",
+             rate.rate_to_usd::text AS "expectedRateUsd"
+      FROM bets b
+      LEFT JOIN LATERAL (
+        SELECT s.rate_config_version
+        FROM currency_rate_snapshots s
+        WHERE s.currency = 'USD' AND s.effective_from <= b.settled_at
+        ORDER BY s.effective_from DESC, s.rate_config_version DESC
+        LIMIT 1
+      ) AS effective ON TRUE
+      LEFT JOIN currency_rate_snapshots rate
+        ON rate.rate_config_version = effective.rate_config_version
+       AND rate.currency = b.currency
+      WHERE b.status IN ('SETTLED', 'ROLLED_BACK')
+        AND (effective.rate_config_version IS DISTINCT FROM b.rate_config_version
+             OR rate.rate_to_usd IS DISTINCT FROM b.exchange_rate_usd)
+      ORDER BY b.bet_id
+      LIMIT ${REPORT_LIMIT}`;
+
     const [counts] = await tx.$queryRaw<CountRow[]>`
       SELECT
         (SELECT COUNT(*) FROM (
@@ -269,11 +321,13 @@ export class ReconciliationService {
       playersWithoutScoreRow,
       scoreRowsOfNonPlayers,
       betIssues,
+      rateIssues,
       consistent:
         scoreMismatches.length === 0 &&
         playersWithoutScoreRow.length === 0 &&
         scoreRowsOfNonPlayers.length === 0 &&
-        betIssues.length === 0,
+        betIssues.length === 0 &&
+        rateIssues.length === 0,
     };
   }
 }

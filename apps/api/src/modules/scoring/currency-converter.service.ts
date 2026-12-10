@@ -4,12 +4,12 @@ import type { ConfigType } from '@nestjs/config';
 import { appConfig } from '../../config/configuration';
 
 /**
- * Валюты текущей конфигурации (§7.2, §25.5) — для проверки события до транзакции:
- * неизвестная валюта не трактуется как USD и не получает курс по умолчанию.
+ * Валюты текущей конфигурации процесса (§7.2, §25.5).
  *
- * Курсы отсюда не берутся: курс ставки выбирается по settledAt из неизменяемых snapshots
- * в БД (CurrencyRateSnapshotService.findRate, §28.3), а не из конфигурации Worker в момент
- * обработки.
+ * Ни курс ставки, ни поддержка валюты события отсюда не берутся: и то и другое решает
+ * snapshot курсов, действовавший на settledAt (CurrencyRateSnapshotService.findRate, §28.3).
+ * Иначе событие, отложенное до смены конфигурации, отклонялось бы по текущему списку валют
+ * Worker, хотя курс на его settledAt есть (DEC-070).
  */
 @Injectable()
 export class CurrencyConverterService {

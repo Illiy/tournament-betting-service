@@ -8,6 +8,7 @@ import {
   BusinessConflictError,
   EventIdConflictError,
   PlayerNotFoundError,
+  UnsupportedCurrencyError,
 } from '../../../apps/api/src/common/exceptions/event-processing.exceptions';
 import { Prisma } from '../../../apps/api/src/infrastructure/database/generated/prisma/client';
 import { LoggerModule } from '../../../apps/api/src/infrastructure/logger/logger.module';
@@ -538,11 +539,6 @@ describe('BetEventsConsumer', () => {
         ErrorCode.DECIMAL_SCALE_EXCEEDED,
       ],
       [
-        'an unknown currency',
-        { raw: JSON.stringify({ ...settled, currency: 'GBP' }) },
-        ErrorCode.UNSUPPORTED_CURRENCY,
-      ],
-      [
         'a negative net win',
         { raw: JSON.stringify({ ...settled, winAmount: '-5' }) },
         ErrorCode.VALIDATION_FAILED,
@@ -622,8 +618,18 @@ describe('BetEventsConsumer', () => {
       ],
       [
         'no currency rate snapshot at settledAt',
-        () => new RateSnapshotNotFoundError('EUR', new Date(settled.settledAt), null),
+        () => new RateSnapshotNotFoundError('EUR', new Date(settled.settledAt)),
         ErrorCode.RATE_SNAPSHOT_NOT_FOUND,
+        'PERMANENT',
+      ],
+      [
+        'a currency without a rate in the snapshot effective at settledAt',
+        () =>
+          new UnsupportedCurrencyError('GBP', {
+            settledAt: settled.settledAt,
+            rateConfigVersion: 'c'.repeat(64),
+          }),
+        ErrorCode.UNSUPPORTED_CURRENCY,
         'PERMANENT',
       ],
       [
@@ -677,7 +683,7 @@ describe('BetEventsConsumer', () => {
     it('rejects the original to the queue DLX if the DLQ copy is not confirmed', async () => {
       rabbitmq.publishDeadLetter.mockRejectedValue(new Error('channel closed'));
 
-      const controls = await deliver(message({ ...settled, currency: 'GBP' }));
+      const controls = await deliver(message({ ...settled, winAmount: '-5' }));
 
       expectOnly(controls, 'reject');
       expect(

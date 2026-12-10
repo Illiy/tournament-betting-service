@@ -3,10 +3,7 @@ import { validateSync, type ValidationError } from 'class-validator';
 
 import { isAnyUuid } from '../../../common/decorators/validation.decorators';
 import { ErrorCode } from '../../../common/exceptions/error-codes';
-import {
-  InvalidEventError,
-  UnsupportedCurrencyError,
-} from '../../../common/exceptions/event-processing.exceptions';
+import { InvalidEventError } from '../../../common/exceptions/event-processing.exceptions';
 import { BetRollbackEventDto } from '../dto/bet-rollback-event.dto';
 import { BetSettledEventDto } from '../dto/bet-settled-event.dto';
 import { eventTimeViolations } from '../event-time';
@@ -18,7 +15,7 @@ import {
   MAX_INT32,
   SUPPORTED_SCHEMA_VERSIONS,
 } from '../interfaces/bet-event.interface';
-import { decimalScale } from './decimal-amount';
+import { AMOUNT_MAX_SCALE, decimalScale } from './decimal-amount';
 
 /**
  * Формат события (§5.1, §27.1): расширенный — с eventId, eventType, schemaVersion, betVersion
@@ -85,14 +82,17 @@ export function positiveInt32(value: unknown): number | undefined {
 
 /**
  * Разбор и проверка события независимо от Producer (§26.1–26.3): формат, версия схемы, тип,
- * структура, время, валюта из allowlist и scale сумм по правилам валюты.
+ * структура, время и scale сумм по правилам валюты.
  *
- * Ошибки — постоянные (InvalidEventError, UnsupportedCurrencyError): такие сообщения не
- * повторяются, а уходят в DLQ (§29.3).
+ * Поддерживается ли валюта, здесь не решается: это делает snapshot курсов, действовавший на
+ * settledAt, в транзакции settlement (§28.3). Иначе событие, отложенное до смены
+ * конфигурации, отклонялось бы по текущему списку валют Worker, хотя курс на его settledAt есть.
+ *
+ * Ошибки — постоянные (InvalidEventError): такие сообщения не повторяются, а уходят в DLQ (§29.3).
  */
 export class EventParser {
   /**
-   * @param currencyScales допустимое число дробных знаков суммы по валюте; ключи — allowlist валют.
+   * @param currencyScales допустимое число дробных знаков суммы по валютам текущей конфигурации.
    */
   constructor(private readonly currencyScales: ReadonlyMap<string, number>) {}
 
@@ -136,12 +136,14 @@ export class EventParser {
     return { event, contract };
   }
 
-  /** Валюта из allowlist и scale сумм по её правилам (§25.5, §26.3): без молчаливого округления. */
+  /**
+   * Scale сумм по правилам валюты (§25.5, §26.3): без молчаливого округления. Валюты нет в
+   * текущей конфигурации (её убрали, а событие отложено) — правила её scale тоже нет: суммы
+   * ограничиваются точностью хранения NUMERIC(20,8), а поддержку валюты проверит snapshot
+   * на settledAt.
+   */
   private assertAmountsFitCurrency(currency: string, amounts: Record<string, string>): void {
-    const maxScale = this.currencyScales.get(currency);
-    if (maxScale === undefined) {
-      throw new UnsupportedCurrencyError(currency);
-    }
+    const maxScale = this.currencyScales.get(currency) ?? AMOUNT_MAX_SCALE;
     const exceeded = Object.entries(amounts).filter(([, value]) => decimalScale(value) > maxScale);
     if (exceeded.length > 0) {
       throw new InvalidEventError(

@@ -43,12 +43,25 @@ export class InvalidEventError extends EventProcessingError {
   }
 }
 
-/** Валюта отсутствует в allowlist (§5.3, §26.2). */
+/**
+ * Валюты нет в snapshot курсов, действовавшем на settledAt ставки (§5.3, §26.2, §28.3).
+ * Решается в транзакции settlement по истории версий, а не по текущей конфигурации Worker.
+ */
 export class UnsupportedCurrencyError extends EventProcessingError {
   readonly category = 'permanent' as const;
 
-  constructor(readonly currency: string) {
-    super(ErrorCode.UNSUPPORTED_CURRENCY, `Currency "${currency}" is not supported`, { currency });
+  constructor(
+    readonly currency: string,
+    /** settledAt и версия snapshot, в которой нет валюты. */
+    context: { settledAt?: string; rateConfigVersion?: string } = {},
+  ) {
+    super(
+      ErrorCode.UNSUPPORTED_CURRENCY,
+      context.rateConfigVersion === undefined
+        ? `Currency "${currency}" is not supported`
+        : `Currency "${currency}" has no rate in the snapshot effective at settledAt`,
+      { currency, ...context },
+    );
   }
 }
 

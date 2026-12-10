@@ -284,14 +284,19 @@ describe('Event flow through RabbitMQ to the Leaderboard API', () => {
 
   describe('invalid events', () => {
     it('rejects an unknown currency to the DLQ', async () => {
+      // Игрок зарегистрирован: иначе событие отклонилось бы раньше, как PLAYER_NOT_FOUND.
+      // Валюту отклоняет snapshot курсов на settledAt — в нём нет GBP (§28.3).
       const event = settledEvent({ currency: 'GBP' });
+      await registerPlayersOf(e2e.prisma, event);
       await e2e.producer.publish(event);
 
       const [letter] = await broker.takeDeadLetters(1);
 
       expect(letter?.messageId).toBe(event.eventId);
+      expect(letter?.headers['x-error-code']).toBe(ErrorCode.UNSUPPORTED_CURRENCY);
       expect(await findBet(e2e.prisma, event.betId)).toBeNull();
-      expect(await e2e.scoreOf(event.playerId)).toBeNull();
+      // Зарегистрированный игрок в рейтинге с нулём (DEC-045): счёт не изменился.
+      expect(await e2e.scoreOf(event.playerId)).toBe('0.000000');
     });
 
     it.each([

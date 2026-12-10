@@ -3,10 +3,15 @@ import { randomUUID } from 'node:crypto';
 import { ConfigModule } from '@nestjs/config';
 import { Test, type TestingModule } from '@nestjs/testing';
 
-import { configModuleOptions } from '../../apps/api/src/config/configuration';
+import type { PinoLogger } from 'nestjs-pino';
+
+import { configModuleOptions, loadAppConfig } from '../../apps/api/src/config/configuration';
 import { PrismaService } from '../../apps/api/src/infrastructure/database/prisma.service';
 import { LoggerModule } from '../../apps/api/src/infrastructure/logger/logger.module';
+import { MetricsService } from '../../apps/api/src/infrastructure/metrics/metrics.service';
 import { ReconciliationService } from '../../apps/api/src/modules/reconciliation/reconciliation.service';
+import { CurrencyRateSnapshotService } from '../../apps/api/src/modules/scoring/currency-rate-snapshot.service';
+import { CurrencyRateSnapshotsRepository } from '../../apps/api/src/modules/scoring/currency-rate-snapshots.repository';
 import { resetDatabase } from '../support/database';
 import { createTestUser } from '../support/players';
 
@@ -18,6 +23,8 @@ describe('Reconciliation (§32)', () => {
   let moduleRef: TestingModule;
   let prisma: PrismaService;
   let service: ReconciliationService;
+  /** Версия курсов .env.test: действует на NOW(), USD в ней — 1. */
+  let rateVersion: string;
 
   beforeAll(async () => {
     moduleRef = await Test.createTestingModule({
@@ -26,6 +33,16 @@ describe('Reconciliation (§32)', () => {
     }).compile();
     prisma = moduleRef.get(PrismaService);
     service = moduleRef.get(ReconciliationService);
+    // Версия курсов из .env.test, как после старта Worker: ставки тестов ссылаются на неё.
+    await resetDatabase(prisma);
+    const rates = new CurrencyRateSnapshotService(
+      new CurrencyRateSnapshotsRepository(),
+      prisma,
+      new MetricsService(),
+      loadAppConfig(process.env, 'worker'),
+      { info: jest.fn(), warn: jest.fn() } as unknown as PinoLogger,
+    );
+    rateVersion = (await rates.registerConfiguredSnapshot()).rateConfigVersion;
   });
 
   afterAll(async () => {
@@ -52,7 +69,7 @@ describe('Reconciliation (§32)', () => {
     await prisma.$executeRaw`
       INSERT INTO bets (bet_id, player_id, currency, stake, win_amount, exchange_rate_usd,
                         rate_config_version, score_awarded, status, bet_version, settled_at)
-      VALUES (${betId}::uuid, ${playerId}::uuid, 'USD', 10, ${score}::numeric, 1, 'test-version',
+      VALUES (${betId}::uuid, ${playerId}::uuid, 'USD', 10, ${score}::numeric, 1, ${rateVersion},
               ${score}::numeric, ${status}::bet_status, ${status === 'SETTLED' ? 1 : 2}, NOW())`;
     const entries: Array<['CREDIT' | 'DEBIT', string, number]> = [];
     if (ledger.credit) entries.push(['CREDIT', 'bet.settled', 1]);
@@ -88,6 +105,7 @@ describe('Reconciliation (§32)', () => {
     expect(report.scoreMismatches).toEqual([]);
     expect(report.playersWithoutScoreRow).toEqual([]);
     expect(report.betIssues).toEqual([]);
+    expect(report.rateIssues).toEqual([]);
     expect(report.playersChecked).toBe(3);
     expect(fresh).toBeDefined();
   });
@@ -170,6 +188,43 @@ describe('Reconciliation (§32)', () => {
         [missingDebit, 'MISSING_DEBIT'],
       ].sort(),
     );
+    expect(report.consistent).toBe(false);
+  });
+
+  it('reports bets whose rate is not the one of the snapshot in force at their settled_at', async () => {
+    const player = await createTestUser(prisma);
+    const consistent = await bet(player, 'SETTLED', '10.000000');
+    const wrongVersion = await bet(player, 'SETTLED', '10.000000');
+    const wrongRate = await bet(player, 'ROLLED_BACK', '10.000000');
+    // Как после версии курсов, зарегистрированной задним числом, или правки в обход приложения.
+    await prisma.$executeRaw`
+      UPDATE bets SET rate_config_version = 'stale-version' WHERE bet_id = ${wrongVersion}::uuid`;
+    await prisma.$executeRaw`
+      UPDATE bets SET exchange_rate_usd = 1.5 WHERE bet_id = ${wrongRate}::uuid`;
+
+    const report = await service.check();
+
+    expect(report.rateIssues).toHaveLength(2);
+    expect(report.rateIssues).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          betId: wrongVersion,
+          rateConfigVersion: 'stale-version',
+          exchangeRateUsd: '1.0000000000',
+          expectedRateConfigVersion: rateVersion,
+          expectedRateUsd: '1.0000000000',
+        }),
+        expect.objectContaining({
+          betId: wrongRate,
+          rateConfigVersion: rateVersion,
+          exchangeRateUsd: '1.5000000000',
+          expectedRateConfigVersion: rateVersion,
+          expectedRateUsd: '1.0000000000',
+        }),
+      ]),
+    );
+    expect(report.rateIssues.map((issue) => issue.betId)).not.toContain(consistent);
+    expect(report.betIssues).toEqual([]);
     expect(report.consistent).toBe(false);
   });
 

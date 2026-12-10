@@ -4,6 +4,7 @@ import { Gauge } from '@prometheus-io/client';
 import Decimal from 'decimal.js';
 import { InjectPinoLogger, PinoLogger } from 'nestjs-pino';
 
+import { UnsupportedCurrencyError } from '../../common/exceptions/event-processing.exceptions';
 import { appConfig } from '../../config/configuration';
 import type { CurrencyRates } from '../../config/currency-rates.config';
 import { backoffWithJitter, sleep } from '../../common/utils/sleep.util';
@@ -69,6 +70,11 @@ const UNIQUE_VIOLATION = '23505';
  * При settlement курс выбирается по settledAt из истории версий в БД, а не из конфигурации
  * процесса: результат не зависит от того, когда Worker обработал событие (§28.3).
  *
+ * Курс не меняется задним числом: новая версия не регистрируется, если уже есть ставки,
+ * рассчитанные с settled_at не раньше её effective_from, — иначе две ставки с одним settledAt
+ * получили бы разные курсы в зависимости от момента обработки. Регистрация и расчёт ставки
+ * выстроены advisory-блокировкой: версия не появляется между выбором курса и COMMIT расчёта.
+ *
  * ScoringModule подключают только Worker и тесты: у роли API нет INSERT в таблицу snapshots.
  */
 @Injectable()
@@ -99,15 +105,20 @@ export class CurrencyRateSnapshotService implements OnModuleInit {
    * Регистрирует набор курсов конфигурации (§7.2, §28.2):
    * - версия уже есть — проверяет, что её строки совпадают с конфигурацией, и ничего не пишет;
    * - версии нет — создаёт её одной транзакцией, если effectiveFrom строго позже последней
-   *   зарегистрированной версии, иначе отказывает в старте (RateSnapshotConfigError).
+   *   зарегистрированной версии и позже settled_at всех уже рассчитанных ставок, иначе
+   *   отказывает в старте (RateSnapshotConfigError).
    *
    * Одновременный старт нескольких Worker: pg_advisory_xact_lock выстраивает регистрации
    * в очередь, уникальный индекс (rate_config_version, currency) не даёт задвоить версию.
+   * Та же блокировка ждёт начатые расчёты ставок (они берут её разделяемо в findRate), поэтому
+   * проверка рассчитанных ставок видит все, что успели записать до новой версии.
    */
   async registerConfiguredSnapshot(): Promise<SnapshotRegistration> {
     const registration = await this.withRetry(() =>
       this.prisma.$transaction((tx) => this.register(tx), {
-        // READ COMMITTED: после ожидания блокировки запросы видят версию, созданную другим Worker.
+        // READ COMMITTED: после ожидания блокировки запросы видят версию, созданную другим
+        // Worker, и ставки расчётов, которых ждала блокировка (в REPEATABLE READ снимок данных
+        // был бы взят до ожидания).
         isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
         maxWait: REGISTRATION_MAX_WAIT_MS,
         timeout: REGISTRATION_TIMEOUT_MS,
@@ -133,20 +144,29 @@ export class CurrencyRateSnapshotService implements OnModuleInit {
 
   /**
    * Курс валюты по snapshot, действовавшему на settledAt (§28.3): версия — последняя с
-   * effective_from <= settledAt, курс — строка этой версии. Fallback нет: нет версии или
-   * валюты в ней — RateSnapshotNotFoundError (permanent). Выполняется в транзакции
-   * settlement, чтобы курс и запись ставки опирались на одно состояние базы.
+   * effective_from <= settledAt, курс — строка этой версии. Fallback нет: нет версии —
+   * RateSnapshotNotFoundError, в версии нет валюты — UnsupportedCurrencyError (обе permanent).
+   * Поддержка валюты решается здесь, по истории, а не по текущей конфигурации Worker: событие,
+   * отложенное до смены конфигурации, получает курс версии, действовавшей на его settledAt.
+   *
+   * Выполняется в транзакции settlement, чтобы курс и запись ставки опирались на одно
+   * состояние базы. Разделяемая advisory-блокировка до COMMIT не даёт зарегистрировать новую
+   * версию между выбором курса и записью ставки.
    */
   async findRate(tx: TransactionClient, currency: string, settledAt: Date): Promise<AppliedRate> {
     if (Number.isNaN(settledAt.getTime())) {
       throw new RangeError('settledAt must be a valid date');
     }
+    await this.repository.lockForRateLookup(tx);
     const row = await this.repository.findEffectiveRate(tx, currency, settledAt);
     if (!row) {
-      throw new RateSnapshotNotFoundError(currency, settledAt, null);
+      throw new RateSnapshotNotFoundError(currency, settledAt);
     }
     if (row.rateToUsd === null) {
-      throw new RateSnapshotNotFoundError(currency, settledAt, row.rateConfigVersion);
+      throw new UnsupportedCurrencyError(currency, {
+        settledAt: settledAt.toISOString(),
+        rateConfigVersion: row.rateConfigVersion,
+      });
     }
 
     const rateToUsd = new Decimal(row.rateToUsd);
@@ -183,29 +203,26 @@ export class CurrencyRateSnapshotService implements OnModuleInit {
       );
     }
 
+    // Ставки с settled_at не раньше effectiveFrom уже рассчитаны по прежним версиям. Новая
+    // версия охватила бы их задним числом: такие же события, обработанные после неё, получили
+    // бы другой курс (§28.3). Блокировка выше дождалась начатых расчётов — их ставки видны.
+    const settledSince = await this.repository.findSettledSince(tx, effectiveFrom);
+    if (settledSince.count > 0) {
+      throw new RateSnapshotConfigError(
+        `CURRENCY_RATES_EFFECTIVE_FROM ${effectiveFrom.toISOString()} is not after bets that ` +
+          `are already settled: ${settledSince.count} bet(s) settled at or after it, the latest ` +
+          `at ${settledSince.latestSettledAt}. Rates are not changed retroactively: set ` +
+          `CURRENCY_RATES_EFFECTIVE_FROM after the latest settled bet, for example a moment in ` +
+          `the future.`,
+      );
+    }
+
     await this.repository.insertVersion(
       tx,
       version,
       effectiveFrom,
       [...rates.entries()].map(([currency, rate]) => ({ currency, rateToUsd: rate.toFixed() })),
     );
-
-    if (latest) {
-      // Ставки с settled_at после effectiveFrom уже рассчитаны по прежней версии. Их не
-      // пересчитываем (§28.3), но о расхождении с новой историей курсов нужно знать.
-      const settledSince = await this.repository.countBetsSettledSince(tx, effectiveFrom);
-      if (settledSince > 0) {
-        this.logger.warn(
-          {
-            rateConfigVersion: version,
-            rateEffectiveFrom: effectiveFrom.toISOString(),
-            previousRateConfigVersion: latest.rateConfigVersion,
-            betsSettledSince: settledSince,
-          },
-          'New currency rate snapshot takes effect before already settled bets: they keep the rates they were settled with',
-        );
-      }
-    }
 
     return {
       rateConfigVersion: version,

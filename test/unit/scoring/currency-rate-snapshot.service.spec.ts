@@ -1,6 +1,7 @@
 import type { PinoLogger } from 'nestjs-pino';
 
 import { ErrorCode } from '../../../apps/api/src/common/exceptions/error-codes';
+import { UnsupportedCurrencyError } from '../../../apps/api/src/common/exceptions/event-processing.exceptions';
 import { loadAppConfig } from '../../../apps/api/src/config/configuration';
 import type { PrismaService } from '../../../apps/api/src/infrastructure/database/prisma.service';
 import type { TransactionClient } from '../../../apps/api/src/infrastructure/database/transaction-runner.service';
@@ -12,6 +13,7 @@ import {
 import type {
   CurrencyRateSnapshotsRepository,
   LatestSnapshot,
+  SettledSince,
   SnapshotRateRow,
 } from '../../../apps/api/src/modules/scoring/currency-rate-snapshots.repository';
 import { rateConfigVersion } from '../../../apps/api/src/modules/scoring/rate-config-version';
@@ -86,7 +88,10 @@ describe('CurrencyRateSnapshotService', () => {
       findVersion: jest.fn(track<SnapshotRateRow[]>('findVersion', [])),
       findLatest: jest.fn(track<LatestSnapshot | null>('findLatest', null)),
       insertVersion: jest.fn(track('insertVersion')),
-      countBetsSettledSince: jest.fn(track('countBetsSettledSince', 0)),
+      findSettledSince: jest.fn(
+        track<SettledSince>('findSettledSince', { count: 0, latestSettledAt: null }),
+      ),
+      lockForRateLookup: jest.fn(track('lockForRateLookup')),
       findEffectiveRate: jest.fn(track('findEffectiveRate', null)),
     } as unknown as jest.Mocked<CurrencyRateSnapshotsRepository>;
     prisma = {
@@ -132,7 +137,13 @@ describe('CurrencyRateSnapshotService', () => {
       expect(prisma.$transaction.mock.calls[0]?.[1]).toMatchObject({
         isolationLevel: 'ReadCommitted',
       });
-      expect(calls).toEqual(['lock', 'findVersion', 'findLatest', 'insertVersion']);
+      expect(calls).toEqual([
+        'lock',
+        'findVersion',
+        'findLatest',
+        'findSettledSince',
+        'insertVersion',
+      ]);
       expect(repository.insertVersion).toHaveBeenCalledWith(
         tx,
         snapshots.configured.rateConfigVersion,
@@ -242,27 +253,46 @@ describe('CurrencyRateSnapshotService', () => {
         'lock',
         'findVersion',
         'findLatest',
+        'findSettledSince',
         'insertVersion',
-        'countBetsSettledSince',
       ]);
       expect(logger.warn).not.toHaveBeenCalled();
     });
 
-    it('warns when bets settled after the new effective time were settled with the old rates', async () => {
+    it('refuses a version that would take effect before bets that are already settled', async () => {
       repository.findLatest.mockResolvedValue({
         rateConfigVersion: 'b'.repeat(64),
         effectiveFrom: '2026-01-01T00:00:00.000Z',
         candidateIsLater: true,
       });
-      repository.countBetsSettledSince.mockResolvedValue(3);
+      repository.findSettledSince.mockResolvedValue({
+        count: 3,
+        latestSettledAt: '2026-06-02T08:00:00.000Z',
+      });
 
-      await service().registerConfiguredSnapshot();
+      const failure = service().registerConfiguredSnapshot();
 
-      expect(repository.countBetsSettledSince).toHaveBeenCalledWith(tx, new Date(EFFECTIVE_FROM));
-      expect(logger.warn).toHaveBeenCalledWith(
-        expect.objectContaining({ betsSettledSince: 3 }),
-        expect.stringContaining('already settled bets'),
+      await expect(failure).rejects.toBeInstanceOf(RateSnapshotConfigError);
+      await expect(failure).rejects.toThrow(
+        `CURRENCY_RATES_EFFECTIVE_FROM ${EFFECTIVE_FROM} is not after bets that are already ` +
+          'settled: 3 bet(s) settled at or after it, the latest at 2026-06-02T08:00:00.000Z.',
       );
+      expect(repository.findSettledSince).toHaveBeenCalledWith(tx, new Date(EFFECTIVE_FROM));
+      expect(repository.insertVersion).not.toHaveBeenCalled();
+      // Отказ конфигурации не повторяется: Worker не стартует с этими курсами.
+      expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+    });
+
+    it('checks settled bets even for the first version', async () => {
+      repository.findSettledSince.mockResolvedValue({
+        count: 1,
+        latestSettledAt: '2026-06-02T08:00:00.000Z',
+      });
+
+      await expect(service().registerConfiguredSnapshot()).rejects.toBeInstanceOf(
+        RateSnapshotConfigError,
+      );
+      expect(repository.insertVersion).not.toHaveBeenCalled();
     });
 
     it('logs and exposes the registered version', async () => {
@@ -385,12 +415,30 @@ describe('CurrencyRateSnapshotService', () => {
         rateToUsd: null,
       });
 
-      await expect(service().findRate(tx, 'GBP', settledAt)).rejects.toMatchObject({
-        code: ErrorCode.RATE_SNAPSHOT_NOT_FOUND,
+      const failure = service().findRate(tx, 'GBP', settledAt);
+
+      await expect(failure).rejects.toBeInstanceOf(UnsupportedCurrencyError);
+      await expect(failure).rejects.toMatchObject({
+        code: ErrorCode.UNSUPPORTED_CURRENCY,
         category: 'permanent',
-        message: 'Currency rate snapshot effective at settledAt has no rate for "GBP"',
-        details: { currency: 'GBP', rateConfigVersion: 'c'.repeat(64) },
+        message: 'Currency "GBP" has no rate in the snapshot effective at settledAt',
+        details: {
+          currency: 'GBP',
+          settledAt: '2026-07-15T12:00:00.000Z',
+          rateConfigVersion: 'c'.repeat(64),
+        },
       });
+    });
+
+    it('takes the shared rate lock before reading the snapshot', async () => {
+      repository.findEffectiveRate.mockImplementation(
+        track('findEffectiveRate', { rateConfigVersion: 'c'.repeat(64), rateToUsd: '1.08' }),
+      );
+
+      await service().findRate(tx, 'EUR', settledAt);
+
+      expect(repository.lockForRateLookup).toHaveBeenCalledWith(tx);
+      expect(calls).toEqual(['lockForRateLookup', 'findEffectiveRate']);
     });
 
     it('does not read the configured rates', async () => {

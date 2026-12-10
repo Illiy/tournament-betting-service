@@ -231,7 +231,7 @@ describe('BetsService', () => {
 
     it('propagates a missing rate snapshot as a permanent error, without writes', async () => {
       rates.findRate.mockRejectedValue(
-        new RateSnapshotNotFoundError('EUR', new Date(command.settledAt), null),
+        new RateSnapshotNotFoundError('EUR', new Date(command.settledAt)),
       );
 
       await expect(service.settle(tx, command)).rejects.toMatchObject({

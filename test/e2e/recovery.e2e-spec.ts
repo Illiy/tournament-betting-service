@@ -75,7 +75,7 @@ describe('Recovery', () => {
     it('shows an event in a dry run by default and returns it once the configuration is fixed', async () => {
       const event = settledEvent({ currency: 'GBP', winAmount: '10.00' });
 
-      // GBP нет в allowlist Worker-а: событие отклоняется в DLQ settlement сразу.
+      // В snapshot курсов на settledAt события нет GBP: settlement отклоняет его в DLQ сразу.
       await withApp({}, async (app) => {
         await resetDatabase(app.prisma);
         await registerPlayersOf(app.prisma, event);
@@ -151,8 +151,8 @@ describe('Recovery', () => {
         const invalid = settledEvent({ currency: 'GBP' });
         await registerPlayersOf(app.prisma, settled, invalid);
 
-        // Rollback неизвестной ставки исчерпывает повторы (BET_NOT_FOUND); событие с валютой
-        // вне allowlist отклоняется сразу (UNSUPPORTED_CURRENCY).
+        // Rollback неизвестной ставки исчерпывает повторы (BET_NOT_FOUND); событие с валютой,
+        // которой нет в snapshot курсов на его settledAt, отклоняется сразу (UNSUPPORTED_CURRENCY).
         await app.producer.publish(rollback);
         await app.producer.publish(invalid);
         await waitForDeadLetters(2);
