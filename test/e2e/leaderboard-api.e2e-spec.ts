@@ -116,6 +116,34 @@ describe('Leaderboard API', () => {
       expect(body.currentPlayer).toEqual({ playerId: me, rank: 1, score: '1.000000' });
     });
 
+    it('serves the original contract call (X-Player-Id only) in the explicit test mode', async () => {
+      const [leader, me] = await seed(['5.00', '1.00']);
+      const testMode = await createE2eApp({
+        apiEnv: { LEADERBOARD_PLAYER_HEADER_TEST_MODE: 'true' },
+        waitForConsumers: false,
+      });
+      try {
+        // Вызов из исходного задания (§10.1): без access token, только X-Player-Id.
+        const response = await testMode.http
+          .get('/api/v1/leaderboard')
+          .set('X-Player-Id', me as string);
+
+        expect(response.status).toBe(200);
+        expect(response.body).toEqual({
+          top: [
+            { rank: 1, playerId: leader, score: '5.000000' },
+            { rank: 2, playerId: me, score: '1.000000' },
+          ],
+          currentPlayer: { playerId: me, rank: 2, score: '1.000000' },
+        });
+        const unknown = await testMode.http.get('/api/v1/leaderboard').set('X-Player-Id', uuid());
+        expect(unknown.status).toBe(200);
+        expect(unknown.body).toMatchObject({ currentPlayer: null });
+      } finally {
+        await testMode.close();
+      }
+    });
+
     it('answers 400 VALIDATION_ERROR for a malformed X-Player-Id', async () => {
       const [me] = await seed(['1.00']);
 

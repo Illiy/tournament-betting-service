@@ -15,4 +15,6 @@ apps/user-frontend
 apps/developer-console
 test
 infrastructure
+# Кроме очистки production-зависимостей рабочего образа (стадия prod-deps).
+!infrastructure/docker/prune-runtime-modules.mjs
 *.md

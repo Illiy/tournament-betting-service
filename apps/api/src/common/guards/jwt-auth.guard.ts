@@ -1,11 +1,21 @@
-import { type CanActivate, type ExecutionContext, HttpStatus, Injectable } from '@nestjs/common';
+import {
+  type CanActivate,
+  type ExecutionContext,
+  HttpStatus,
+  Inject,
+  Injectable,
+} from '@nestjs/common';
 import { PATH_METADATA } from '@nestjs/common/constants';
+import type { ConfigType } from '@nestjs/config';
 import { Reflector } from '@nestjs/core';
 
+import { appConfig } from '../../config/configuration';
 import { AccessSessionVerifier } from '../../modules/auth/access-session.verifier';
 import { AccessTokenService, invalidAccessToken } from '../../modules/auth/access-token.service';
+import { PLAYER_HEADER_TEST_MODE_KEY } from '../decorators/player-header-test-mode.decorator';
 import { IS_PUBLIC_KEY } from '../decorators/public.decorator';
 import { ApiErrorCode, ApiException } from '../filters/api-exception';
+import { PLAYER_ID_HEADER } from '../pipes/player-id-header.pipe';
 import type { AuthenticatedRequest } from './authenticated-user';
 
 /** Контроллеры без аутентификации по пути: health-пробы оркестратора (§22.5). */
@@ -30,6 +40,10 @@ const BEARER = /^Bearer ([A-Za-z0-9\-._~+/]+=*)$/i;
  * Пользователь с проверенной ролью — в `request.user`; RolesGuard использует эту роль.
  * Исключения проверяются по метаданным контроллера, а не по URL: маршрутизация Express не
  * различает регистр, и сравнение строк пути можно обойти.
+ *
+ * Тестовый режим LEADERBOARD_PLAYER_HEADER_TEST_MODE (§10.1; в production не включается):
+ * маршрут с @PlayerHeaderTestMode() пропускается без токена, если пришёл X-Player-Id, и
+ * `request.user` не ставится. Запрос с заголовком Authorization проверяется как обычно.
  */
 @Injectable()
 export class JwtAuthGuard implements CanActivate {
@@ -37,6 +51,7 @@ export class JwtAuthGuard implements CanActivate {
     private readonly reflector: Reflector,
     private readonly accessTokens: AccessTokenService,
     private readonly sessions: AccessSessionVerifier,
+    @Inject(appConfig.KEY) private readonly config: ConfigType<typeof appConfig>,
   ) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
@@ -50,6 +65,9 @@ export class JwtAuthGuard implements CanActivate {
     const request = context.switchToHttp().getRequest<AuthenticatedRequest>();
     const header = request.headers.authorization;
     if (header === undefined || header === '') {
+      if (this.playerHeaderTestMode(context, request)) {
+        return true;
+      }
       throw new ApiException(
         HttpStatus.UNAUTHORIZED,
         ApiErrorCode.AUTHENTICATION_REQUIRED,
@@ -63,6 +81,16 @@ export class JwtAuthGuard implements CanActivate {
     const claims = this.accessTokens.verify(match[1]);
     request.user = await this.sessions.authenticate(claims);
     return true;
+  }
+
+  /** Запрос тестового режима: режим включён, маршрут помечен и X-Player-Id передан. */
+  private playerHeaderTestMode(context: ExecutionContext, request: AuthenticatedRequest): boolean {
+    return (
+      this.config.leaderboard.playerHeaderTestMode &&
+      this.reflector.get<boolean | undefined>(PLAYER_HEADER_TEST_MODE_KEY, context.getHandler()) ===
+        true &&
+      request.headers[PLAYER_ID_HEADER.toLowerCase()] !== undefined
+    );
   }
 
   private isPublic(context: ExecutionContext): boolean {

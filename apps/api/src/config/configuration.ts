@@ -87,6 +87,11 @@ export interface AppConfig {
   leaderboard: {
     /** Требовать X-Player-Id (совместимость с исходным контрактом, §10.1). */
     requirePlayerHeader: boolean;
+    /**
+     * Тестовый режим (§10.1): запрос без access token, только с X-Player-Id, смотрит рейтинг от
+     * имени этого игрока. Включается явно; при NODE_ENV=production конфигурация его не принимает.
+     */
+    playerHeaderTestMode: boolean;
   };
 }
 
@@ -162,6 +167,7 @@ export function loadAppConfig(env: NodeJS.ProcessEnv, kind: ProcessKind = 'api')
     },
     leaderboard: {
       requirePlayerHeader: validated.LEADERBOARD_REQUIRE_PLAYER_HEADER,
+      playerHeaderTestMode: validated.LEADERBOARD_PLAYER_HEADER_TEST_MODE,
     },
   };
 }

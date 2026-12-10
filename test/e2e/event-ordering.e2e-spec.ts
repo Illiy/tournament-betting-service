@@ -1,16 +1,20 @@
 import { ErrorCode } from '../../apps/api/src/common/exceptions/error-codes';
 import {
+  BET_EVENTS_EXCHANGE,
   DEAD_LETTER_QUEUES,
   HEADERS,
 } from '../../apps/api/src/infrastructure/rabbitmq/rabbitmq.constants';
 import { BetEventProducer } from '../../apps/api/src/modules/events/producers/bet-event.producer';
 import { BrokerProbe } from '../support/broker';
 import {
+  betStatusCounts,
+  countRows,
   diagnostics,
   findBet,
   inboxEntry,
   ledgerEntries,
   resetDatabase,
+  scoreLedgerMismatches,
 } from '../support/database';
 import { createE2eApp, type E2eApp } from '../support/e2e';
 import { rollbackEvent, settledEvent, uuid } from '../support/events';
@@ -129,6 +133,52 @@ describe('Ordering of bet events through RabbitMQ', () => {
       expect(retries.every((row) => row.errorCode === ErrorCode.BET_NOT_FOUND)).toBe(true);
     });
   });
+
+  // DEC-049: пачка пар settlement → rollback подряд, без ожидания обработки между ними. С prefetch
+  // больше 1 отмены из такой пачки обрабатывались одновременно со своими settlement и сначала
+  // уходили в повтор (BET_NOT_FOUND). Теперь prefetch только 1, а сообщения подписки
+  // обрабатываются строго по одному: rollback каждой ставки доставляется после COMMIT её
+  // settlement и применяется с первой попытки.
+  it('applies a burst of 300 settlement and rollback pairs without retrying a rollback', async () => {
+    const players: string[] = [];
+    for (let index = 0; index < 30; index += 1) {
+      players.push(await createTestUser(e2e.prisma));
+    }
+    const settlements = players.flatMap((playerId) =>
+      Array.from({ length: 10 }, () => settledEvent({ playerId, winAmount: '25.50' })),
+    );
+    const betIds = settlements.map((event) => event.betId);
+    const events = settlements.flatMap((settled) => [settled, rollbackEvent(settled)]);
+    const notFound = { event_type: 'bet.rollback', error_code: ErrorCode.BET_NOT_FOUND };
+    const retriesBefore = await workerMetric('bet_event_retry_total', notFound);
+
+    // Все 600 сообщений — подряд на одном канале, подтверждения брокера ждём один раз в конце.
+    await broker.publishMany(
+      events.map((event) => ({
+        exchange: BET_EVENTS_EXCHANGE,
+        routingKey: event.eventType,
+        payload: event,
+        options: { messageId: event.eventId },
+      })),
+    );
+
+    await eventually(
+      async () => {
+        expect(await betStatusCounts(e2e.prisma, betIds)).toEqual({ ROLLED_BACK: 300 });
+      },
+      { timeoutMs: 90_000, intervalMs: 250 },
+    );
+    // Повтор rollback считается до того, как его копия вернётся из retry-очереди: раз все ставки
+    // уже отменены, повторов, которые ещё не попали в счётчик, нет.
+    expect(await workerMetric('bet_event_retry_total', notFound)).toBe(retriesBefore);
+    expect(await broker.retryDepth()).toBe(0);
+    expect(await broker.deadLetterDepth()).toBe(0);
+    for (const playerId of players) {
+      expect(await e2e.scoreOf(playerId)).toBe('0.000000');
+    }
+    expect(await countRows(e2e.prisma, 'score_ledger')).toBe(600);
+    expect(await scoreLedgerMismatches(e2e.prisma)).toEqual([]);
+  }, 120_000);
 
   // (c) Строгий порядок: версия 2, опубликованная раньше версии 1, ждёт её.
   it('makes version 2 of the original format wait for version 1', async () => {

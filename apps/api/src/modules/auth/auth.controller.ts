@@ -26,6 +26,7 @@ import {
   ApiTags,
   ApiTooManyRequestsResponse,
   ApiUnauthorizedResponse,
+  ApiUnsupportedMediaTypeResponse,
 } from '@nestjs/swagger';
 import type { CookieOptions, Request, Response } from 'express';
 
@@ -33,7 +34,7 @@ import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { Public } from '../../common/decorators/public.decorator';
 import { ApiErrorResponseDto, ApiException } from '../../common/filters/api-exception';
 import type { AuthenticatedUser } from '../../common/guards/authenticated-user';
-import { CSRF_HEADER, CsrfGuard } from '../../common/guards/csrf.guard';
+import { CSRF_HEADER, CsrfGuard, TrustedOriginGuard } from '../../common/guards/csrf.guard';
 import { appConfig } from '../../config/configuration';
 import { type AuthResult, AuthService, type ClientInfo } from './auth.service';
 import { AuthResponseDto, MeResponseDto } from './dto/auth-response.dto';
@@ -65,14 +66,23 @@ export class AuthController {
   @Public()
   @Post('register')
   @RateLimit('register')
+  @UseGuards(TrustedOriginGuard)
   @ApiOperation({
     summary: 'Регистрация игрока',
     description:
       'Создаёт пользователя PLAYER и нулевую строку рейтинга в одной транзакции. Refresh token ' +
-      'приходит в HttpOnly cookie.',
+      'приходит в HttpOnly cookie. Тело — только JSON; Origin браузера — из CORS_ORIGINS.',
   })
   @ApiCreatedResponse({ type: AuthResponseDto })
   @ApiConflictResponse({ type: ApiErrorResponseDto, description: 'EMAIL_ALREADY_REGISTERED' })
+  @ApiForbiddenResponse({
+    type: ApiErrorResponseDto,
+    description: 'CSRF_REJECTED: Origin не из CORS_ORIGINS',
+  })
+  @ApiUnsupportedMediaTypeResponse({
+    type: ApiErrorResponseDto,
+    description: 'UNSUPPORTED_MEDIA_TYPE: тело не JSON (например, HTML-форма)',
+  })
   @ApiTooManyRequestsResponse({ type: ApiErrorResponseDto, description: 'RATE_LIMITED' })
   async register(
     @Body() body: RegisterDto,
@@ -86,10 +96,21 @@ export class AuthController {
   @Post('login')
   @HttpCode(HttpStatus.OK)
   @RateLimit('login')
-  @ApiOperation({ summary: 'Вход по email и паролю' })
+  @UseGuards(TrustedOriginGuard)
+  @ApiOperation({
+    summary: 'Вход по email и паролю',
+    description: 'Тело — только JSON; Origin браузера — из CORS_ORIGINS.',
+  })
   @ApiOkResponse({ type: AuthResponseDto })
   @ApiUnauthorizedResponse({ type: ApiErrorResponseDto, description: 'INVALID_CREDENTIALS' })
-  @ApiForbiddenResponse({ type: ApiErrorResponseDto, description: 'ACCOUNT_BLOCKED' })
+  @ApiForbiddenResponse({
+    type: ApiErrorResponseDto,
+    description: 'ACCOUNT_BLOCKED или CSRF_REJECTED (Origin не из CORS_ORIGINS)',
+  })
+  @ApiUnsupportedMediaTypeResponse({
+    type: ApiErrorResponseDto,
+    description: 'UNSUPPORTED_MEDIA_TYPE: тело не JSON (например, HTML-форма)',
+  })
   @ApiTooManyRequestsResponse({
     type: ApiErrorResponseDto,
     description: 'RATE_LIMITED или LOGIN_TEMPORARILY_LOCKED',

@@ -238,8 +238,30 @@ describe('loadAppConfig', () => {
     [{ RABBITMQ_RETRY_DELAYS_MS: '300,,600' }, '"RABBITMQ_RETRY_DELAYS_MS" with value'],
     [{ CORS_ORIGINS: '*' }, '"CORS_ORIGINS" with value'],
     [{ AUTH_COOKIE_SAME_SITE: 'lenient' }, '"AUTH_COOKIE_SAME_SITE" must be one of'],
+    // Тестовый режим X-Player-Id (§10.1) — не production bypass.
+    [
+      { NODE_ENV: 'production', LEADERBOARD_PLAYER_HEADER_TEST_MODE: 'true' },
+      '"LEADERBOARD_PLAYER_HEADER_TEST_MODE" must be false when NODE_ENV=production',
+    ],
   ])('rejects %j', (change, message) => {
     expect(() => loadAppConfig({ ...REQUIRED, ...change })).toThrow(message);
+  });
+
+  it('turns the X-Player-Id test mode on only explicitly and only outside production', () => {
+    expect(loadAppConfig(REQUIRED).leaderboard.playerHeaderTestMode).toBe(false);
+    for (const NODE_ENV of ['development', 'test']) {
+      expect(
+        loadAppConfig({ ...REQUIRED, NODE_ENV, LEADERBOARD_PLAYER_HEADER_TEST_MODE: 'true' })
+          .leaderboard.playerHeaderTestMode,
+      ).toBe(true);
+    }
+    expect(
+      loadAppConfig({
+        ...REQUIRED,
+        NODE_ENV: 'production',
+        LEADERBOARD_PLAYER_HEADER_TEST_MODE: 'false',
+      }).leaderboard.playerHeaderTestMode,
+    ).toBe(false);
   });
 
   it('reports every problem at once', () => {

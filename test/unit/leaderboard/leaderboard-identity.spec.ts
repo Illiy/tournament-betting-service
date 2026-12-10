@@ -48,6 +48,18 @@ describe('resolveLeaderboardViewer', () => {
     );
   });
 
+  it('takes the viewer from the header in the test mode (no user from a token)', () => {
+    expect(resolveLeaderboardViewer(undefined, OTHER, false)).toBe(OTHER);
+    expect(resolveLeaderboardViewer(undefined, OTHER, true)).toBe(OTHER);
+  });
+
+  it('answers 401 without a user and without the header', () => {
+    const error = errorOf(() => resolveLeaderboardViewer(undefined, undefined, false));
+
+    expect(error.getStatus()).toBe(401);
+    expect(error.code).toBe('AUTHENTICATION_REQUIRED');
+  });
+
   it('requires the header when LEADERBOARD_REQUIRE_PLAYER_HEADER is on', () => {
     const error = errorOf(() => resolveLeaderboardViewer(PLAYER, undefined, true));
 

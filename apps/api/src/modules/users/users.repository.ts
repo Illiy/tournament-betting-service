@@ -50,12 +50,13 @@ export class UsersRepository {
     return toProfile(row);
   }
 
-  /** Нулевая строка рейтинга игрока (§23.3.1, §30.1). */
+  /**
+   * Нулевая строка рейтинга игрока (§23.3.1, §30.1). Только player_id: total_score (0) и
+   * updated_at берутся из DEFAULT колонок — у роли API право INSERT есть лишь на player_id
+   * (§31.4, DEC-074).
+   */
   async insertInitialScore(tx: TransactionClient, playerId: string): Promise<void> {
-    await tx.$executeRaw`
-      INSERT INTO player_scores (player_id, total_score, updated_at)
-      VALUES (${playerId}::uuid, 0, NOW())
-    `;
+    await tx.$executeRaw`INSERT INTO player_scores (player_id) VALUES (${playerId}::uuid)`;
   }
 
   async findCredentialsByEmail(email: string): Promise<UserCredentials | null> {

@@ -8,6 +8,7 @@ import {
 import type { PinoLogger } from 'nestjs-pino';
 
 import { AllExceptionsFilter } from '../../../apps/api/src/common/filters/all-exceptions.filter';
+import { requireJsonBody } from '../../../apps/api/src/common/middleware/require-json-body.middleware';
 import {
   ApiErrorCode,
   ApiException,
@@ -17,7 +18,10 @@ import { Prisma } from '../../../apps/api/src/infrastructure/database/generated/
 import { MetricsService } from '../../../apps/api/src/infrastructure/metrics/metrics.service';
 import { metricValue } from '../../support/metrics';
 
-function host(request: { id?: unknown }, headersSent = false) {
+function host(
+  request: { id?: unknown; method?: string; originalUrl?: string },
+  headersSent = false,
+) {
   const response = {
     status: jest.fn(),
     json: jest.fn(),
@@ -208,7 +212,11 @@ describe('AllExceptionsFilter', () => {
   ])(
     'answers %i for a body-parser %s error without counting it',
     async (status, type, code, message) => {
-      const { argumentsHost, response } = host({ id: 'req-4' });
+      const { argumentsHost, response } = host({
+        id: 'req-4',
+        method: 'POST',
+        originalUrl: '/api/v1/auth/login',
+      });
 
       filter.catch(bodyParserError(status, type), argumentsHost);
 
@@ -221,11 +229,52 @@ describe('AllExceptionsFilter', () => {
         requestId: 'req-4',
       });
       expect(logger.error).not.toHaveBeenCalled();
+      // pino-http подключён после парсеров тела и такой запрос не видел: строка — от фильтра.
+      expect(logger.warn).toHaveBeenCalledWith(
+        {
+          req: { id: 'req-4', method: 'POST', url: '/api/v1/auth/login' },
+          res: { statusCode: status },
+          correlationId: 'req-4',
+          errorCode: code,
+        },
+        'HTTP request rejected before routing',
+      );
       expect(
         metricValue(await metrics.render(), 'app_unhandled_errors_total', { source: 'http' }),
       ).toBe(0);
     },
   );
+
+  it('answers 415 for a non-JSON body rejected by requireJsonBody (only status, no statusCode)', () => {
+    const { argumentsHost, response } = host({ id: 'req-form' });
+    const next = jest.fn();
+    requireJsonBody()(
+      {
+        headers: { 'content-type': 'application/x-www-form-urlencoded', 'content-length': '9' },
+        is: (type: string) => (type === 'application/json' ? false : null),
+      } as never,
+      {} as never,
+      next,
+    );
+
+    filter.catch(next.mock.calls[0]?.[0], argumentsHost);
+
+    expect(response.json).toHaveBeenCalledWith({
+      statusCode: 415,
+      code: 'UNSUPPORTED_MEDIA_TYPE',
+      message: 'Request body must be JSON (Content-Type: application/json)',
+      details: [],
+      requestId: 'req-form',
+    });
+  });
+
+  it('does not log ordinary API errors as rejected before routing', () => {
+    const { argumentsHost } = host({ id: 'req-api' });
+
+    filter.catch(new NotFoundException(), argumentsHost);
+
+    expect(logger.warn).not.toHaveBeenCalled();
+  });
 
   it('uses the standard reason phrase for an unknown client error type', () => {
     const { argumentsHost, response } = host({});

@@ -281,3 +281,10 @@ jobs:
         run: >-
           docker run --rm --entrypoint sh tournament-betting:ci -c
           'test -f apps/api/dist/apps/api/src/main.js && test -f apps/worker/dist/apps/worker/src/main.js'
+      # Инструменты разработки в рабочий образ не попадают (DEC-075).
+      - name: No development tools in the runtime image
+        run: >-
+          docker run --rm --entrypoint sh tournament-betting:ci -c
+          'test ! -e node_modules/prisma && test ! -e node_modules/typescript && test ! -e node_modules/.bin'
+      - name: Runtime image size
+        run: docker image ls tournament-betting:ci --format '{{.Repository}}:{{.Tag}} {{.Size}}'

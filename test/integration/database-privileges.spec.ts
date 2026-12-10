@@ -25,7 +25,9 @@ const API_PRIVILEGES: Record<string, string[]> = {
   event_diagnostics: ['INSERT', 'SELECT'],
   // Общие счётчики rate limit и блокировки входа (§23.11): пишет и очищает только API.
   login_attempts: ['DELETE', 'INSERT', 'SELECT', 'UPDATE'],
-  player_scores: ['INSERT', 'SELECT'],
+  // INSERT — только на колонку player_id (нулевая строка регистрации, DEC-074): в правах на
+  // таблицу его нет, колонки проверяет отдельный тест.
+  player_scores: ['SELECT'],
   processed_events: ['SELECT'],
   rate_limit_counters: ['DELETE', 'INSERT', 'SELECT', 'UPDATE'],
   refresh_tokens: ['INSERT', 'SELECT', 'UPDATE'],
@@ -110,6 +112,15 @@ const FORBIDDEN_FOR_API: Array<[string, string]> = [
   ['delete from the inbox', 'DELETE FROM processed_events'],
   ['change a player score', 'UPDATE player_scores SET total_score = 1000000'],
   ['delete a player score', 'DELETE FROM player_scores'],
+  // Регистрация создаёт только нулевую строку: счёт и время задаёт DEFAULT (DEC-074).
+  [
+    'insert a player score with points',
+    'INSERT INTO player_scores (player_id, total_score) VALUES (gen_random_uuid(), 1000000)',
+  ],
+  [
+    'insert a player score with its own time',
+    `INSERT INTO player_scores (player_id, updated_at) VALUES (gen_random_uuid(), NOW() - interval '1 day')`,
+  ],
   [
     'create a rate snapshot',
     `INSERT INTO currency_rate_snapshots (rate_config_version, currency, rate_to_usd, effective_from)
@@ -242,6 +253,24 @@ describe('Database roles of the API and the Worker', () => {
       await expect(tablePrivileges(owner, API_ROLE)).resolves.toEqual(API_PRIVILEGES);
     });
 
+    it('lets the API insert only player_id into player_scores (zero row, DEC-074)', async () => {
+      const columns = await owner.query<{ column: string; insert: boolean; update: boolean }>(
+        `SELECT a.attname AS column,
+                has_column_privilege($1, 'player_scores', a.attname, 'INSERT') AS insert,
+                has_column_privilege($1, 'player_scores', a.attname, 'UPDATE') AS update
+         FROM pg_attribute a
+         WHERE a.attrelid = 'player_scores'::regclass AND a.attnum > 0 AND NOT a.attisdropped
+         ORDER BY a.attname`,
+        [API_ROLE],
+      );
+
+      expect(columns.rows).toEqual([
+        { column: 'player_id', insert: true, update: false },
+        { column: 'total_score', insert: false, update: false },
+        { column: 'updated_at', insert: false, update: false },
+      ]);
+    });
+
     it('gives the Worker exactly the table privileges of the migration', async () => {
       await expect(tablePrivileges(owner, WORKER_ROLE)).resolves.toEqual(WORKER_PRIVILEGES);
     });
@@ -349,10 +378,13 @@ describe('Database roles of the API and the Worker', () => {
           [`api-${suffix}@test.example`],
         );
         const userId = user.rows[0]?.id;
-        await session.query(
-          `INSERT INTO player_scores (player_id, total_score, updated_at) VALUES ($1::uuid, 0, NOW())`,
+        // Только player_id: счёт 0 и время — DEFAULT колонок.
+        const score = await session.query<{ total_score: string; fresh: boolean }>(
+          `INSERT INTO player_scores (player_id) VALUES ($1::uuid)
+           RETURNING total_score::text, updated_at > NOW() - interval '1 minute' AS fresh`,
           [userId],
         );
+        expect(score.rows).toEqual([{ total_score: '0.000000', fresh: true }]);
         const sessionRow = await session.query<{ id: string }>(
           `INSERT INTO auth_sessions (user_id, expires_at) VALUES ($1::uuid, NOW() + interval '1 day')
            RETURNING id`,
@@ -406,16 +438,16 @@ describe('Database roles of the API and the Worker', () => {
 
         const hash = 'c'.repeat(64);
         await session.query(
-          `INSERT INTO login_attempts (email_hash, failures, window_started_at, expires_at)
+          `INSERT INTO login_attempts (attempt_key, failures, window_started_at, expires_at)
            VALUES ($1, 1, NOW(), NOW() + interval '1 minute')`,
           [hash],
         );
         await session.query(
-          'UPDATE login_attempts SET failures = failures + 1 WHERE email_hash = $1',
+          'UPDATE login_attempts SET failures = failures + 1 WHERE attempt_key = $1',
           [hash],
         );
         await expect(
-          session.query('DELETE FROM login_attempts WHERE email_hash = $1', [hash]),
+          session.query('DELETE FROM login_attempts WHERE attempt_key = $1', [hash]),
         ).resolves.toMatchObject({ rowCount: 1 });
       });
     });

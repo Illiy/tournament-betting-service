@@ -19,6 +19,14 @@ export interface DeadLetter {
   correlationId?: string;
 }
 
+/** Сообщение пачки BrokerProbe.publishMany. */
+export interface ProbeMessage {
+  exchange: string;
+  routingKey: string;
+  payload: unknown;
+  options?: Options.Publish;
+}
+
 /** Тип события DLQ: `settled` — bet.settled.dlq, `rollback` — bet.rollback.dlq. */
 export type DeadLetterKind = keyof typeof DEAD_LETTER_QUEUES;
 
@@ -86,14 +94,25 @@ export class BrokerProbe {
     payload: unknown,
     options: Options.Publish = {},
   ): Promise<void> {
-    const content = Buffer.isBuffer(payload)
-      ? payload
-      : Buffer.from(JSON.stringify(payload), 'utf8');
-    this.channel.publish(exchange, routingKey, content, {
-      contentType: 'application/json',
-      persistent: true,
-      ...options,
-    });
+    await this.publishMany([{ exchange, routingKey, payload, options }]);
+  }
+
+  /**
+   * Пачка публикаций подряд на одном канале и одно ожидание подтверждений в конце: сообщения
+   * попадают в очередь быстрее, чем consumer их обрабатывает. Порядок сообщений одного канала
+   * брокер сохраняет (AMQP 0-9-1), поэтому порядок в очереди — порядок списка.
+   */
+  async publishMany(messages: readonly ProbeMessage[]): Promise<void> {
+    for (const { exchange, routingKey, payload, options } of messages) {
+      const content = Buffer.isBuffer(payload)
+        ? payload
+        : Buffer.from(JSON.stringify(payload), 'utf8');
+      this.channel.publish(exchange, routingKey, content, {
+        contentType: 'application/json',
+        persistent: true,
+        ...options,
+      });
+    }
     await this.channel.waitForConfirms();
   }
 

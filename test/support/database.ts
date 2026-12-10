@@ -265,6 +265,20 @@ export async function waitForBlockedSessions(prisma: PrismaService, count = 1): 
   );
 }
 
+/** Число указанных ставок по статусам: `{ ROLLED_BACK: 300 }`; ставок, которых нет, в счёте нет. */
+export async function betStatusCounts(
+  prisma: PrismaService,
+  betIds: string[],
+): Promise<Record<string, number>> {
+  const rows = await prisma.$queryRaw<Array<{ status: string; count: number }>>`
+    SELECT status::text AS status, COUNT(*)::int AS count
+    FROM bets
+    WHERE bet_id = ANY(${betIds}::uuid[])
+    GROUP BY status
+  `;
+  return Object.fromEntries(rows.map((row) => [row.status, row.count]));
+}
+
 /** Сколько из указанных ставок уже записано в bets. */
 export async function countBets(prisma: PrismaService, betIds: string[]): Promise<number> {
   const rows = await prisma.$queryRaw<Array<{ count: number }>>`

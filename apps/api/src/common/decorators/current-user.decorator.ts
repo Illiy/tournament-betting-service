@@ -16,3 +16,13 @@ export const CurrentUser = createParamDecorator(
     return request.user;
   },
 );
+
+/**
+ * Пользователь, если JwtAuthGuard его установил; undefined — запрос тестового режима
+ * X-Player-Id без токена (PlayerHeaderTestMode). Только для таких маршрутов: остальные
+ * получают пользователя через @CurrentUser().
+ */
+export const OptionalCurrentUser = createParamDecorator(
+  (_data: unknown, context: ExecutionContext): AuthenticatedUser | undefined =>
+    context.switchToHttp().getRequest<AuthenticatedRequest>().user,
+);

@@ -23,12 +23,21 @@ export class HealthController {
     return { status: 'ok' };
   }
 
-  /** Готовность обслуживать работу: PostgreSQL и RabbitMQ доступны, остановка не идёт. */
+  /**
+   * Готовность обслуживать работу (§22.5): PostgreSQL доступен, остановка не идёт; у Worker-а
+   * ещё и RabbitMQ с активной подпиской. У API checks.rabbitmq справочный: сообщения API
+   * не потребляет.
+   */
   @Get('ready')
-  @ApiOperation({ summary: 'Readiness: PostgreSQL и RabbitMQ доступны' })
+  @ApiOperation({
+    summary: 'Readiness: PostgreSQL доступен, остановка не идёт',
+    description:
+      'У API checks.rabbitmq справочный (dev-tools не смогут публиковать), на статус не влияет: ' +
+      'API сообщения не потребляет. У Worker-а RabbitMQ и подписка consumer обязательны.',
+  })
   @ApiOkResponse({
     schema: {
-      example: { status: 'ok', checks: { database: 'up', rabbitmq: 'up', shutdown: 'running' } },
+      example: { status: 'ok', checks: { database: 'up', rabbitmq: 'down', shutdown: 'running' } },
     },
   })
   @ApiServiceUnavailableResponse({

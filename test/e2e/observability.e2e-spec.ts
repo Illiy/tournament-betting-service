@@ -403,12 +403,22 @@ describe('Observability', () => {
     const lost = await metric('rabbitmq_errors_total', { kind: 'connection_lost' });
 
     const playerId = await createTestUser(e2e.prisma);
+    const token = await accessTokenFor(e2e.api, playerId);
 
     await rabbitmq.cut();
     try {
-      await waitForReadiness(503, { database: 'up', rabbitmq: 'down' });
-      expect(await apiMetric('app_ready')).toBe(0);
+      // API сообщения не потребляет (§22.5): он остаётся готовым и показывает брокер справочно.
+      await waitForReadiness(200, { database: 'up', rabbitmq: 'down' });
+      expect(await apiMetric('app_ready')).toBe(1);
       expect(await apiMetric('app_dependency_up', { dependency: 'rabbitmq' })).toBe(0);
+      const board = await e2e.http
+        .get('/api/v1/leaderboard')
+        .set('Authorization', `Bearer ${token}`);
+      expect(board.status).toBe(200);
+      // Worker без подписки не готов.
+      await eventually(async () => {
+        expect(await metric('app_ready')).toBe(0);
+      });
       expect(await metric('rabbitmq_errors_total', { kind: 'connection_lost' })).toBeGreaterThan(
         lost,
       );
@@ -424,8 +434,11 @@ describe('Observability', () => {
 
       await rabbitmq.restore();
       await waitForReadiness(200, { database: 'up', rabbitmq: 'up' });
-      // Readiness — у API; consumer Worker-а переподписывается своим ходом.
+      // Consumer Worker-а переподписывается своим ходом, и Worker снова готов.
       await e2e.waitUntilConsuming();
+      await eventually(async () => {
+        expect(await metric('app_ready')).toBe(1);
+      });
       await eventually(async () => {
         expect(await broker.consumers(BET_EVENTS_QUEUE)).toBe(1);
       });

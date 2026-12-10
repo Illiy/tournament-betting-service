@@ -13,7 +13,8 @@ import {
   ApiUnauthorizedResponse,
 } from '@nestjs/swagger';
 
-import { CurrentUser } from '../../common/decorators/current-user.decorator';
+import { OptionalCurrentUser } from '../../common/decorators/current-user.decorator';
+import { PlayerHeaderTestMode } from '../../common/decorators/player-header-test-mode.decorator';
 import { PlayerIdHeader } from '../../common/decorators/player-id.decorator';
 import { ApiErrorResponseDto } from '../../common/filters/api-exception';
 import type { AuthenticatedUser } from '../../common/guards/authenticated-user';
@@ -35,20 +36,23 @@ export class LeaderboardController {
   ) {}
 
   @Get()
+  @PlayerHeaderTestMode()
   @ApiOperation({
     summary: 'Топ-100 игроков и позиция текущего игрока',
     description:
       'Требует access token: текущий игрок определяется по sub токена. В рейтинге все ' +
       'игроки (роль PLAYER), в том числе с 0 очков. Сортировка: очки по убыванию, при ' +
       'равных очках — UUID игрока по возрастанию. Ранг уникален. Очки — строки с 6 знаками ' +
-      'после точки.',
+      'после точки. В тестовом режиме LEADERBOARD_PLAYER_HEADER_TEST_MODE (не в production) ' +
+      'запрос без токена с X-Player-Id возвращает позицию игрока из заголовка.',
   })
   @ApiHeader({
     name: PLAYER_ID_HEADER,
     required: false,
     description:
       'Совместимость с исходным контрактом: если передан, обязан совпадать с sub access token ' +
-      '(иначе 403 PLAYER_ID_MISMATCH). Обязателен при LEADERBOARD_REQUIRE_PLAYER_HEADER=true.',
+      '(иначе 403 PLAYER_ID_MISMATCH). Обязателен при LEADERBOARD_REQUIRE_PLAYER_HEADER=true. ' +
+      'В тестовом режиме LEADERBOARD_PLAYER_HEADER_TEST_MODE без токена — сам определяет игрока.',
     schema: { type: 'string', format: 'uuid', example: '550e8400-e29b-41d4-a716-446655440000' },
   })
   @ApiOkResponse({ type: LeaderboardResponseDto })
@@ -67,7 +71,7 @@ export class LeaderboardController {
   })
   @ApiInternalServerErrorResponse({ type: ApiErrorResponseDto })
   async getLeaderboard(
-    @CurrentUser() user: AuthenticatedUser,
+    @OptionalCurrentUser() user: AuthenticatedUser | undefined,
     @PlayerIdHeader() playerIdHeader: string | undefined,
   ): Promise<LeaderboardResponseDto> {
     const userId = resolveLeaderboardViewer(

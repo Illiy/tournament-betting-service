@@ -49,27 +49,29 @@ class InMemoryLoginAttempts {
 
   constructor(private readonly config: AppConfig) {}
 
-  readonly lockedForSeconds = jest.fn((email: string): Promise<number> => {
-    const lockedUntil = this.entries.get(email)?.lockedUntil ?? 0;
+  readonly lockedForSeconds = jest.fn((email: string, ip: string | null): Promise<number> => {
+    const lockedUntil = this.entries.get(pairOf(email, ip))?.lockedUntil ?? 0;
     return Promise.resolve(Math.max(0, Math.ceil((lockedUntil - Date.now()) / 1000)));
   });
 
-  readonly recordFailure = jest.fn((email: string): Promise<boolean> => {
-    const entry = this.entries.get(email) ?? { failures: 0, lockedUntil: 0 };
+  readonly recordFailure = jest.fn((email: string, ip: string | null): Promise<boolean> => {
+    const entry = this.entries.get(pairOf(email, ip)) ?? { failures: 0, lockedUntil: 0 };
     entry.failures += 1;
     const lockedNow = entry.failures >= this.config.auth.loginMaxFailures;
     if (lockedNow) {
       entry.lockedUntil = Date.now() + this.config.auth.loginLockoutSeconds * 1000;
     }
-    this.entries.set(email, entry);
+    this.entries.set(pairOf(email, ip), entry);
     return Promise.resolve(lockedNow);
   });
 
-  readonly reset = jest.fn((email: string): Promise<void> => {
-    this.entries.delete(email);
+  readonly reset = jest.fn((email: string, ip: string | null): Promise<void> => {
+    this.entries.delete(pairOf(email, ip));
     return Promise.resolve();
   });
 }
+
+const pairOf = (email: string, ip: string | null): string => `${email}\n${ip ?? ''}`;
 
 /** §23.5–23.12: вход, ротация refresh token, reuse detection, блокировка, `sid` сессии. */
 describe('AuthService', () => {
@@ -226,9 +228,12 @@ describe('AuthService', () => {
         role: 'PLAYER',
         sessionId: SESSION_ID,
       });
-      // Счётчик неудач нормализованного email обнуляется после успешного входа.
-      expect(loginAttempts.lockedForSeconds).toHaveBeenCalledWith('player@example.com');
-      expect(loginAttempts.reset).toHaveBeenCalledWith('player@example.com');
+      // Счётчик неудач пары «нормализованный email + IP клиента» обнуляется после входа.
+      expect(loginAttempts.lockedForSeconds).toHaveBeenCalledWith(
+        'player@example.com',
+        CLIENT.ipAddress,
+      );
+      expect(loginAttempts.reset).toHaveBeenCalledWith('player@example.com', CLIENT.ipAddress);
       expect(await metric('auth_login_attempts_total')).toBe(1);
       expectNoSecretsInLogs(PASSWORD, result.refreshToken);
     });
@@ -286,7 +291,10 @@ describe('AuthService', () => {
       expect(locked.getStatus()).toBe(429);
       expect(locked.code).toBe('LOGIN_TEMPORARILY_LOCKED');
       expect(loginAttempts.recordFailure).toHaveBeenCalledTimes(3);
-      expect(loginAttempts.recordFailure).toHaveBeenLastCalledWith('player@example.com');
+      expect(loginAttempts.recordFailure).toHaveBeenLastCalledWith(
+        'player@example.com',
+        CLIENT.ipAddress,
+      );
       expect(logger.warn).toHaveBeenLastCalledWith(
         expect.objectContaining({ securityEvent: 'auth.login_failed', lockedNow: true }),
         expect.any(String),
@@ -296,6 +304,28 @@ describe('AuthService', () => {
       // Во время блокировки пароль даже не проверяется.
       expect(hasher.verify).not.toHaveBeenCalled();
       expect(await metric('auth_login_failures_total', { reason: 'locked' })).toBe(1);
+    });
+
+    it("does not lock the owner out with someone else's failures from another address", async () => {
+      usersRepository.findCredentialsByEmail.mockResolvedValue(credentials());
+      hasher.verify.mockResolvedValue(false);
+      const attacker = { userAgent: 'attacker', ipAddress: '198.51.100.9' };
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        await rejectionOf(auth.login({ email: 'player@example.com', password: 'nope' }, attacker));
+      }
+      hasher.verify.mockResolvedValue(true);
+
+      const owner = await auth.login({ email: 'player@example.com', password: PASSWORD }, CLIENT);
+      const stillLocked = await rejectionOf(
+        auth.login({ email: 'player@example.com', password: PASSWORD }, attacker),
+      );
+
+      expect(owner.user.id).toBe(USER_ID);
+      expect(stillLocked.code).toBe('LOGIN_TEMPORARILY_LOCKED');
+      expect(loginAttempts.recordFailure).toHaveBeenCalledWith(
+        'player@example.com',
+        '198.51.100.9',
+      );
     });
 
     it('reports a block only after the right password', async () => {

@@ -90,9 +90,14 @@ services:
       DEV_TOOLS_ENABLED: ${DEV_TOOLS_ENABLED:-true}
       DEV_TOOLS_BATCH_MAX: ${DEV_TOOLS_BATCH_MAX:-100}
       LEADERBOARD_REQUIRE_PLAYER_HEADER: ${LEADERBOARD_REQUIRE_PLAYER_HEADER:-false}
-    # Worker-а API не ждёт: пока Worker не объявил топологию RabbitMQ, readiness API сообщает
-    # «не готов» (причина — в логе API), а затем становится готовым сам. Так API не зависит от
-    # запуска Worker-а и замечает пропавшую топологию и после старта.
+      # Тестовый режим исходного контракта (§10.1): рейтинг по одному X-Player-Id, без токена.
+      # При NODE_ENV=production API с ним не запускается — включается вместе с API_NODE_ENV:
+      #   API_NODE_ENV=development LEADERBOARD_PLAYER_HEADER_TEST_MODE=true docker compose up -d
+      NODE_ENV: ${API_NODE_ENV:-production}
+      LEADERBOARD_PLAYER_HEADER_TEST_MODE: ${LEADERBOARD_PLAYER_HEADER_TEST_MODE:-false}
+    # Worker-а API не ждёт: его готовность зависит только от PostgreSQL (§22.5, DEC-073).
+    # Пока Worker не объявил топологию RabbitMQ, публикация dev-tools не проходит (причина —
+    # в логе API и в checks.rabbitmq readiness), а рейтинг работает.
     depends_on: &backend-depends-on
       postgres:
         condition: service_healthy
@@ -110,8 +115,8 @@ services:
     expose:
       - "9464"
     healthcheck:
-      # Готовность API: PostgreSQL, соединение публикации с RabbitMQ и объявленная Worker-ом
-      # топология (§22.5).
+      # Готовность API: PostgreSQL (§22.5). RabbitMQ API не потребляет: брокер в отчёте
+      # справочно и готовность не снимает.
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/health/ready >/dev/null || exit 1"]
       interval: 10s
       timeout: 3s

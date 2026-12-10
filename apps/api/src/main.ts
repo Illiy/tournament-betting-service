@@ -9,11 +9,13 @@ import { Logger } from 'nestjs-pino';
 
 import { AppModule } from './app.module';
 import { CSRF_HEADER } from './common/guards/csrf.guard';
+import { requireJsonBody } from './common/middleware/require-json-body.middleware';
 import { PLAYER_ID_HEADER } from './common/pipes/player-id-header.pipe';
 import { createValidationPipe } from './common/pipes/validation.pipe';
 import { describeError } from './common/utils/sanitize.util';
 import { appConfig, type AppConfig } from './config/configuration';
 import { expressTrustProxy } from './config/trust-proxy.config';
+import { requestIdMiddleware } from './infrastructure/logger/logger.module';
 import { MetricsService } from './infrastructure/metrics/metrics.service';
 import { BetRollbackEventDto } from './modules/events/dto/bet-rollback-event.dto';
 import { BetSettledEventDto } from './modules/events/dto/bet-settled-event.dto';
@@ -91,6 +93,8 @@ export function configureApp(app: INestApplication): void {
   // IP клиента за обратным прокси (TRUST_PROXY, §23.11): от req.ip зависят rate limit и IP
   // сессий. По умолчанию false: X-Forwarded-For не читается, иначе клиент подставил бы любой адрес.
   expressApp.set('trust proxy', expressTrustProxy(config.http.trustProxy));
+  // Первым: requestId есть и у ответов, отклонённых до маршрута (§26.5).
+  app.use(requestIdMiddleware());
   app.use(securityHeaders());
   app.use(cookieParser());
   // Только allowlist origins, с cookie (credentials); '*' с credentials браузеры не принимают,
@@ -109,10 +113,12 @@ export function configureApp(app: INestApplication): void {
     exposedHeaders: ['X-Request-Id', 'Retry-After'],
     maxAge: CORS_PREFLIGHT_MAX_AGE_SECONDS,
   });
-  // Лимит тела (§26.4): больше — 413 PAYLOAD_TOO_LARGE. Парсеры с теми же именами, что у Nest,
-  // поэтому стандартные (с лимитом 100kb) не регистрируются повторно.
+  // Тело — только JSON (§26.4): форма с чужого сайта (login CSRF, §23.8) получает 415 до разбора.
+  app.use(requireJsonBody());
+  // Лимит тела (§26.4): больше — 413 PAYLOAD_TOO_LARGE. Парсер с тем же именем, что у Nest,
+  // поэтому стандартный (с лимитом 100kb) не регистрируется повторно. Парсер urlencoded,
+  // который Nest добавляет сам, до тела формы не доходит: его отклоняет requireJsonBody.
   expressApp.useBodyParser('json', { limit: config.http.bodyLimit });
-  expressApp.useBodyParser('urlencoded', { limit: config.http.bodyLimit, extended: false });
   // DTO-валидация (§26.5): лишние поля → 400, неявных преобразований типов нет (деньги — строки).
   app.useGlobalPipes(createValidationPipe());
 
@@ -184,6 +190,13 @@ async function bootstrap(): Promise<void> {
     'Application started',
     'Bootstrap',
   );
+  if (config.leaderboard.playerHeaderTestMode) {
+    logger.warn(
+      { nodeEnv: config.nodeEnv },
+      'Leaderboard test mode is on: X-Player-Id without an access token picks the viewer',
+      'Bootstrap',
+    );
+  }
 }
 
 if (require.main === module) {

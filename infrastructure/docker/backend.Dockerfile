@@ -38,11 +38,17 @@ RUN pnpm build
 
 # Только production-зависимости: без Prisma CLI, TypeScript, Jest и линтеров. Скрипты пакетов
 # не нужны: Prisma Client уже сгенерирован и скомпилирован в dist.
+# `pnpm install --prod` ставит и необязательные peer-зависимости, разрешённые из корневых
+# devDependencies: у @prisma/client это prisma (CLI с Prisma Studio и React) и typescript.
+# prune-runtime-modules.mjs оставляет только пакеты, достижимые из зависимостей apps/api и
+# apps/worker, и проверяет, что prisma и typescript в образ не попали (DEC-075).
 FROM base AS prod-deps
 COPY pnpm-lock.yaml pnpm-workspace.yaml .npmrc ./
 COPY apps/api/package.json ./apps/api/package.json
 COPY apps/worker/package.json ./apps/worker/package.json
-RUN pnpm install --prod --frozen-lockfile --ignore-scripts
+COPY infrastructure/docker/prune-runtime-modules.mjs /tmp/prune-runtime-modules.mjs
+RUN pnpm install --prod --frozen-lockfile --ignore-scripts \
+    && node /tmp/prune-runtime-modules.mjs /app apps/api apps/worker --forbid prisma,typescript
 
 # Prisma CLI со всеми его зависимостями — и только они: без TypeScript, тестов и линтеров.
 # Список пакетов берётся из установленного по lock-файлу дерева (npm query понимает

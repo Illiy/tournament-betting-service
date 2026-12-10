@@ -173,7 +173,40 @@ describe('Auth API', () => {
       }
     });
 
-    it('locks the email after AUTH_LOGIN_MAX_FAILURES failures', async () => {
+    it('does not sign the browser in from a foreign site (login CSRF, §23.8)', async () => {
+      const session = await registerViaHttp(e2e.http);
+
+      // HTML-форма чужого сайта: urlencoded, без preflight — 415 до разбора тела.
+      const form = await e2e.http
+        .post('/api/v1/auth/login')
+        .set('Origin', 'https://attacker.example')
+        .type('form')
+        .send({ email: session.email, password: TEST_PASSWORD });
+      expect(form.status).toBe(415);
+      expect(form.body).toMatchObject({
+        code: 'UNSUPPORTED_MEDIA_TYPE',
+        requestId: form.headers['x-request-id'] as string,
+      });
+
+      // JSON с чужого Origin: браузер без CORS его не отправит, но и сервер его не примет.
+      const json = await e2e.http
+        .post('/api/v1/auth/login')
+        .set('Origin', 'https://attacker.example')
+        .send({ email: session.email, password: TEST_PASSWORD });
+      expect(json.status).toBe(403);
+      expect(json.body).toMatchObject({ code: 'CSRF_REJECTED' });
+
+      for (const response of [form, json]) {
+        expect(response.headers['set-cookie']).toBeUndefined();
+      }
+      // Новых сессий нет: есть только сессия регистрации.
+      const sessions = await e2e.prisma.$queryRaw<Array<{ count: bigint }>>`
+        SELECT COUNT(*) AS count FROM auth_sessions WHERE user_id = ${session.userId}::uuid
+      `;
+      expect(sessions[0]?.count).toBe(1n);
+    });
+
+    it('locks the email on this address after AUTH_LOGIN_MAX_FAILURES failures', async () => {
       const { email } = await registerViaHttp(e2e.http);
       for (let attempt = 0; attempt < 5; attempt += 1) {
         await e2e.http.post('/api/v1/auth/login').send({ email, password: 'wrong password!!' });
@@ -611,7 +644,13 @@ describe('Auth API', () => {
 
     beforeAll(async () => {
       const options = {
-        apiEnv: { AUTH_RATE_LIMIT_MAX_ATTEMPTS: String(LIMIT), TRUST_PROXY: 'loopback' },
+        // Блокировка входа — после 2 неудач: её можно включить и проверить на обоих экземплярах
+        // одним клиентом в пределах лимита LIMIT запросов с адреса.
+        apiEnv: {
+          AUTH_RATE_LIMIT_MAX_ATTEMPTS: String(LIMIT),
+          AUTH_LOGIN_MAX_FAILURES: '2',
+          TRUST_PROXY: 'loopback',
+        },
         waitForConsumers: false,
       };
       const a = await createE2eApp(options);
@@ -673,26 +712,30 @@ describe('Auth API', () => {
       expect(statuses.filter((status) => status === 429)).toHaveLength(12 - LIMIT);
     });
 
-    it('shares the login lockout of an email between instances', async () => {
+    it('shares the lockout of an email on one address between instances, the owner stays open', async () => {
       const [a, b] = instances;
-      const { email } = await registerViaHttp(a.http, {
-        headers: { 'X-Forwarded-For': clientIp() },
-      });
-      // AUTH_LOGIN_MAX_FAILURES=5 (.env.test): 3 неудачи на одном экземпляре, 2 — на другом.
-      // Каждая попытка — с нового адреса: проверяется блокировка email, а не rate limit по IP.
-      for (const http of [a.http, a.http, a.http, b.http, b.http]) {
-        expect((await failedLogin(http, clientIp(), email)).status).toBe(401);
-      }
-
+      const owner = clientIp();
+      const attacker = clientIp();
+      const { email } = await registerViaHttp(a.http, { headers: { 'X-Forwarded-For': owner } });
+      // Две неудачи с одного адреса — по одной на каждом экземпляре.
       for (const http of [a.http, b.http]) {
-        const response = await http
+        expect((await failedLogin(http, attacker, email)).status).toBe(401);
+      }
+      const login = (http: HttpAgent, ip: string) =>
+        http
           .post('/api/v1/auth/login')
-          .set('X-Forwarded-For', clientIp())
+          .set('X-Forwarded-For', ip)
           .send({ email, password: TEST_PASSWORD });
+
+      // Адрес, с которого подбирали пароль, закрыт на обоих экземплярах — даже с верным паролем.
+      for (const http of [a.http, b.http]) {
+        const response = await login(http, attacker);
         expect(response.status).toBe(429);
         expect(response.body).toMatchObject({ code: 'LOGIN_TEMPORARILY_LOCKED' });
         expect(Number(response.headers['retry-after'])).toBeGreaterThan(0);
       }
+      // Владелец со своего адреса входит (§23.11): чужие неудачи его не блокируют.
+      expect((await login(b.http, owner)).status).toBe(200);
     });
 
     it('takes the client IP of sessions from X-Forwarded-For of the trusted proxy', async () => {

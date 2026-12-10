@@ -98,7 +98,8 @@ model ScoreLedgerEntry {
 model PlayerScore {
   playerId   String   @id @map("player_id") @db.Uuid
   totalScore Decimal  @default(0) @map("total_score") @db.Decimal(20, 6)
-  updatedAt  DateTime @map("updated_at") @db.Timestamptz(6)
+  /// DEFAULT: роль API вставляет только player_id (нулевая строка регистрации, DEC-074).
+  updatedAt  DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
 
   /// Строка создаётся при регистрации PLAYER в той же транзакции (§23.3.1).
   player User @relation(fields: [playerId], references: [id], onDelete: Restrict, onUpdate: Restrict)
@@ -267,14 +268,15 @@ model RateLimitCounter {
   @@map("rate_limit_counters")
 }
 
-/// Неудачные попытки входа по email (§23.11): общий счётчик блокировки всех экземпляров API.
-/// email_hash — SHA-256 нормализованного email: сами адреса в таблице не хранятся.
+/// Неудачные попытки входа по паре «email + IP клиента» (§23.11, DEC-071): общий счётчик
+/// блокировки всех экземпляров API. attempt_key — SHA-256 строки «email, перевод строки, IP»:
+/// ни адреса, ни IP в таблице не хранятся.
 model LoginAttempt {
-  emailHash       String    @id(map: "login_attempts_pkey") @map("email_hash") @db.Char(64)
+  attemptKey      String    @id(map: "login_attempts_pkey") @map("attempt_key") @db.Char(64)
   /// Неудач в текущем окне.
   failures        Int
   windowStartedAt DateTime  @map("window_started_at") @db.Timestamptz(6)
-  /// До какого момента вход по email запрещён; NULL — блокировки нет.
+  /// До какого момента вход этой пары запрещён; NULL — блокировки нет.
   lockedUntil     DateTime? @map("locked_until") @db.Timestamptz(6)
   expiresAt       DateTime  @map("expires_at") @db.Timestamptz(6)
 

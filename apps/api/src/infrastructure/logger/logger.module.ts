@@ -3,6 +3,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 
 import { type DynamicModule, Module } from '@nestjs/common';
 import type { ConfigType } from '@nestjs/config';
+import type { NextFunction, Request, RequestHandler, Response } from 'express';
 import { LoggerModule as PinoLoggerModule } from 'nestjs-pino';
 import type { DestinationStream } from 'pino';
 
@@ -10,6 +11,35 @@ import { appConfig } from '../../config/configuration';
 
 /** Допустимый входящий X-Request-Id: без пробелов и управляющих символов, разумной длины. */
 const REQUEST_ID_PATTERN = /^[\w.:-]{1,128}$/;
+
+/**
+ * Идентификатор запроса (§26.5): допустимый X-Request-Id клиента или новый UUID; ставит
+ * заголовок X-Request-Id ответа. Повторный вызов возвращает уже назначенный идентификатор.
+ */
+export function assignRequestId(request: IncomingMessage, response: ServerResponse): string {
+  if (typeof request.id === 'string') {
+    return request.id;
+  }
+  const header = request.headers['x-request-id'];
+  const requestId =
+    typeof header === 'string' && REQUEST_ID_PATTERN.test(header) ? header : randomUUID();
+  response.setHeader('X-Request-Id', requestId);
+  request.id = requestId;
+  return requestId;
+}
+
+/**
+ * Назначает идентификатор до всех остальных middleware. pino-http подключается позже
+ * парсеров тела, поэтому без этого у запроса, отклонённого до маршрута (413, 415, битый
+ * JSON), не было бы ни requestId в ответе об ошибке, ни X-Request-Id. pino-http берёт уже
+ * назначенный req.id и не создаёт другой.
+ */
+export function requestIdMiddleware(): RequestHandler {
+  return (request: Request, response: Response, next: NextFunction): void => {
+    assignRequestId(request, response);
+    next();
+  };
+}
 
 /**
  * Куда писать логи. По умолчанию — stdout. Провайдер с этим токеном регистрируют тесты
@@ -57,15 +87,7 @@ export class LoggerModule {
                 ],
                 censor: '[REDACTED]',
               },
-              genReqId: (request: IncomingMessage, response: ServerResponse) => {
-                const header = request.headers['x-request-id'];
-                const requestId =
-                  typeof header === 'string' && REQUEST_ID_PATTERN.test(header)
-                    ? header
-                    : randomUUID();
-                response.setHeader('X-Request-Id', requestId);
-                return requestId;
-              },
+              genReqId: assignRequestId,
               customProps: (request: IncomingMessage) => ({
                 correlationId: (request as IncomingMessage & { id?: string }).id,
               }),

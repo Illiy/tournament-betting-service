@@ -349,6 +349,117 @@ describe('API HTTP pipeline', () => {
     expect(auth.refresh).toHaveBeenCalledWith(REFRESH);
   });
 
+  describe('login CSRF: register and login from a foreign site (§23.8, §31.3)', () => {
+    const SIGNED_IN = {
+      user: { id: PLAYER_ID, email: 'p@example.com', role: 'PLAYER' },
+      accessToken: 'access',
+      expiresIn: 900,
+      refreshToken: REFRESH,
+    };
+    const FOREIGN = 'https://attacker.example';
+    // Первый origin из CORS_ORIGINS по умолчанию.
+    const TRUSTED = 'http://localhost:5173';
+
+    it.each([
+      [
+        'an HTML form (urlencoded)',
+        'application/x-www-form-urlencoded',
+        'email=a%40example.com&password=whatever-password',
+      ],
+      [
+        'a text/plain form with a JSON-looking body',
+        'text/plain',
+        '{"email":"a@example.com","password":"whatever-password"}',
+      ],
+      [
+        'a multipart form',
+        'multipart/form-data; boundary=x',
+        '--x\r\nContent-Disposition: form-data; name="email"\r\n\r\na@example.com\r\n--x--\r\n',
+      ],
+    ])('answers 415 to %s before the body is read', async (_case, type, body) => {
+      auth.login.mockResolvedValue(SIGNED_IN);
+
+      const response = await http()
+        .post('/api/v1/auth/login')
+        .set('Origin', FOREIGN)
+        .set('Content-Type', type)
+        .set('X-Request-Id', 'req-form')
+        .send(body);
+
+      expect(response.status).toBe(415);
+      expect(response.body).toEqual({
+        statusCode: 415,
+        code: 'UNSUPPORTED_MEDIA_TYPE',
+        message: 'Request body must be JSON (Content-Type: application/json)',
+        details: [],
+        requestId: 'req-form',
+      });
+      expect(response.headers['set-cookie']).toBeUndefined();
+      expect(auth.login).not.toHaveBeenCalled();
+    });
+
+    it('answers 415 to a form even without Origin: no route takes a non-JSON body', async () => {
+      const response = await http()
+        .post('/api/v1/auth/register')
+        .type('form')
+        .send({ email: 'a@example.com', password: 'whatever-password' });
+
+      expect(response.status).toBe(415);
+      expect(auth.register).not.toHaveBeenCalled();
+    });
+
+    it.each(['login', 'register'])(
+      'rejects JSON %s from a foreign Origin with 403',
+      async (route) => {
+        auth.login.mockResolvedValue(SIGNED_IN);
+        auth.register.mockResolvedValue(SIGNED_IN);
+
+        const response = await http()
+          .post(`/api/v1/auth/${route}`)
+          .set('Origin', FOREIGN)
+          .send({ email: 'a@example.com', password: 'whatever-password' });
+
+        expect(response.status).toBe(403);
+        expect(response.body).toMatchObject({ code: 'CSRF_REJECTED' });
+        expect(response.headers['set-cookie']).toBeUndefined();
+        expect(auth.login).not.toHaveBeenCalled();
+        expect(auth.register).not.toHaveBeenCalled();
+      },
+    );
+
+    it('signs in with JSON from an allowed Origin and from a non-browser client', async () => {
+      auth.login.mockResolvedValue(SIGNED_IN);
+
+      const browser = await http()
+        .post('/api/v1/auth/login')
+        .set('Origin', TRUSTED)
+        .send({ email: 'a@example.com', password: 'whatever-password' })
+        .expect(200);
+      expect(String(browser.headers['set-cookie'])).toContain(`refresh_token=${REFRESH}`);
+
+      // Без Origin (curl, сервер) — не браузерный запрос, login CSRF к нему неприменим.
+      await http()
+        .post('/api/v1/auth/login')
+        .send({ email: 'a@example.com', password: 'whatever-password' })
+        .expect(200);
+      expect(auth.login).toHaveBeenCalledTimes(2);
+    });
+
+    it('lets a bodyless POST through (logout from a browser sends Content-Length: 0)', async () => {
+      auth.logout.mockResolvedValue(undefined);
+
+      const response = await http()
+        .post('/api/v1/auth/logout')
+        .set('Origin', TRUSTED)
+        .set('X-CSRF-Protection', '1')
+        .set('Content-Length', '0')
+        .set('Cookie', `refresh_token=${REFRESH}`);
+
+      expect(response.status).toBe(204);
+      expect(auth.logout).toHaveBeenCalledWith(REFRESH);
+    });
+  });
+
   it('allows ADMIN endpoints only to administrators', async () => {
     devTools.listUsers.mockResolvedValue([]);
 
@@ -390,6 +501,9 @@ describe('API HTTP pipeline', () => {
 
     expect(response.status).toBe(413);
     expect(response.body).toMatchObject({ code: 'PAYLOAD_TOO_LARGE' });
+    // Идентификатор назначается до парсера тела (§26.5).
+    expect(response.body).toMatchObject({ requestId: response.headers['x-request-id'] });
+    expect(response.headers['x-request-id']).toEqual(expect.any(String));
   });
 
   describe('with other settings', () => {
@@ -402,6 +516,33 @@ describe('API HTTP pipeline', () => {
       } finally {
         await disabled.close();
       }
+    });
+
+    it('serves the leaderboard by X-Player-Id alone only in the explicit test mode (§10.1)', async () => {
+      leaderboard.getLeaderboard.mockResolvedValue({ top: [], currentPlayer: null });
+      const testMode = await start({ LEADERBOARD_PLAYER_HEADER_TEST_MODE: 'true' });
+      try {
+        const call = (path: string) =>
+          request(serverOf(testMode)).get(path).set('X-Player-Id', PLAYER_ID.toUpperCase());
+
+        await call('/api/v1/leaderboard').expect(200, { top: [], currentPlayer: null });
+        expect(leaderboard.getLeaderboard).toHaveBeenCalledWith(PLAYER_ID);
+        expect(sessionQuery).not.toHaveBeenCalled();
+        // Только рейтинг: другие маршруты по-прежнему требуют токен.
+        expect((await call('/api/v1/auth/me')).status).toBe(401);
+        // Без заголовка — 401, не рейтинг «ни от чьего имени».
+        expect((await request(serverOf(testMode)).get('/api/v1/leaderboard')).status).toBe(401);
+        // С токеном — обычная проверка: чужой X-Player-Id даёт 403.
+        const spoofed = await call('/api/v1/leaderboard').set('Authorization', bearer(OTHER_ID));
+        expect(spoofed.status).toBe(403);
+        expect(spoofed.body).toMatchObject({ code: 'PLAYER_ID_MISMATCH' });
+      } finally {
+        await testMode.close();
+      }
+      // Без режима тот же вызов — 401.
+      const response = await http().get('/api/v1/leaderboard').set('X-Player-Id', PLAYER_ID);
+      expect(response.status).toBe(401);
+      expect(leaderboard.getLeaderboard).toHaveBeenCalledTimes(1);
     });
 
     it('limits login attempts per IP with 429 RATE_LIMITED and Retry-After', async () => {

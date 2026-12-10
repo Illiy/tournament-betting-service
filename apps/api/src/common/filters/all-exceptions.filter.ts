@@ -12,6 +12,7 @@ import { InjectPinoLogger, PinoLogger } from 'nestjs-pino';
 import { classifyDatabaseError } from '../../infrastructure/database/database-errors';
 import { MetricsService } from '../../infrastructure/metrics/metrics.service';
 import { ErrorCode } from '../exceptions/error-codes';
+import { UNSUPPORTED_BODY_TYPE_ERROR } from '../middleware/require-json-body.middleware';
 import { describeError } from '../utils/sanitize.util';
 import {
   type ApiErrorBody,
@@ -27,6 +28,8 @@ interface MappedError {
   message: string;
   details: readonly ApiErrorDetail[];
   retryAfterSeconds?: number;
+  /** Запрос отклонён до маршрута (тело: размер, тип, JSON) — pino-http его не журналировал. */
+  rejectedBeforeRouting?: true;
 }
 
 /** Код по умолчанию для HTTP-статуса исключения без собственного кода (§26.5). */
@@ -76,6 +79,18 @@ export class AllExceptionsFilter implements ExceptionFilter {
         'Error after the response was sent',
       );
       return;
+    }
+    if (error.rejectedBeforeRouting) {
+      // Строка журнала вместо pino-http: его middleware до такого запроса не дошёл.
+      this.logger.warn(
+        {
+          req: { id: requestId, method: request?.method, url: request?.originalUrl },
+          res: { statusCode: error.statusCode },
+          correlationId: requestId,
+          errorCode: error.code,
+        },
+        'HTTP request rejected before routing',
+      );
     }
     if (error.retryAfterSeconds !== undefined) {
       response.setHeader('Retry-After', String(Math.max(1, Math.ceil(error.retryAfterSeconds))));
@@ -185,6 +200,11 @@ const CLIENT_REQUEST_ERRORS: Readonly<Record<string, { code: ApiErrorCode; messa
     code: ApiErrorCode.UNSUPPORTED_MEDIA_TYPE,
     message: 'Unsupported charset',
   },
+  // Не body-parser, а requireJsonBody: тело не JSON (§26.4).
+  [UNSUPPORTED_BODY_TYPE_ERROR]: {
+    code: ApiErrorCode.UNSUPPORTED_MEDIA_TYPE,
+    message: 'Request body must be JSON (Content-Type: application/json)',
+  },
   'parameters.too.many': { code: ApiErrorCode.PAYLOAD_TOO_LARGE, message: 'Too many parameters' },
   'request.aborted': { code: ApiErrorCode.VALIDATION_ERROR, message: 'Request aborted' },
   'request.size.invalid': {
@@ -221,6 +241,7 @@ function clientRequestErrorOf(exception: unknown): MappedError | undefined {
     code: known?.code ?? DEFAULT_CODES[code] ?? codeOfStatus(code),
     message: known?.message ?? reasonPhrase(code),
     details: [],
+    rejectedBeforeRouting: true,
   };
 }
 

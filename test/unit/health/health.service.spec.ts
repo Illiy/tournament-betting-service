@@ -13,8 +13,8 @@ import { metricValue } from '../../support/metrics';
 
 /**
  * Readiness (§22.5): какие состояния RabbitMQ и PostgreSQL делают процесс неготовым (DEC-037).
- * Worker потребляет сообщения — ему нужна активная подписка; API только публикует — ему
- * достаточно соединения с брокером (§4.1).
+ * Worker потребляет сообщения — ему нужна активная подписка; API сообщения не потребляет —
+ * RabbitMQ у него в отчёте справочно и готовность не снимает (DEC-073).
  */
 describe('HealthService (worker)', () => {
   let queryRaw: jest.Mock;
@@ -160,21 +160,27 @@ describe('HealthService (api)', () => {
     await expect(create().readiness()).resolves.toMatchObject({ status: 'ok' });
   });
 
-  it('reports RabbitMQ down when the publisher connection is lost', async () => {
+  // Рейтинг и аутентификация работают без брокера: API его не потребляет (§22.5).
+  it('stays ready without RabbitMQ and reports the broker as down', async () => {
     rabbitmq.isConnected.mockReturnValue(false);
+    const health = create('api');
+    health.onModuleInit();
 
-    await expect(create('api').readiness()).resolves.toEqual({
-      status: 'error',
+    await expect(health.readiness()).resolves.toEqual({
+      status: 'ok',
       checks: { database: 'up', rabbitmq: 'down', shutdown: 'running' },
     });
+    const exposition = await metrics.render();
+    expect(metricValue(exposition, 'app_ready')).toBe(1);
+    expect(metricValue(exposition, 'app_dependency_up', { dependency: 'rabbitmq' })).toBe(0);
   });
 
   // Топологию объявляет только Worker (у пользователя API нет права configure, §31.4).
-  it('is not ready until the Worker declares the topology', async () => {
+  it('stays ready before the Worker declares the topology and reports it', async () => {
     rabbitmq.topologyReady.mockResolvedValue(false);
 
     await expect(create('api').readiness()).resolves.toEqual({
-      status: 'error',
+      status: 'ok',
       checks: { database: 'up', rabbitmq: 'down', shutdown: 'running' },
     });
   });
@@ -193,6 +199,16 @@ describe('HealthService (api)', () => {
     await expect(create('api').readiness()).resolves.toEqual({
       status: 'error',
       checks: { database: 'down', rabbitmq: 'up', shutdown: 'running' },
+    });
+  });
+
+  it('is not ready without PostgreSQL even when RabbitMQ is down too', async () => {
+    queryRaw.mockRejectedValue(new Error('connect ECONNREFUSED'));
+    rabbitmq.isConnected.mockReturnValue(false);
+
+    await expect(create('api').readiness()).resolves.toMatchObject({
+      status: 'error',
+      checks: { database: 'down', rabbitmq: 'down' },
     });
   });
 

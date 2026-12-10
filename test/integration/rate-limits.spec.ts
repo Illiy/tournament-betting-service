@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 
 import type { ApiException } from '../../apps/api/src/common/filters/api-exception';
 import { sqlStateOf } from '../../apps/api/src/infrastructure/database/database-errors';
+import { Prisma } from '../../apps/api/src/infrastructure/database/generated/prisma/client';
 import { LoginAttemptsService } from '../../apps/api/src/modules/auth/login-attempts.service';
 import {
   type ThrottlerCounter,
@@ -261,46 +262,83 @@ describe('Shared rate limits on PostgreSQL', () => {
 
   describe('LoginAttemptsService', () => {
     const attemptsOf = (ctx: IamContext) => ctx.get(LoginAttemptsService);
+    /** Адреса из диапазонов для документации (RFC 5737): клиент и кто-то другой. */
+    const IP = '203.0.113.7';
+    const OTHER_IP = '198.51.100.9';
 
-    /** Ключ строки считается в SQL (sha256 PostgreSQL), а не кодом сервиса. */
-    const attempt = async (email: string): Promise<AttemptRow | undefined> => {
+    /**
+     * Ключ строки считается в SQL (sha256 PostgreSQL), а не кодом сервиса: SHA-256 строки
+     * «email, перевод строки, IP».
+     */
+    const keyOf = (email: string, ip: string) =>
+      Prisma.sql`encode(sha256(convert_to(${email}::text || chr(10) || ${ip}::text, 'UTF8')), 'hex')`;
+
+    const attempt = async (email: string, ip = IP): Promise<AttemptRow | undefined> => {
       const rows = await first.prisma.$queryRaw<AttemptRow[]>`
         SELECT
           failures,
           COALESCE(locked_until > NOW(), false) AS locked,
           to_char(locked_until AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US') AS locked_until
         FROM login_attempts
-        WHERE email_hash = encode(sha256(convert_to(${email}, 'UTF8')), 'hex')
+        WHERE attempt_key = ${keyOf(email, ip)}
       `;
       return rows[0];
     };
 
-    it('locks the email on the configured failure for the configured time', async () => {
+    it('locks the email on this address on the configured failure for the configured time', async () => {
       const attempts = attemptsOf(first);
       const email = uniqueEmail();
 
-      await expect(attempts.recordFailure(email)).resolves.toBe(false);
-      await expect(attempts.recordFailure(email)).resolves.toBe(false);
-      await expect(attempts.lockedForSeconds(email)).resolves.toBe(0);
-      await expect(attempts.recordFailure(email)).resolves.toBe(true);
+      await expect(attempts.recordFailure(email, IP)).resolves.toBe(false);
+      await expect(attempts.recordFailure(email, IP)).resolves.toBe(false);
+      await expect(attempts.lockedForSeconds(email, IP)).resolves.toBe(0);
+      await expect(attempts.recordFailure(email, IP)).resolves.toBe(true);
 
-      const lockedFor = await attempts.lockedForSeconds(email);
+      const lockedFor = await attempts.lockedForSeconds(email, IP);
       expect(lockedFor).toBeGreaterThanOrEqual(58);
       expect(lockedFor).toBeLessThanOrEqual(60);
       await expect(attempt(email)).resolves.toMatchObject({ failures: 3, locked: true });
-      // Другой email не затронут.
-      await expect(attempts.lockedForSeconds(uniqueEmail())).resolves.toBe(0);
+      // Ни другой email с этого адреса, ни этот email с другого адреса не затронуты.
+      await expect(attempts.lockedForSeconds(uniqueEmail(), IP)).resolves.toBe(0);
+      await expect(attempts.lockedForSeconds(email, OTHER_IP)).resolves.toBe(0);
+      await expect(attempts.lockedForSeconds(email, null)).resolves.toBe(0);
+    });
+
+    it("does not lock the owner out with someone else's wrong passwords (§23.11)", async () => {
+      const { user } = await first.auth.register(
+        { email: uniqueEmail(), password: TEST_PASSWORD },
+        CLIENT,
+      );
+      const attacker = { userAgent: 'attacker', ipAddress: OTHER_IP };
+      for (let failure = 0; failure < 3; failure += 1) {
+        const wrong = (await failureOf(
+          first.auth.login({ email: user.email, password: 'wrong password!!' }, attacker),
+        )) as ApiException;
+        expect(wrong.code).toBe('INVALID_CREDENTIALS');
+      }
+
+      // Адрес, с которого подбирали пароль, заблокирован — даже с верным паролем.
+      const locked = (await failureOf(
+        first.auth.login({ email: user.email, password: TEST_PASSWORD }, attacker),
+      )) as ApiException;
+      expect(locked.code).toBe('LOGIN_TEMPORARILY_LOCKED');
+      // Владелец со своего адреса входит, и его вход не снимает блокировку чужого адреса.
+      const owner = await second.auth.login({ email: user.email, password: TEST_PASSWORD }, CLIENT);
+      expect(owner.user.id).toBe(user.id);
+      await expect(
+        attemptsOf(first).lockedForSeconds(user.email, OTHER_IP),
+      ).resolves.toBeGreaterThan(0);
     });
 
     it('neither counts failures nor extends the lock while it lasts', async () => {
       const attempts = attemptsOf(first);
       const email = uniqueEmail();
       for (let failure = 0; failure < 3; failure += 1) {
-        await attempts.recordFailure(email);
+        await attempts.recordFailure(email, IP);
       }
       const locked = await attempt(email);
 
-      await expect(attempts.recordFailure(email)).resolves.toBe(false);
+      await expect(attempts.recordFailure(email, IP)).resolves.toBe(false);
 
       await expect(attempt(email)).resolves.toEqual(locked);
     });
@@ -309,7 +347,7 @@ describe('Shared rate limits on PostgreSQL', () => {
       const attempts = attemptsOf(first);
       const email = uniqueEmail();
       for (let failure = 0; failure < 3; failure += 1) {
-        await attempts.recordFailure(email);
+        await attempts.recordFailure(email, IP);
       }
 
       await first.prisma.$executeRaw`
@@ -317,41 +355,43 @@ describe('Shared rate limits on PostgreSQL', () => {
         SET window_started_at = NOW() - interval '2 minutes',
             locked_until = NOW() - interval '1 second',
             expires_at = NOW() - interval '1 second'
-        WHERE email_hash = encode(sha256(convert_to(${email}, 'UTF8')), 'hex')
+        WHERE attempt_key = ${keyOf(email, IP)}
       `;
 
-      await expect(attempts.lockedForSeconds(email)).resolves.toBe(0);
-      await expect(attempts.recordFailure(email)).resolves.toBe(false);
+      await expect(attempts.lockedForSeconds(email, IP)).resolves.toBe(0);
+      await expect(attempts.recordFailure(email, IP)).resolves.toBe(false);
       await expect(attempt(email)).resolves.toMatchObject({ failures: 1, locked: false });
     });
 
     it('starts over once the window has passed without a lock', async () => {
       const attempts = attemptsOf(first);
       const email = uniqueEmail();
-      await attempts.recordFailure(email);
-      await attempts.recordFailure(email);
+      await attempts.recordFailure(email, IP);
+      await attempts.recordFailure(email, IP);
 
       await first.prisma.$executeRaw`
         UPDATE login_attempts
         SET window_started_at = NOW() - interval '61 seconds', expires_at = NOW() - interval '1 second'
-        WHERE email_hash = encode(sha256(convert_to(${email}, 'UTF8')), 'hex')
+        WHERE attempt_key = ${keyOf(email, IP)}
       `;
 
       // В старом окне это была бы третья неудача и блокировка.
-      await expect(attempts.recordFailure(email)).resolves.toBe(false);
+      await expect(attempts.recordFailure(email, IP)).resolves.toBe(false);
       await expect(attempt(email)).resolves.toMatchObject({ failures: 1, locked: false });
     });
 
-    it('clears the counter on reset', async () => {
+    it('clears only its own address on reset', async () => {
       const attempts = attemptsOf(first);
       const email = uniqueEmail();
-      await attempts.recordFailure(email);
-      await attempts.recordFailure(email);
+      await attempts.recordFailure(email, IP);
+      await attempts.recordFailure(email, IP);
+      await attempts.recordFailure(email, OTHER_IP);
 
-      await attempts.reset(email);
+      await attempts.reset(email, IP);
 
       await expect(attempt(email)).resolves.toBeUndefined();
-      await expect(attempts.recordFailure(email)).resolves.toBe(false);
+      await expect(attempt(email, OTHER_IP)).resolves.toMatchObject({ failures: 1 });
+      await expect(attempts.recordFailure(email, IP)).resolves.toBe(false);
       await expect(attempt(email)).resolves.toMatchObject({ failures: 1 });
     });
 
@@ -360,7 +400,7 @@ describe('Shared rate limits on PostgreSQL', () => {
       const email = uniqueEmail();
 
       const lockedNow = await Promise.all(
-        Array.from({ length: 12 }, () => attempts.recordFailure(email)),
+        Array.from({ length: 12 }, () => attempts.recordFailure(email, IP)),
       );
 
       expect(lockedNow.filter(Boolean)).toHaveLength(1);
@@ -370,16 +410,16 @@ describe('Shared rate limits on PostgreSQL', () => {
     it('shares the failures and the lock between two API instances', async () => {
       const email = uniqueEmail();
 
-      await expect(attemptsOf(first).recordFailure(email)).resolves.toBe(false);
-      await expect(attemptsOf(second).recordFailure(email)).resolves.toBe(false);
-      await expect(attemptsOf(first).recordFailure(email)).resolves.toBe(true);
+      await expect(attemptsOf(first).recordFailure(email, IP)).resolves.toBe(false);
+      await expect(attemptsOf(second).recordFailure(email, IP)).resolves.toBe(false);
+      await expect(attemptsOf(first).recordFailure(email, IP)).resolves.toBe(true);
 
       for (const ctx of [first, second]) {
-        await expect(attemptsOf(ctx).lockedForSeconds(email)).resolves.toBeGreaterThan(0);
+        await expect(attemptsOf(ctx).lockedForSeconds(email, IP)).resolves.toBeGreaterThan(0);
       }
       // Успешный вход на одном экземпляре сбрасывает счётчик для обоих.
-      await attemptsOf(second).reset(email);
-      await expect(attemptsOf(first).lockedForSeconds(email)).resolves.toBe(0);
+      await attemptsOf(second).reset(email, IP);
+      await expect(attemptsOf(first).lockedForSeconds(email, IP)).resolves.toBe(0);
     });
 
     it('locks the login through any API instance after failures on both', async () => {
@@ -405,31 +445,30 @@ describe('Shared rate limits on PostgreSQL', () => {
       }
     });
 
-    it('stores only the SHA-256 of the email', async () => {
+    it('stores only the SHA-256 of the email and the address', async () => {
       const email = uniqueEmail();
 
-      await attemptsOf(first).recordFailure(email);
+      await attemptsOf(first).recordFailure(email, IP);
 
       const rows = await first.prisma.$queryRaw<Array<{ row: string; expected: string }>>`
-        SELECT row_to_json(a)::text AS row, encode(sha256(convert_to(${email}, 'UTF8')), 'hex') AS expected
+        SELECT row_to_json(a)::text AS row, ${keyOf(email, IP)} AS expected
         FROM login_attempts a
       `;
       expect(rows).toHaveLength(1);
       expect(rows[0]?.row).toContain(rows[0]?.expected as string);
       expect(rows[0]?.row).not.toContain('@');
+      expect(rows[0]?.row).not.toContain(IP);
     });
 
     it('deletes only the rows whose window and lock are both over', async () => {
       const [expired, active, locked] = [uniqueEmail(), uniqueEmail(), uniqueEmail()];
       await first.prisma.$executeRaw`
-        INSERT INTO login_attempts (email_hash, failures, window_started_at, locked_until, expires_at)
+        INSERT INTO login_attempts (attempt_key, failures, window_started_at, locked_until, expires_at)
         VALUES
-          (encode(sha256(convert_to(${expired}, 'UTF8')), 'hex'), 2,
-           NOW() - interval '5 minutes', NULL, NOW() - interval '4 minutes'),
-          (encode(sha256(convert_to(${active}, 'UTF8')), 'hex'), 1,
-           NOW(), NULL, NOW() + interval '1 minute'),
-          (encode(sha256(convert_to(${locked}, 'UTF8')), 'hex'), 3,
-           NOW() - interval '5 minutes', NOW() + interval '1 minute', NOW() + interval '1 minute')
+          (${keyOf(expired, IP)}, 2, NOW() - interval '5 minutes', NULL, NOW() - interval '4 minutes'),
+          (${keyOf(active, IP)}, 1, NOW(), NULL, NOW() + interval '1 minute'),
+          (${keyOf(locked, IP)}, 3, NOW() - interval '5 minutes', NOW() + interval '1 minute',
+           NOW() + interval '1 minute')
       `;
 
       await expect(attemptsOf(second).sweepExpired()).resolves.toBe(1);
@@ -441,7 +480,7 @@ describe('Shared rate limits on PostgreSQL', () => {
 
     it('rejects a row that is not a SHA-256 hex key', async () => {
       const insert = first.prisma.$executeRaw`
-        INSERT INTO login_attempts (email_hash, failures, window_started_at, expires_at)
+        INSERT INTO login_attempts (attempt_key, failures, window_started_at, expires_at)
         VALUES (${'player@example.com'.padEnd(64, 'x')}, 1, NOW(), NOW())
       `;
 

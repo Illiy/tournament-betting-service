@@ -113,13 +113,15 @@ export class AuthService {
   /**
    * Вход (§23.6). Неизвестный email и неверный пароль — один ответ 401 INVALID_CREDENTIALS
    * и одинаковое время (для неизвестного email проверяется пароль против фиктивного хеша).
-   * Заблокированный пользователь узнаёт о блокировке только после верного пароля.
+   * Заблокированный пользователь узнаёт о блокировке только после верного пароля. Неудачи
+   * считаются по паре «email + IP клиента» (LoginAttemptsService): чужие неверные пароли
+   * с другого адреса вход владельцу не закрывают.
    */
   async login(credentials: Credentials, client: ClientInfo): Promise<AuthResult> {
     this.metrics.loginAttempts.inc();
     const email = normalizeEmail(credentials.email);
 
-    const lockedFor = await this.loginAttempts.lockedForSeconds(email);
+    const lockedFor = await this.loginAttempts.lockedForSeconds(email, client.ipAddress);
     if (lockedFor > 0) {
       this.metrics.loginFailures.inc({ reason: 'locked' });
       throw new ApiException(
@@ -137,7 +139,7 @@ export class AuthService {
       : await this.hasher.verifyDummy(credentials.password);
 
     if (!user || !passwordValid) {
-      const lockedNow = await this.loginAttempts.recordFailure(email);
+      const lockedNow = await this.loginAttempts.recordFailure(email, client.ipAddress);
       this.metrics.loginFailures.inc({ reason: 'invalid_credentials' });
       this.logger.warn(
         { securityEvent: 'auth.login_failed', knownUser: user !== null, lockedNow },
@@ -154,7 +156,7 @@ export class AuthService {
       throw accountBlocked();
     }
 
-    await this.loginAttempts.reset(email);
+    await this.loginAttempts.reset(email, client.ipAddress);
     const session = await this.transactions.run((tx) => this.startSession(tx, user.id, client));
     this.logger.info(
       { securityEvent: 'auth.login', userId: user.id, sessionId: session.sessionId },

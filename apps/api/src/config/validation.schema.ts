@@ -57,6 +57,7 @@ export interface EnvironmentVariables {
   DEV_TOOLS_ENABLED: boolean;
   DEV_TOOLS_BATCH_MAX: number;
   LEADERBOARD_REQUIRE_PLAYER_HEADER: boolean;
+  LEADERBOARD_PLAYER_HEADER_TEST_MODE: boolean;
 }
 
 /**
@@ -193,6 +194,19 @@ export const validationSchema = Joi.object<EnvironmentVariables>({
   // Совместимость с исходным контрактом (§10.1): требовать X-Player-Id. По умолчанию заголовок
   // необязателен; если передан — обязан совпадать с JWT sub.
   LEADERBOARD_REQUIRE_PLAYER_HEADER: Joi.boolean().default(false),
+  // Тестовый режим исходного контракта (§10.1): GET /api/v1/leaderboard без access token, игрок —
+  // из X-Player-Id. Только явно и только не в production: «test mode, но не production bypass»
+  // (DEC-076).
+  LEADERBOARD_PLAYER_HEADER_TEST_MODE: Joi.boolean()
+    .default(false)
+    .when('NODE_ENV', {
+      is: 'production',
+      then: Joi.valid(false).messages({
+        'any.only':
+          '"LEADERBOARD_PLAYER_HEADER_TEST_MODE" must be false when NODE_ENV=production: ' +
+          'X-Player-Id alone never identifies a player in production',
+      }),
+    }),
 }).custom((env: EnvironmentVariables) => {
   parseCurrencyScales(env.CURRENCY_SCALES, parseCurrencyRates(env.CURRENCY_RATES_USD));
   return env;

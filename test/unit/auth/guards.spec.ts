@@ -3,6 +3,7 @@ import { Reflector } from '@nestjs/core';
 import { sign } from 'jsonwebtoken';
 import type { PinoLogger } from 'nestjs-pino';
 
+import { PlayerHeaderTestMode } from '../../../apps/api/src/common/decorators/player-header-test-mode.decorator';
 import { Public } from '../../../apps/api/src/common/decorators/public.decorator';
 import { Roles } from '../../../apps/api/src/common/decorators/roles.decorator';
 import { ApiException } from '../../../apps/api/src/common/filters/api-exception';
@@ -42,6 +43,10 @@ class ThingsController {
   @Roles('ADMIN')
   @Get('admin')
   admin(): void {}
+
+  @PlayerHeaderTestMode()
+  @Get('by-header')
+  byHeader(): void {}
 }
 
 @Controller('health')
@@ -133,17 +138,18 @@ describe('IAM guards', () => {
     let metrics: MetricsService;
     let logger: { warn: jest.Mock };
     let guard: JwtAuthGuard;
+    let verifier: AccessSessionVerifier;
 
     beforeEach(() => {
       database = fakeDatabase();
       metrics = new MetricsService();
       logger = { warn: jest.fn() };
-      const verifier = new AccessSessionVerifier(
+      verifier = new AccessSessionVerifier(
         database.prisma,
         new AuthMetrics(metrics),
         logger as unknown as PinoLogger,
       );
-      guard = new JwtAuthGuard(reflector, tokens, verifier);
+      guard = new JwtAuthGuard(reflector, tokens, verifier, config);
     });
 
     const bearer = (role: 'PLAYER' | 'ADMIN' = 'PLAYER') =>
@@ -162,6 +168,54 @@ describe('IAM guards', () => {
       expect(error.getStatus()).toBe(401);
       expect(error.code).toBe('AUTHENTICATION_REQUIRED');
       expect(database.queryRaw).not.toHaveBeenCalled();
+    });
+
+    describe('X-Player-Id test mode (§10.1)', () => {
+      const PLAYER_HEADER = { 'x-player-id': USER_ID };
+      const withTestMode = (enabled: boolean) =>
+        new JwtAuthGuard(
+          reflector,
+          tokens,
+          verifier,
+          unitConfig({ LEADERBOARD_PLAYER_HEADER_TEST_MODE: String(enabled) }),
+        );
+
+      it('lets a marked route through with X-Player-Id and no token, without a user', async () => {
+        const request: Partial<AuthenticatedRequest> = { headers: PLAYER_HEADER };
+
+        await expect(
+          withTestMode(true).canActivate(context(ThingsController, 'byHeader', request)),
+        ).resolves.toBe(true);
+
+        expect(request.user).toBeUndefined();
+        expect(database.queryRaw).not.toHaveBeenCalled();
+      });
+
+      it.each<[string, boolean, string, Record<string, string>]>([
+        ['the mode is off', false, 'byHeader', PLAYER_HEADER],
+        ['the route is not marked', true, 'list', PLAYER_HEADER],
+        ['there is no X-Player-Id', true, 'byHeader', {}],
+      ])('requires a token when %s', async (_case, enabled, handler, headers) => {
+        const error = await apiRejectionOf(
+          withTestMode(enabled).canActivate(context(ThingsController, handler, { headers })),
+        );
+
+        expect(error.getStatus()).toBe(401);
+        expect(error.code).toBe('AUTHENTICATION_REQUIRED');
+      });
+
+      it('checks a present Authorization header as usual: a bad token is not bypassed', async () => {
+        const error = await apiRejectionOf(
+          withTestMode(true).canActivate(
+            context(ThingsController, 'byHeader', {
+              headers: { ...PLAYER_HEADER, authorization: 'Bearer not-a-token' },
+            }),
+          ),
+        );
+
+        expect(error.getStatus()).toBe(401);
+        expect(error.code).toBe('INVALID_ACCESS_TOKEN');
+      });
     });
 
     it('lets @Public() routes and health probes through without a token or a query', async () => {
