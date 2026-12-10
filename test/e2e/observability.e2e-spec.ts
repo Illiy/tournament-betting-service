@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { Client } from 'pg';
 
 import { ErrorCode } from '../../src/common/exceptions/error-codes';
 import {
@@ -300,6 +301,65 @@ describe('Observability', () => {
     }
   });
 
+  it('answers 503, not 500, when the connection drops in the middle of a request', async () => {
+    await waitForReadiness(200, { database: 'up', rabbitmq: 'up' });
+    const unhandled = await metric('app_unhandled_errors_total', { source: 'http' });
+    const databaseUrl = process.env.DATABASE_URL as string;
+    // Прямые соединения мимо прокси: одно держит блокировку, другое следит за ожиданием.
+    const holder = new Client({ connectionString: databaseUrl });
+    const observer = new Client({ connectionString: databaseUrl });
+    await holder.connect();
+    await observer.connect();
+    const requestId = `req-${randomUUID()}`;
+    try {
+      await holder.query('BEGIN');
+      await holder.query('LOCK TABLE player_scores IN ACCESS EXCLUSIVE MODE');
+      // Запрос рейтинга ждёт блокировку внутри своей транзакции: обрыв приходится на середину запроса.
+      const request = e2e.http
+        .get('/api/v1/leaderboard')
+        .set('X-Player-Id', uuid())
+        .set('X-Request-Id', requestId)
+        .then((response) => response);
+      await eventually(
+        async () => {
+          const waiting = await observer.query<{ count: number }>(
+            `SELECT count(*)::int AS count FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock'`,
+          );
+          expect(waiting.rows[0]?.count).toBeGreaterThan(0);
+        },
+        { timeoutMs: 10_000, intervalMs: 20 },
+      );
+
+      await postgres.cut();
+      const response = await request;
+
+      expect(response.status).toBe(503);
+      expect(response.body).toEqual({
+        statusCode: 503,
+        error: 'Service Unavailable',
+        message: 'Service temporarily unavailable',
+        requestId,
+      });
+      expect(
+        e2e.logs.withMessage('Database unavailable', {
+          correlationId: requestId,
+          errorCode: ErrorCode.DATABASE_UNAVAILABLE,
+        }),
+      ).toHaveLength(1);
+      expect(e2e.logs.withMessage('Unhandled HTTP error', { correlationId: requestId })).toEqual(
+        [],
+      );
+      expect(await metric('app_unhandled_errors_total', { source: 'http' })).toBe(unhandled);
+    } finally {
+      await holder.query('ROLLBACK').catch(() => undefined);
+      await holder.end();
+      await observer.end();
+      await postgres.restore().catch(() => undefined);
+    }
+    await waitForReadiness(200, { database: 'up', rabbitmq: 'up' });
+  });
+
   it('detects a RabbitMQ outage and resubscribes the consumers after it', async () => {
     await waitForReadiness(200, { database: 'up', rabbitmq: 'up' });
     const lost = await metric('rabbitmq_errors_total', { kind: 'connection_lost' });
@@ -338,16 +398,46 @@ describe('Observability', () => {
     }
   });
 
-  it('does not write credentials to logs or metrics', async () => {
+  // Самодостаточный: сам вызывает ошибки соединений, в тексте которых драйверы могли бы вернуть
+  // строку подключения, и проверяет записи лога, появившиеся после этого.
+  it('does not write credentials to logs or metrics, also in connection errors', async () => {
     const secrets = [
       new URL(process.env.DATABASE_URL as string).password,
       new URL(process.env.RABBITMQ_URL as string).password,
     ].map((password) => `:${decodeURIComponent(password)}@`);
+    await waitForReadiness(200, { database: 'up', rabbitmq: 'up' });
+    const logStart = e2e.logs.raw.length;
+    const lost = await metric('rabbitmq_errors_total', { kind: 'connection_lost' });
+    const failed = await metric('rabbitmq_errors_total', { kind: 'connect_failed' });
+    const databaseErrors = await metric('database_connection_errors_total');
 
+    await postgres.cut();
+    await rabbitmq.cut();
+    try {
+      await waitForReadiness(503, { database: 'down', rabbitmq: 'down' });
+      // Запрос рейтинга при недоступной базе: ошибка соединения попадает и в лог HTTP.
+      const api = await e2e.http.get('/api/v1/leaderboard').set('X-Player-Id', uuid());
+      expect(api.status).toBe(503);
+      await waitForMetric('rabbitmq_errors_total', { kind: 'connect_failed' }, (value) => {
+        return value > failed;
+      });
+      expect(await metric('rabbitmq_errors_total', { kind: 'connection_lost' })).toBeGreaterThan(
+        lost,
+      );
+      expect(await metric('database_connection_errors_total')).toBeGreaterThan(databaseErrors);
+    } finally {
+      await postgres.restore();
+      await rabbitmq.restore();
+    }
+    await waitForReadiness(200, { database: 'up', rabbitmq: 'up' });
+
+    const newLogs = e2e.logs.raw.slice(logStart);
+    const errorLogs = newLogs.filter((line) => /"level":"(warn|error)"/.test(line));
+    // Проверка не пустая: ошибки соединений с обеими зависимостями записаны.
+    expect(errorLogs.some((line) => line.includes('RabbitMQ connection'))).toBe(true);
+    expect(errorLogs.some((line) => line.includes('Database unavailable'))).toBe(true);
     const logs = e2e.logs.raw.join('\n');
     const metrics = await e2e.metrics();
-    // Тесты выше роняли PostgreSQL и RabbitMQ: ошибки соединений уже есть в логе.
-    expect(e2e.logs.where({ level: 'warn' }).length).toBeGreaterThan(0);
     for (const secret of secrets) {
       expect(logs).not.toContain(secret);
       expect(metrics).not.toContain(secret);

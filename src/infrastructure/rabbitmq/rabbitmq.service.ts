@@ -221,9 +221,11 @@ export class RabbitMQService implements OnModuleInit, OnModuleDestroy, OnApplica
     content: Buffer,
     options: Options.Publish,
   ): Promise<void> {
+    // Ошибка программы (сервис не инициализирован), а не сбой брокера: не publish_failed.
+    const publisher = this.requirePublisher();
     const publishId = randomUUID();
     try {
-      await this.requirePublisher().publish(exchange, routingKey, content, {
+      await publisher.publish(exchange, routingKey, content, {
         ...options,
         headers: {
           ...(options.headers as Record<string, unknown>),
@@ -327,22 +329,8 @@ export class RabbitMQService implements OnModuleInit, OnModuleDestroy, OnApplica
       queue,
       handler,
       wrapper: connection.createChannel({ name: `consumer:${queue}`, confirm: true, json: false }),
-      setup: () => Promise.resolve(),
+      setup: (channel) => this.setupConsumer(registration, channel),
       resubscribeAttempt: 0,
-    };
-
-    registration.setup = async (channel: ConfirmChannel) => {
-      registration.channel = channel;
-      registration.active = undefined;
-      channel.once('close', () => {
-        if (registration.channel === channel) {
-          registration.channel = undefined;
-          registration.active = undefined;
-        }
-      });
-      await assertTopology(channel);
-      await channel.prefetch(this.config.rabbitmq.prefetch);
-      await this.subscribe(registration);
     };
 
     registration.wrapper.on('error', (error) => {
@@ -419,6 +407,28 @@ export class RabbitMQService implements OnModuleInit, OnModuleDestroy, OnApplica
     await this.publisher?.close().catch(() => undefined);
     await this.connection?.close().catch(() => undefined);
     this.logger.info('RabbitMQ connection closed');
+  }
+
+  /**
+   * Каждый новый канал consumer'а (первый и после переподключения): топология, prefetch
+   * и подписка — если нет паузы и не идёт остановка.
+   */
+  private async setupConsumer(
+    registration: ConsumerRegistration,
+    channel: ConfirmChannel,
+  ): Promise<void> {
+    registration.channel = channel;
+    registration.active = undefined;
+    channel.once('close', () => {
+      // Закрытие старого канала может прийти уже после открытия нового: его не трогаем.
+      if (registration.channel === channel) {
+        registration.channel = undefined;
+        registration.active = undefined;
+      }
+    });
+    await assertTopology(channel);
+    await channel.prefetch(this.config.rabbitmq.prefetch);
+    await this.subscribe(registration);
   }
 
   /** Подписывается на текущем канале, если подписки нет, нет паузы и не идёт остановка. */

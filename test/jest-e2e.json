@@ -24,6 +24,13 @@
     ]
   },
   "transformIgnorePatterns": ["/node_modules/(?!promise-breaker/)"],
+  "maxWorkers": 1,
+  "collectCoverageFrom": [
+    "src/**/*.ts",
+    "!src/infrastructure/database/generated/**",
+    "!src/main.ts"
+  ],
+  "coverageDirectory": "<rootDir>/coverage/e2e",
   "globalSetup": "<rootDir>/test/support/global-setup.ts",
   "setupFiles": ["<rootDir>/test/support/setup-env.ts"],
   "testTimeout": 60000

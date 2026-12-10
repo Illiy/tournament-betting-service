@@ -19,6 +19,11 @@ export class TcpProxy {
     return this.listenPort;
   }
 
+  /** Прокси принимает соединения: не «оборван» через cut(). */
+  get isOpen(): boolean {
+    return this.server !== undefined;
+  }
+
   async start(): Promise<void> {
     const server = createServer((client) => {
       const upstream = connect(this.targetPort, this.targetHost);

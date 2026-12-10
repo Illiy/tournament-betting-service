@@ -147,3 +147,27 @@ export class PausingPlayerScoresRepository extends PlayerScoresRepository {
     }
   }
 }
+
+/**
+ * Все начисления ждут release(): транзакции открыты, сообщения в обработке и не подтверждены.
+ * Так тест начинает остановку процесса, точно зная, сколько сообщений в полёте (§22.4).
+ */
+export class HoldingPlayerScoresRepository extends PlayerScoresRepository {
+  private readonly gate = new LockHold();
+  /** Сколько начислений сейчас ждут release(). */
+  waiting = 0;
+
+  release(): void {
+    this.gate.release();
+  }
+
+  override async credit(tx: TransactionClient, playerId: string, amount: string): Promise<void> {
+    this.waiting += 1;
+    try {
+      await this.gate.hold();
+    } finally {
+      this.waiting -= 1;
+    }
+    await super.credit(tx, playerId, amount);
+  }
+}

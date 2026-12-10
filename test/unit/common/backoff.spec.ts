@@ -10,6 +10,9 @@ describe('backoffWithJitter', () => {
     [1, 20],
     [2, 40],
     [3, 80],
+    // Потолок 500 мс начинает действовать с шестого повтора: 20 × 2^5 = 640.
+    [5, 320],
+    [6, 500],
     [10, 500],
   ])('attempt %i waits less than %i ms', (attempt, ceiling) => {
     jest.spyOn(Math, 'random').mockReturnValue(0.999999);

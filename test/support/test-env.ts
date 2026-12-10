@@ -41,6 +41,22 @@ export function assertTestInfrastructure(env: NodeJS.ProcessEnv = process.env): 
   }
 }
 
+/**
+ * Integration и E2E тесты очищают общие таблицы и очереди, поэтому идут строго по одному
+ * файлу: maxWorkers: 1 в конфигурации Jest. Эта проверка останавливает запуск, если число
+ * worker'ов увеличили из командной строки (--maxWorkers): иначе файлы мешали бы друг другу.
+ * При последовательном запуске Jest задаёт JEST_WORKER_ID=1.
+ */
+export function assertSerialRun(env: NodeJS.ProcessEnv = process.env): void {
+  const worker = env.JEST_WORKER_ID;
+  if (worker !== undefined && worker !== '1') {
+    throw new Error(
+      `Integration and E2E tests share one database and one broker and must run serially, ` +
+        `but this is Jest worker ${worker}: do not pass --maxWorkers`,
+    );
+  }
+}
+
 function parseUrl(name: string, value: string | undefined): URL {
   if (!value) {
     throw new Error(`${name} is not set: see .env.test`);
