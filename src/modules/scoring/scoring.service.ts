@@ -1,16 +1,9 @@
 import { Injectable } from '@nestjs/common';
 
 import { ScoreOutOfRangeError } from '../../common/exceptions/event-processing.exceptions';
-import {
-  PreciseDecimal,
-  SCORE_MAX_INTEGER_DIGITS,
-  SCORE_SCALE,
-} from '../../common/utils/decimal.util';
+import { PreciseDecimal, SCORE_LIMIT, SCORE_SCALE } from '../../common/utils/decimal.util';
 import { CurrencyConverterService } from './currency-converter.service';
 import type { ScoreCalculation } from './interfaces/score-calculation.interface';
-
-/** Наименьшее значение, которое уже не помещается в NUMERIC(20,6). */
-const SCORE_LIMIT = new PreciseDecimal(10).pow(SCORE_MAX_INTEGER_DIGITS);
 
 /**
  * Расчёт очков: 1 очко за каждый 1 USD выигрыша (§7.1).

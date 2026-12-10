@@ -21,7 +21,13 @@ export const SCORE_SCALE = 6;
 export const SCORE_MAX_INTEGER_DIGITS = 14;
 
 /**
- * Десятичная строка суммы для NUMERIC(20,8): до 12 цифр целой части и до 8 после точки,
- * без знака и экспоненты (§5.3).
+ * Наименьшее значение, которое уже не помещается в NUMERIC(20,6): 10^14.
+ * Ограничивает и очки одной ставки, и итоговый счёт игрока.
  */
-export const MONEY_AMOUNT_PATTERN = /^\d{1,12}(\.\d{1,8})?$/;
+export const SCORE_LIMIT = new PreciseDecimal(10).pow(SCORE_MAX_INTEGER_DIGITS);
+
+/**
+ * Десятичная строка суммы для NUMERIC(20,8): до 12 цифр целой части и до 8 после точки,
+ * без знака, экспоненты и ведущих нулей (`050.10` — скорее ошибка источника, чем сумма).
+ */
+export const MONEY_AMOUNT_PATTERN = /^(0|[1-9]\d{0,11})(\.\d{1,8})?$/;

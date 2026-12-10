@@ -33,6 +33,9 @@ describe('PlayerIdHeaderPipe', () => {
     ' 550e8400-e29b-41d4-a716-446655440000',
     ['550e8400-e29b-41d4-a716-446655440000', '550e8400-e29b-41d4-a716-446655440001'],
     42,
+    // Nil и Max UUID (RFC 9562) — не идентификаторы игроков.
+    '00000000-0000-0000-0000-000000000000',
+    'ffffffff-ffff-ffff-ffff-ffffffffffff',
   ])('rejects %p', (value) => {
     expect(() => pipe.transform(value)).toThrow(
       new BadRequestException('X-Player-Id header must be a UUID'),

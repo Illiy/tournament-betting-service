@@ -97,6 +97,32 @@ describe('Settlement and rollback on PostgreSQL', () => {
       expect((await findBet(ctx.prisma, event.betId))?.scoreAwarded).toBe('0.000000');
       await expect(playerScore(ctx.prisma, event.playerId)).resolves.toBe('0.000000');
     });
+
+    it('rejects a settlement that would take the player total past NUMERIC(20,6) and applies nothing', async () => {
+      const playerId = uuid();
+      // 1052631578.94736842 BTC × 95000 = 99 999 999 999 999.9999 — наибольшие очки одной ставки.
+      await ctx.settled.handle(
+        settledEvent({ playerId, currency: 'BTC', winAmount: '1052631578.94736842' }),
+      );
+      // Итог 99 999 999 999 999.999999 — последнее значение, которое помещается в NUMERIC(20,6).
+      await expect(
+        ctx.settled.handle(settledEvent({ playerId, winAmount: '0.000099' })),
+      ).resolves.toEqual({ outcome: 'processed' });
+      await expect(playerScore(ctx.prisma, playerId)).resolves.toBe('99999999999999.999999');
+
+      const overflow = settledEvent({ playerId, winAmount: '0.000001' });
+      await expect(ctx.settled.handle(overflow)).rejects.toMatchObject({
+        code: ErrorCode.SCORE_OUT_OF_RANGE,
+        category: 'permanent',
+        details: { playerId, amount: '0.000001' },
+      });
+
+      // Транзакция откатилась целиком: ни ставки, ни записи журнала, ни регистрации в inbox.
+      await expect(playerScore(ctx.prisma, playerId)).resolves.toBe('99999999999999.999999');
+      await expect(findBet(ctx.prisma, overflow.betId)).resolves.toBeNull();
+      await expect(ledgerEntries(ctx.prisma, { betId: overflow.betId })).resolves.toEqual([]);
+      await expect(isEventProcessed(ctx.prisma, overflow.eventId)).resolves.toBe(false);
+    });
   });
 
   describe('rollback', () => {

@@ -47,6 +47,9 @@ describe('bet.settled validation', () => {
     ['an uppercase UUID', { betId: '8C8F1E6A-93F5-4B13-9BB0-0E9D7E2A1B01' }],
     ['a UUID of another version', { playerId: '01890a5d-ac96-774b-bcce-b302099a8057' }],
     ['a time zone offset', { settledAt: '2026-12-10T12:00:00+02:00' }],
+    ['the largest offset PostgreSQL accepts', { settledAt: '2026-12-10T12:00:00+15:59' }],
+    ['the smallest offset PostgreSQL accepts', { settledAt: '2026-12-10T12:00:00-15:59' }],
+    ['an amount below one', { winAmount: '0.5' }],
     ['a timestamp without milliseconds', { occurredAt: '2026-12-10T10:00:01Z' }],
   ])('accepts %s', (_case, change) => {
     expect(violations(BetSettledEventDto, { ...settled, ...change })).toEqual([]);
@@ -74,6 +77,25 @@ describe('bet.settled validation', () => {
     ['a date without time', { settledAt: '2026-12-10' }, 'settledAt:isIsoTimestamp'],
     ['a time without zone', { settledAt: '2026-12-10T10:00:00' }, 'settledAt:isIsoTimestamp'],
     ['an impossible date', { settledAt: '2026-02-30T10:00:00Z' }, 'settledAt:isIsoTimestamp'],
+    // PostgreSQL отклоняет смещение больше ±15:59: такое событие отклоняет валидация, а не база.
+    ['an offset of +16:00', { settledAt: '2026-12-10T10:00:00+16:00' }, 'settledAt:isIsoTimestamp'],
+    [
+      'an offset of -16:00',
+      { occurredAt: '2026-12-10T10:00:00-16:00' },
+      'occurredAt:isIsoTimestamp',
+    ],
+    [
+      'an offset of 60 minutes',
+      { settledAt: '2026-12-10T10:00:00+01:60' },
+      'settledAt:isIsoTimestamp',
+    ],
+    // В PostgreSQL нет нулевого года («date/time field value out of range»).
+    ['the year 0000', { settledAt: '0000-01-01T00:00:00Z' }, 'settledAt:isIsoTimestamp'],
+    ['the nil UUID', { eventId: '00000000-0000-0000-0000-000000000000' }, 'eventId:isAnyUuid'],
+    ['the max UUID', { playerId: 'FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF' }, 'playerId:isAnyUuid'],
+    ['a leading zero', { winAmount: '050.10' }, 'winAmount:isMoneyAmount'],
+    ['two zeros', { winAmount: '00' }, 'winAmount:isMoneyAmount'],
+    ['a stake with a leading zero', { stake: '01.00' }, 'stake:isPositiveMoneyAmount'],
     ['a wrong event type', { eventType: 'bet.rollback' }, 'eventType:equals'],
   ])('rejects %s', (_case, change, violation) => {
     expect(violations(BetSettledEventDto, { ...settled, ...change })).toContain(violation);

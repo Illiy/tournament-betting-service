@@ -85,6 +85,17 @@ function message(payload: unknown, options: MessageOptions = {}): ConsumeMessage
   } as unknown as ConsumeMessage;
 }
 
+/**
+ * Заголовки копии, вернувшейся из retry-очереди: номер попытки и запись брокера x-death
+ * о том, что сообщение истекло в этой очереди.
+ */
+function retried(attempt: unknown, retryQueue: string): Record<string, unknown> {
+  return {
+    [HEADERS.retryAttempt]: attempt,
+    'x-death': [{ queue: retryQueue, reason: 'expired', count: 1, exchange: 'bet.events.retry' }],
+  };
+}
+
 type Controls = { [K in keyof MessageControls]: jest.Mock };
 
 /**
@@ -450,6 +461,43 @@ describe('BetEventConsumer', () => {
       expect(logs.raw.join('\n')).not.toContain('DROP TABLE');
     });
 
+    it.each([
+      [
+        'an event that occurred in the future',
+        () => ({ ...settled, occurredAt: new Date(Date.now() + 10 * 60_000).toISOString() }),
+        ['occurredAt:notInFuture'],
+      ],
+      [
+        'a bet settled after the event was published',
+        () => ({ ...settled, settledAt: '2026-12-10T10:10:01.000Z' }),
+        ['settledAt:notAfterOccurredAt'],
+      ],
+    ])('rejects %s as a validation failure', async (_case, payload, violations) => {
+      const controls = await deliver(QUEUES.settled, message(payload()));
+
+      expectOnly(controls, 'reject');
+      expect(settledHandler.handle).not.toHaveBeenCalled();
+      expect(logs.withMessage('Failed to process bet event')).toEqual([
+        expect.objectContaining({
+          errorCode: ErrorCode.VALIDATION_FAILED,
+          reason: 'permanent',
+          violations,
+        }),
+      ]);
+    });
+
+    it('accepts small clock differences between the source and the service', async () => {
+      const soon = new Date(Date.now() + 60_000).toISOString();
+      const controls = await deliver(
+        QUEUES.settled,
+        message({ ...settled, occurredAt: soon, settledAt: soon }),
+      );
+      await deliver(QUEUES.settled, message({ ...settled, settledAt: '2026-12-10T10:04:00.000Z' }));
+
+      expectOnly(controls, 'ack');
+      expect(settledHandler.handle).toHaveBeenCalledTimes(2);
+    });
+
     it('logs which rules failed, not the values', async () => {
       await deliver(QUEUES.settled, message({ ...settled, winAmount: 'SECRET-VALUE', stake: '0' }));
 
@@ -527,7 +575,7 @@ describe('BetEventConsumer', () => {
 
       await deliver(
         QUEUES.rollback,
-        message(rollback, { headers: { [HEADERS.retryAttempt]: header } }),
+        message(rollback, { headers: retried(header, QUEUES.rollbackRetry) }),
       );
 
       expect(rabbitmq.publishRetry).toHaveBeenCalledWith(
@@ -536,12 +584,42 @@ describe('BetEventConsumer', () => {
       );
     });
 
+    it.each([
+      ['without x-death', { [HEADERS.retryAttempt]: 3 }],
+      ['with x-death of another queue', retried(3, QUEUES.settledRetry)],
+      [
+        'rejected rather than expired in the retry queue',
+        {
+          [HEADERS.retryAttempt]: 3,
+          'x-death': [{ queue: QUEUES.rollbackRetry, reason: 'rejected', count: 1 }],
+        },
+      ],
+    ])('ignores x-retry-attempt set by the producer (%s)', async (_case, headers) => {
+      rollbackHandler.handle.mockRejectedValue(new BetNotFoundError(rollback.betId));
+
+      const controls = await deliver(QUEUES.rollback, message(rollback, { headers }));
+
+      // Первая временная ошибка — первая попытка, а не DLQ.
+      expectOnly(controls, 'ack');
+      expect(rabbitmq.publishRetry).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ attempt: 1 }),
+      );
+      expect(
+        logs.withMessage(
+          'Ignored x-retry-attempt of a message that did not come from the retry queue',
+        ),
+      ).toEqual([
+        expect.objectContaining({ level: 'warn', retryAttemptHeader: 3, retryAttempt: 0 }),
+      ]);
+    });
+
     it('sends the message to the DLQ when retries are exhausted', async () => {
       rollbackHandler.handle.mockRejectedValue(new BetNotFoundError(rollback.betId));
 
       const controls = await deliver(
         QUEUES.rollback,
-        message(rollback, { headers: { [HEADERS.retryAttempt]: 3 } }),
+        message(rollback, { headers: retried(3, QUEUES.rollbackRetry) }),
       );
 
       expectOnly(controls, 'reject');
@@ -672,7 +750,7 @@ describe('BetEventConsumer', () => {
 
       const controls = await deliver(
         QUEUES.settled,
-        message(settled, { headers: { [HEADERS.retryAttempt]: 3 } }),
+        message(settled, { headers: retried(3, QUEUES.settledRetry) }),
       );
 
       expectOnly(controls, 'requeue');

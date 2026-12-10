@@ -19,12 +19,13 @@ import type {
   MetricsService,
   ProcessingOutcome,
 } from '../../../infrastructure/metrics/metrics.service';
-import { HEADERS } from '../../../infrastructure/rabbitmq/rabbitmq.constants';
+import { HEADERS, RETRY_QUEUE_BY_QUEUE } from '../../../infrastructure/rabbitmq/rabbitmq.constants';
 import type {
   MessageControls,
   RabbitMQService,
 } from '../../../infrastructure/rabbitmq/rabbitmq.service';
 import type { ConsumptionGuard } from '../consumption-guard.service';
+import { eventTimeViolations } from '../event-time';
 import {
   type BetEvent,
   ENVELOPE_FIELDS,
@@ -95,17 +96,30 @@ export abstract class BetEventConsumer<TEvent extends BetEvent> implements OnApp
 
   private async onMessage(message: ConsumeMessage, controls: MessageControls): Promise<void> {
     const startedAt = process.hrtime.bigint();
-    const retryAttempt = readRetryAttempt(message);
+    const receivedAtMs = Date.now();
+    const headerAttempt = readRetryAttemptHeader(message);
+    const retryAttempt = cameFromRetryQueue(message, RETRY_QUEUE_BY_QUEUE[this.queue])
+      ? headerAttempt
+      : 0;
     const amqpCorrelationId = amqpCorrelationIdOf(message);
     this.metrics.betEventsReceived.inc({ event_type: this.eventType });
 
     await this.logger.runInContext(
       async () => {
+        if (headerAttempt > retryAttempt) {
+          // Номер попытки ставит только сам сервис при публикации копии для retry. У сообщения,
+          // которое не возвращалось из retry-очереди, заголовок выставил producer: ему не верим,
+          // иначе x-retry-attempt: 5 отправил бы событие в DLQ при первой временной ошибке.
+          this.logger.warn(
+            { retryAttemptHeader: headerAttempt },
+            'Ignored x-retry-attempt of a message that did not come from the retry queue',
+          );
+        }
         let outcome: ProcessingOutcome = 'dead_lettered';
         try {
           let result: HandlerResult;
           try {
-            const event = this.validate(decode(message), message, amqpCorrelationId);
+            const event = this.validate(decode(message), message, amqpCorrelationId, receivedAtMs);
             result = await this.handler.handle(event);
           } catch (error) {
             outcome = await this.onFailure(message, controls, error, retryAttempt, startedAt);
@@ -251,11 +265,12 @@ export abstract class BetEventConsumer<TEvent extends BetEvent> implements OnApp
     return 'dead_lettered';
   }
 
-  /** Формат, тип события, структура и семантика (§5.1–5.3, DEC-016). */
+  /** Формат, тип события, структура, время и семантика (§5.1–5.3, DEC-016, DEC-023). */
   private validate(
     payload: Record<string, unknown>,
     message: ConsumeMessage,
     amqpCorrelationId: string | undefined,
+    receivedAtMs: number,
   ): TEvent {
     // Идентификаторы попадают в контекст лога до проверки события: так в логе видно,
     // какое именно событие отклонено (§22.2). Только корректные UUID — остальные
@@ -288,6 +303,13 @@ export abstract class BetEventConsumer<TEvent extends BetEvent> implements OnApp
     if (errors.length > 0) {
       throw new InvalidEventError(ErrorCode.VALIDATION_FAILED, 'Event failed validation', {
         violations: summarize(errors),
+      });
+    }
+
+    const timeViolations = eventTimeViolations(event, receivedAtMs);
+    if (timeViolations.length > 0) {
+      throw new InvalidEventError(ErrorCode.VALIDATION_FAILED, 'Event failed validation', {
+        violations: timeViolations,
       });
     }
 
@@ -397,10 +419,29 @@ function summarize(errors: ValidationError[], prefix = ''): string[] {
   });
 }
 
-function readRetryAttempt(message: ConsumeMessage): number {
+/** Значение заголовка x-retry-attempt: целое больше нуля, иначе 0. */
+function readRetryAttemptHeader(message: ConsumeMessage): number {
   const value: unknown = message.properties.headers?.[HEADERS.retryAttempt];
   const attempt = typeof value === 'number' ? value : Number(value);
   return Number.isInteger(attempt) && attempt > 0 ? attempt : 0;
+}
+
+/**
+ * Сообщение вернулось из retry-очереди своего типа: брокер записал в x-death, что оно истекло
+ * (TTL) именно там. Только у таких сообщений x-retry-attempt выставил сам сервис.
+ */
+function cameFromRetryQueue(message: ConsumeMessage, retryQueue: string | undefined): boolean {
+  const deaths: unknown = message.properties.headers?.['x-death'];
+  if (retryQueue === undefined || !Array.isArray(deaths)) {
+    return false;
+  }
+  return deaths.some((death: unknown) => {
+    if (typeof death !== 'object' || death === null) {
+      return false;
+    }
+    const { queue, reason } = death as { queue?: unknown; reason?: unknown };
+    return queue === retryQueue && reason === 'expired';
+  });
 }
 
 /** trace-id из W3C traceparent (§22.8): связывает логи consumer'а с публикацией. */

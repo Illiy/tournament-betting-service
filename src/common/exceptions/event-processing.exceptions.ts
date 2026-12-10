@@ -48,6 +48,22 @@ export class ScoreOutOfRangeError extends EventProcessingError {
   }
 }
 
+/**
+ * Итоговый счёт игрока после CREDIT не поместился бы в NUMERIC(20,6). Очки одной ставки
+ * меньше 10^14, а сумма многих ставок — нет. Повтор даст тот же результат: событие в DLQ,
+ * транзакция откатывается целиком.
+ */
+export class TotalScoreOutOfRangeError extends EventProcessingError {
+  readonly category = 'permanent' as const;
+
+  constructor(playerId: string, amount: string) {
+    super(ErrorCode.SCORE_OUT_OF_RANGE, 'Player total score would not fit NUMERIC(20,6)', {
+      playerId,
+      amount,
+    });
+  }
+}
+
 /** Конфликт бизнес-состояния ставки (§8.4, §21.3). */
 export class BusinessConflictError extends EventProcessingError {
   readonly category = 'conflict' as const;

@@ -37,6 +37,15 @@ export const ROUTING_KEY_BY_QUEUE: Readonly<Record<string, string>> = {
   [QUEUES.rollback]: ROUTING_KEYS.rollback,
 };
 
+/**
+ * Очередь отложенного повтора каждой основной очереди. Номеру попытки из заголовка
+ * x-retry-attempt верят, только если сообщение вернулось именно из неё (запись x-death брокера).
+ */
+export const RETRY_QUEUE_BY_QUEUE: Readonly<Record<string, string>> = {
+  [QUEUES.settled]: QUEUES.settledRetry,
+  [QUEUES.rollback]: QUEUES.rollbackRetry,
+};
+
 /** Заголовки AMQP, которые выставляет и читает приложение. */
 export const HEADERS = {
   /** Номер повторной попытки обработки (0 — первая доставка). */
