@@ -23,7 +23,8 @@ import { EventsConsumerModule } from '../../api/src/modules/events/events-consum
     LoggerModule.forRoot(),
     MetricsModule.forWorker(),
     DatabaseModule,
-    RabbitMQModule,
+    // Worker — единственный процесс, который объявляет топологию RabbitMQ (§31.4).
+    RabbitMQModule.forWorker(),
     EventsConsumerModule,
     HealthModule.forWorker(),
   ],

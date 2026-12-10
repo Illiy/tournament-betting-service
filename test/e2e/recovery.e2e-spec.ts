@@ -209,6 +209,31 @@ describe('Recovery', () => {
         expect(left?.headers[HEADERS.redriveCount]).toBeUndefined();
       });
     });
+
+    it('returns an event that fails again only once per run', async () => {
+      await withApp({}, async (app) => {
+        await resetDatabase(app.prisma);
+        const invalid = settledEvent({ currency: 'GBP' });
+        await registerPlayersOf(app.prisma, invalid);
+        await app.producer.publish(invalid);
+        await waitForDeadLetters(1);
+
+        // Курсы не исправлены: Worker сразу снова отклоняет событие и кладёт новую копию в
+        // конец DLQ, пока команда ещё работает. Эту копию команда в том же запуске не берёт.
+        const report = await app.api.get(DeadLetterRedriveService).redrive({
+          limit: 100,
+          scanLimit: 1000,
+          dryRun: false,
+          authorization: { actor: 'e2e-operator', reason: 'Replay before the fix' },
+        });
+
+        expect(report).toMatchObject({ scanned: 1, redriven: 1 });
+        await waitForDeadLetters(1);
+        const [back] = await broker.takeDeadLetters(1);
+        expect(back?.messageId).toBe(invalid.eventId);
+        expect(back?.headers[HEADERS.redriveCount]).toBe(1);
+      });
+    });
   });
 
   it('retries an event whose transaction did not get a row lock in time', async () => {

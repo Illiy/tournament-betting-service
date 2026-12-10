@@ -17,7 +17,8 @@
  * occurredAt: eventId передаётся в AMQP messageId, betVersion — в заголовке x-bet-version,
  * время события — в AMQP timestamp.
  *
- * В контейнере: docker compose exec worker node dist/scripts/publish-settled.js [опции]
+ * В контейнере — сервис cli со своим пользователем RabbitMQ (`--no-deps`, если стек уже поднят):
+ *   docker compose run --rm cli apps/api/dist/scripts/publish-settled.js [опции]
  * Результат публикации печатается в stdout в виде JSON; брокер не принял событие — код выхода 1.
  */
 
@@ -57,7 +58,7 @@ useCliLogLevel();
     ConfigModule.forRoot(configModuleOptions('cli')),
     CliLogModule,
     LoggerModule.forRoot(),
-    RabbitMQModule,
+    RabbitMQModule.forCli(),
   ],
   providers: [BetEventProducer],
 })

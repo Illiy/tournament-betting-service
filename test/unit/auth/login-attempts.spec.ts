@@ -1,44 +1,172 @@
-import { LoginAttemptsService } from '../../../apps/api/src/modules/auth/login-attempts.service';
+import type { PinoLogger } from 'nestjs-pino';
+
+import type { PrismaService } from '../../../apps/api/src/infrastructure/database/prisma.service';
+import {
+  loginAttemptKeyOf,
+  LoginAttemptsService,
+} from '../../../apps/api/src/modules/auth/login-attempts.service';
 import { unitConfig } from '../../support/unit';
 
-/** §23.6: временная блокировка входа после серии неудачных попыток. */
+type RawCall = [TemplateStringsArray, ...unknown[]];
+
+/** PrismaService без PostgreSQL: тест задаёт ответы и видит SQL и его параметры. */
+function fakeDatabase() {
+  const queryRaw = jest.fn((..._call: RawCall): Promise<unknown[]> => Promise.resolve([]));
+  const executeRaw = jest.fn((..._call: RawCall): Promise<number> => Promise.resolve(0));
+  return {
+    prisma: { api: { $queryRaw: queryRaw, $executeRaw: executeRaw } } as unknown as PrismaService,
+    queryRaw,
+    executeRaw,
+  };
+}
+
+const sqlOf = (call: RawCall | undefined): string => (call?.[0] ?? []).join('$');
+const valuesOf = (call: RawCall | undefined): unknown[] => call?.slice(1) ?? [];
+
+/**
+ * §23.11: блокировка входа по email. Семантику окна, блокировки, параллельных неудач и нескольких
+ * экземпляров API проверяет integration-тест на PostgreSQL (test/integration/rate-limits.spec.ts);
+ * здесь — то, что сервис передаёт в базу, и фоновая очистка.
+ */
 describe('LoginAttemptsService', () => {
   const config = unitConfig({ AUTH_LOGIN_MAX_FAILURES: '3', AUTH_LOGIN_LOCKOUT_SECONDS: '60' });
   const email = 'player@example.com';
+  let database: ReturnType<typeof fakeDatabase>;
+  let logger: { warn: jest.Mock };
+  let attempts: LoginAttemptsService;
 
-  it('locks the email after loginMaxFailures failures for loginLockoutSeconds', () => {
-    const attempts = new LoginAttemptsService(config);
-    const start = 1_000_000;
-
-    expect(attempts.recordFailure(email, start)).toBe(false);
-    expect(attempts.recordFailure(email, start + 1)).toBe(false);
-    expect(attempts.lockedForSeconds(email, start + 2)).toBe(0);
-    expect(attempts.recordFailure(email, start + 2)).toBe(true);
-
-    expect(attempts.lockedForSeconds(email, start + 3)).toBe(60);
-    expect(attempts.lockedForSeconds(email, start + 2 + 59_000)).toBe(1);
-    expect(attempts.lockedForSeconds(email, start + 2 + 60_000)).toBe(0);
-    // Другой email не затронут.
-    expect(attempts.lockedForSeconds('other@example.com', start + 3)).toBe(0);
+  beforeEach(() => {
+    database = fakeDatabase();
+    logger = { warn: jest.fn() };
+    attempts = new LoginAttemptsService(database.prisma, config, logger as unknown as PinoLogger);
   });
 
-  it('starts a new window after the old one passes', () => {
-    const attempts = new LoginAttemptsService(config);
-
-    attempts.recordFailure(email, 0);
-    attempts.recordFailure(email, 1);
-    // Через окно счёт начинается заново: третья неудача не блокирует.
-    expect(attempts.recordFailure(email, 61_000)).toBe(false);
-    expect(attempts.lockedForSeconds(email, 61_001)).toBe(0);
+  afterEach(async () => {
+    await attempts.onApplicationShutdown();
+    jest.restoreAllMocks();
   });
 
-  it('resets the counter after a successful login', () => {
-    const attempts = new LoginAttemptsService(config);
+  it('keys rows by the SHA-256 of the email: the address itself never reaches the database', async () => {
+    database.queryRaw.mockResolvedValue([{ locked_now: false }]);
 
-    attempts.recordFailure(email, 0);
-    attempts.recordFailure(email, 1);
-    attempts.reset(email);
+    await attempts.lockedForSeconds(email);
+    await attempts.recordFailure(email);
+    await attempts.reset(email);
 
-    expect(attempts.recordFailure(email, 2)).toBe(false);
+    // SHA-256 строки 'player@example.com' (hex), посчитанный независимо от кода сервиса.
+    const key = '46b06dcd1ce7d8bdf29ce2677575bd21fd7b3879416d5b810dcc78b77e932b02';
+    expect(loginAttemptKeyOf(email)).toBe(key);
+    const calls = [...database.queryRaw.mock.calls, ...database.executeRaw.mock.calls];
+    for (const call of calls) {
+      expect(JSON.stringify(valuesOf(call))).not.toContain(email);
+    }
+    expect(valuesOf(database.queryRaw.mock.calls[0])).toEqual([key]);
+    expect(valuesOf(database.queryRaw.mock.calls[1])[0]).toBe(key);
+    const resetCall = database.executeRaw.mock.calls.find((call) =>
+      sqlOf(call).includes('WHERE email_hash = $'),
+    );
+    expect(valuesOf(resetCall)).toEqual([key]);
+  });
+
+  it('returns the remaining lock from the database, 0 without a lock', async () => {
+    database.queryRaw.mockResolvedValueOnce([{ seconds: 42 }]).mockResolvedValueOnce([]);
+
+    await expect(attempts.lockedForSeconds(email)).resolves.toBe(42);
+    await expect(attempts.lockedForSeconds(email)).resolves.toBe(0);
+    expect(sqlOf(database.queryRaw.mock.calls[0])).toContain('locked_until > NOW()');
+  });
+
+  it('records a failure in one atomic upsert with the configured limits', async () => {
+    database.queryRaw.mockResolvedValueOnce([{ locked_now: true }]);
+
+    await expect(attempts.recordFailure(email)).resolves.toBe(true);
+
+    expect(database.queryRaw).toHaveBeenCalledTimes(1);
+    const call = database.queryRaw.mock.calls[0];
+    expect(sqlOf(call)).toContain('INSERT INTO login_attempts');
+    expect(sqlOf(call)).toContain('ON CONFLICT (email_hash) DO UPDATE');
+    expect(valuesOf(call)).toEqual(expect.arrayContaining([loginAttemptKeyOf(email), 3, 60]));
+    // Ни email, ни другие значения из запроса клиента не попадают в текст SQL.
+    expect(sqlOf(call)).not.toContain(email);
+  });
+
+  it('reports no new lock when the upsert does not lock', async () => {
+    database.queryRaw.mockResolvedValueOnce([{ locked_now: false }]);
+
+    await expect(attempts.recordFailure(email)).resolves.toBe(false);
+  });
+
+  it('deletes expired rows in the background at most once a minute per process', async () => {
+    let now = 1_000_000;
+    jest.spyOn(Date, 'now').mockImplementation(() => now);
+    database.queryRaw.mockResolvedValue([{ locked_now: false }]);
+    const sweeps = () =>
+      database.executeRaw.mock.calls.filter((call) => sqlOf(call).includes('expires_at < NOW()'))
+        .length;
+
+    await attempts.recordFailure(email);
+    await attempts.onApplicationShutdown();
+    expect(sweeps()).toBe(1);
+
+    now += 59_999;
+    await attempts.recordFailure(email);
+    await attempts.onApplicationShutdown();
+    expect(sweeps()).toBe(1);
+
+    now += 1;
+    await attempts.recordFailure(email);
+    await attempts.onApplicationShutdown();
+    expect(sweeps()).toBe(2);
+  });
+
+  it('logs a failed cleanup without failing the login attempt', async () => {
+    database.queryRaw.mockResolvedValue([{ locked_now: false }]);
+    database.executeRaw.mockRejectedValueOnce(new Error('connection lost'));
+
+    await expect(attempts.recordFailure(email)).resolves.toBe(false);
+    await attempts.onApplicationShutdown();
+
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ errorMessage: 'connection lost' }),
+      'Failed to delete expired login attempts',
+    );
+  });
+
+  it('deletes in batches until a batch is not full, at most 20 batches', async () => {
+    database.executeRaw
+      .mockResolvedValueOnce(1_000)
+      .mockResolvedValueOnce(1_000)
+      .mockResolvedValueOnce(7);
+
+    await expect(attempts.sweepExpired()).resolves.toBe(2_007);
+    expect(database.executeRaw).toHaveBeenCalledTimes(3);
+    expect(valuesOf(database.executeRaw.mock.calls[0])).toEqual([1_000]);
+
+    database.executeRaw.mockReset();
+    database.executeRaw.mockResolvedValue(1_000);
+    await expect(attempts.sweepExpired()).resolves.toBe(20_000);
+    expect(database.executeRaw).toHaveBeenCalledTimes(20);
+  });
+
+  it('waits for a running cleanup on shutdown', async () => {
+    let finish: (count: number) => void = () => undefined;
+    database.queryRaw.mockResolvedValue([{ locked_now: false }]);
+    database.executeRaw.mockReturnValueOnce(
+      new Promise<number>((resolve) => {
+        finish = resolve;
+      }),
+    );
+    await attempts.recordFailure(email);
+
+    let closed = false;
+    const shutdown = attempts.onApplicationShutdown().then(() => {
+      closed = true;
+    });
+    await Promise.resolve();
+    expect(closed).toBe(false);
+
+    finish(0);
+    await shutdown;
+    expect(closed).toBe(true);
   });
 });

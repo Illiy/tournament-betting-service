@@ -37,8 +37,14 @@ export interface AuthResult {
   refreshToken: string;
 }
 
+/** Новая сессия: её id попадает в claim `sid` access token, refresh token — в cookie. */
+interface StartedSession {
+  sessionId: string;
+  refreshToken: string;
+}
+
 type RotationOutcome =
-  | { kind: 'rotated'; user: PublicUser; refreshToken: string }
+  | { kind: 'rotated'; user: PublicUser; session: StartedSession }
   | { kind: 'invalid' }
   | { kind: 'reused'; userId: string; revokedSession: boolean }
   | { kind: 'blocked'; userId: string; revokedSession: boolean };
@@ -90,15 +96,18 @@ export class AuthService {
    */
   async register(credentials: Credentials, client: ClientInfo): Promise<AuthResult> {
     const passwordHash = await this.hasher.hash(credentials.password);
-    const { user, refreshToken } = await this.transactions.run(async (tx) => {
+    const { user, session } = await this.transactions.run(async (tx) => {
       const created = await this.users.registerPlayer(
         { email: credentials.email, passwordHash },
         tx,
       );
-      return { user: created, refreshToken: await this.startSession(tx, created.id, client) };
+      return { user: created, session: await this.startSession(tx, created.id, client) };
     });
-    this.logger.info({ securityEvent: 'auth.register', userId: user.id }, 'Player registered');
-    return this.issue(user, refreshToken);
+    this.logger.info(
+      { securityEvent: 'auth.register', userId: user.id, sessionId: session.sessionId },
+      'Player registered',
+    );
+    return this.issue(user, session);
   }
 
   /**
@@ -110,7 +119,7 @@ export class AuthService {
     this.metrics.loginAttempts.inc();
     const email = normalizeEmail(credentials.email);
 
-    const lockedFor = this.loginAttempts.lockedForSeconds(email);
+    const lockedFor = await this.loginAttempts.lockedForSeconds(email);
     if (lockedFor > 0) {
       this.metrics.loginFailures.inc({ reason: 'locked' });
       throw new ApiException(
@@ -128,7 +137,7 @@ export class AuthService {
       : await this.hasher.verifyDummy(credentials.password);
 
     if (!user || !passwordValid) {
-      const lockedNow = this.loginAttempts.recordFailure(email);
+      const lockedNow = await this.loginAttempts.recordFailure(email);
       this.metrics.loginFailures.inc({ reason: 'invalid_credentials' });
       this.logger.warn(
         { securityEvent: 'auth.login_failed', knownUser: user !== null, lockedNow },
@@ -145,12 +154,13 @@ export class AuthService {
       throw accountBlocked();
     }
 
-    this.loginAttempts.reset(email);
-    const refreshToken = await this.transactions.run((tx) =>
-      this.startSession(tx, user.id, client),
+    await this.loginAttempts.reset(email);
+    const session = await this.transactions.run((tx) => this.startSession(tx, user.id, client));
+    this.logger.info(
+      { securityEvent: 'auth.login', userId: user.id, sessionId: session.sessionId },
+      'User logged in',
     );
-    this.logger.info({ securityEvent: 'auth.login', userId: user.id }, 'User logged in');
-    return this.issue(user, refreshToken);
+    return this.issue(user, session);
   }
 
   /**
@@ -179,7 +189,7 @@ export class AuthService {
     switch (outcome.kind) {
       case 'rotated':
         this.metrics.refreshes.inc({ outcome: 'success' });
-        return this.issue(outcome.user, outcome.refreshToken);
+        return this.issue(outcome.user, outcome.session);
       case 'reused':
         this.metrics.refreshes.inc({ outcome: 'reused' });
         this.metrics.refreshReuseDetected.inc();
@@ -207,7 +217,11 @@ export class AuthService {
     }
   }
 
-  /** Выход (§23.12): отзывает сессию refresh token из cookie. Идемпотентен. */
+  /**
+   * Выход (§23.12): отзывает сессию refresh token из cookie и её refresh tokens. Access token этой
+   * сессии перестаёт действовать сразу: JwtAuthGuard проверяет сессию `sid` на каждом запросе.
+   * Идемпотентен.
+   */
   async logout(rawToken: string | undefined): Promise<void> {
     if (!rawToken || !isRefreshTokenFormat(rawToken)) {
       return;
@@ -222,7 +236,10 @@ export class AuthService {
     }
   }
 
-  /** Выход со всех устройств: отзыв всех активных сессий пользователя и их токенов. */
+  /**
+   * Выход со всех устройств: отзыв всех активных сессий пользователя и их refresh tokens. Все
+   * выданные access tokens пользователя перестают действовать на следующем же запросе.
+   */
   async logoutAll(userId: string): Promise<number> {
     const revoked = await this.transactions.run((tx) =>
       this.usersRepository.revokeAllSessions(tx, userId),
@@ -285,10 +302,11 @@ export class AuthService {
       throw new RotationConflictError('Refresh token was used concurrently');
     }
     await this.sessions.touchSession(tx, stored.sessionId, ttlDays);
+    // Роль нового access token — текущая роль из БД (прочитана вместе с токеном).
     return {
       kind: 'rotated',
       user: { id: stored.userId, email: stored.email, role: stored.role },
-      refreshToken,
+      session: { sessionId: stored.sessionId, refreshToken },
     };
   }
 
@@ -296,7 +314,7 @@ export class AuthService {
     tx: TransactionClient,
     userId: string,
     client: ClientInfo,
-  ): Promise<string> {
+  ): Promise<StartedSession> {
     const ttlDays = this.config.auth.refreshTokenTtlDays;
     const sessionId = await this.sessions.createSession(tx, {
       userId,
@@ -311,16 +329,21 @@ export class AuthService {
       familyId: randomUUID(),
       ttlDays,
     });
-    return refreshToken;
+    return { sessionId, refreshToken };
   }
 
-  private issue(user: PublicUser, refreshToken: string): AuthResult {
-    const access = this.accessTokens.issue({ id: user.id, role: user.role });
+  /** Access token привязан к сессии (claim `sid`): её отзыв сразу отзывает и токен. */
+  private issue(user: PublicUser, session: StartedSession): AuthResult {
+    const access = this.accessTokens.issue({
+      id: user.id,
+      role: user.role,
+      sessionId: session.sessionId,
+    });
     return {
       user: { id: user.id, email: user.email, role: user.role },
       accessToken: access.token,
       expiresIn: access.expiresIn,
-      refreshToken,
+      refreshToken: session.refreshToken,
     };
   }
 }

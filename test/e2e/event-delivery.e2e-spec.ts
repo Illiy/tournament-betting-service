@@ -180,7 +180,7 @@ describe('Event delivery', () => {
       // Identity — access token; заголовок совместимости в верхнем регистре совпадает с ним.
       const response = await e2e.http
         .get('/api/v1/leaderboard')
-        .set('Authorization', `Bearer ${accessTokenFor(e2e.api, playerId)}`)
+        .set('Authorization', `Bearer ${await accessTokenFor(e2e.api, playerId)}`)
         .set('X-Player-Id', settled.playerId.toUpperCase());
 
       expect(response.status).toBe(200);

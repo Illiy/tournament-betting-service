@@ -18,6 +18,10 @@ import {
   RabbitMQService,
   UnroutableMessageError,
 } from '../../../apps/api/src/infrastructure/rabbitmq/rabbitmq.service';
+import {
+  TopologyNotDeclaredError,
+  VERIFIED_EXCHANGES,
+} from '../../../apps/api/src/infrastructure/rabbitmq/rabbitmq.topology';
 import { metricValue } from '../../support/metrics';
 import { unitConfig } from '../../support/unit';
 
@@ -31,6 +35,9 @@ class FakeChannel extends EventEmitter {
   readonly assertExchange = jest.fn().mockResolvedValue({});
   readonly assertQueue = jest.fn().mockResolvedValue({});
   readonly bindQueue = jest.fn().mockResolvedValue({});
+  /** Пассивные проверки (режим verify): exchange.declare / queue.declare с passive=true. */
+  readonly checkExchange = jest.fn().mockResolvedValue({});
+  readonly checkQueue = jest.fn().mockResolvedValue({ messageCount: 0, consumerCount: 0 });
   readonly prefetch = jest.fn().mockResolvedValue(undefined);
   readonly ack = jest.fn();
   readonly nack = jest.fn();
@@ -96,6 +103,8 @@ class FakeWrapper extends EventEmitter {
   /** Канал не открывается: waitForConnect не завершается. */
   disconnected = false;
   readonly close = jest.fn(() => Promise.resolve());
+  /** Завершение setup первого канала: обёртка не отправляет публикации, пока он не завершён. */
+  setupDone: Promise<void> = Promise.resolve();
 
   readonly publish = jest.fn(
     (exchange: string, routingKey: string, content: Buffer, options: { headers?: object }) => {
@@ -118,7 +127,7 @@ class FakeWrapper extends EventEmitter {
     super();
     if (setup) {
       this.setups.push(setup);
-      void setup(this.channel);
+      this.setupDone = setup(this.channel);
     }
   }
 
@@ -154,8 +163,12 @@ class FakeConnection extends EventEmitter {
   readonly wrappers: FakeWrapper[] = [];
   connected = true;
   /** Соединение amqplib, которое amqp-connection-manager отдаёт в поле connection. */
-  connection?: { createConfirmChannel: jest.Mock<Promise<FakeChannel>, []> } = {
+  connection?: {
+    createConfirmChannel: jest.Mock<Promise<FakeChannel>, []>;
+    createChannel: jest.Mock<Promise<FakeChannel>, []>;
+  } = {
     createConfirmChannel: jest.fn(() => Promise.resolve(new FakeChannel())),
+    createChannel: jest.fn(() => Promise.resolve(new FakeChannel())),
   };
   readonly close = jest.fn(() => Promise.resolve());
 
@@ -210,7 +223,13 @@ describe('RabbitMQService', () => {
     connection = new FakeConnection();
     metrics = new MetricsService();
     logger = { info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() };
-    service = new RabbitMQService(unitConfig(), logger as unknown as PinoLogger, metrics);
+    // Режим Worker-а: топологию объявляет сам процесс (RabbitMQModule.forWorker()).
+    service = new RabbitMQService(
+      unitConfig(),
+      logger as unknown as PinoLogger,
+      'declare',
+      metrics,
+    );
     service.onModuleInit();
   });
 
@@ -323,7 +342,12 @@ describe('RabbitMQService', () => {
     });
 
     it('refuses to work before initialisation', async () => {
-      const fresh = new RabbitMQService(unitConfig(), logger as unknown as PinoLogger, metrics);
+      const fresh = new RabbitMQService(
+        unitConfig(),
+        logger as unknown as PinoLogger,
+        'declare',
+        metrics,
+      );
 
       expect(fresh.isConnected()).toBe(false);
       await expect(fresh.publishEvent('bet.settled', Buffer.from('{}'), {})).rejects.toThrow(
@@ -696,6 +720,207 @@ describe('RabbitMQService', () => {
     });
   });
 
+  // API и CLI (RabbitMQModule.forApi() / forCli()): права configure у их пользователей нет,
+  // топологию объявляет Worker (§31.4).
+  describe('topology mode verify (API, CLI)', () => {
+    let verifier: RabbitMQService;
+    /** Ответ брокера на пассивную проверку отсутствующего exchange: канал закрыт с кодом 404. */
+    const NOT_FOUND = Object.assign(
+      new Error(
+        'Operation failed: ExchangeDeclare; 404 (NOT-FOUND) with message ' +
+          `"NOT_FOUND - no exchange 'bet.events' in vhost '/'"`,
+      ),
+      { code: 404 },
+    );
+    const MISSING_REASON = "NOT_FOUND - no exchange 'bet.events' in vhost '/'";
+    const NOT_DECLARED_LOG =
+      'RabbitMQ topology is not declared yet: the Worker declares it; ' +
+      'not ready and not publishing until then';
+
+    const amqplib = (): NonNullable<FakeConnection['connection']> =>
+      connection.connection as NonNullable<FakeConnection['connection']>;
+    /** Каналы пассивных проверок: отдельные от канала публикации. */
+    const checkChannels = async (): Promise<FakeChannel[]> =>
+      Promise.all(
+        amqplib().createChannel.mock.results.map((result) => result.value as Promise<FakeChannel>),
+      );
+    /** Брокер без топологии: каждая следующая проверка получает 404. */
+    const topologyMissing = (): void => {
+      amqplib().createChannel.mockImplementation(() => {
+        const channel = new FakeChannel();
+        channel.checkExchange.mockRejectedValue(NOT_FOUND);
+        return Promise.resolve(channel);
+      });
+    };
+    const topologyDeclared = (): void => {
+      amqplib().createChannel.mockImplementation(() => Promise.resolve(new FakeChannel()));
+    };
+
+    beforeEach(() => {
+      // Свежее соединение: внешний beforeEach уже создал сервис Worker-а на прежнем.
+      connection = new FakeConnection();
+      logger.info.mockClear();
+      logger.warn.mockClear();
+      verifier = new RabbitMQService(
+        unitConfig(),
+        logger as unknown as PinoLogger,
+        'verify',
+        metrics,
+      );
+    });
+
+    it('never declares the topology and checks it passively on a separate channel', async () => {
+      verifier.onModuleInit();
+      await publisher().setupDone;
+
+      // Канал публикации ничего не объявляет: ACCESS_REFUSED закрыл бы его.
+      expect(publisher().channel.assertExchange).not.toHaveBeenCalled();
+      expect(publisher().channel.assertQueue).not.toHaveBeenCalled();
+      expect(publisher().channel.bindQueue).not.toHaveBeenCalled();
+      const [check] = await checkChannels();
+      expect(check?.checkExchange.mock.calls.map(([name]) => name as string)).toEqual([
+        ...VERIFIED_EXCHANGES,
+      ]);
+      // Только bet.events: пассивную проверку брокер разрешает лишь при каком-либо праве на
+      // ресурс, а у API и CLI есть только write на bet.events.
+      expect(VERIFIED_EXCHANGES).toEqual([BET_EVENTS_EXCHANGE]);
+      expect(check?.checkQueue).not.toHaveBeenCalled();
+      expect(check?.close).toHaveBeenCalledTimes(1);
+      expect(verifier.topology).toBe('verify');
+      await expect(verifier.topologyReady()).resolves.toBe(true);
+      expect(logged(logger.info, 'RabbitMQ topology is in place')).toHaveLength(1);
+    });
+
+    it('holds publications until the Worker declares the topology and logs the reason once', async () => {
+      jest.useFakeTimers();
+      topologyMissing();
+      verifier.onModuleInit();
+      let ready = false;
+      void publisher().setupDone.then(() => {
+        ready = true;
+      });
+
+      await jest.advanceTimersByTimeAsync(3_000);
+      expect(ready).toBe(false);
+      await expect(verifier.topologyReady()).resolves.toBe(false);
+      // Проверка раз в секунду, а в логе — одна запись с причиной, без повторов.
+      expect(amqplib().createChannel.mock.calls.length).toBeGreaterThanOrEqual(3);
+      expect(logged(logger.warn, NOT_DECLARED_LOG)).toEqual([
+        { reason: MISSING_REASON, mode: 'verify' },
+      ]);
+      // Канал проверки закрывается, даже когда брокер его уже закрыл (ошибка игнорируется).
+      for (const channel of await checkChannels()) {
+        expect(channel.close).toHaveBeenCalledTimes(1);
+      }
+
+      topologyDeclared();
+      await jest.advanceTimersByTimeAsync(1_000);
+      expect(ready).toBe(true);
+      expect(logged(logger.info, 'RabbitMQ topology is in place')).toHaveLength(1);
+      // Готовность — по результату последней проверки (кеш TTL), без нового канала.
+      const checks = amqplib().createChannel.mock.calls.length;
+      await expect(verifier.topologyReady()).resolves.toBe(true);
+      expect(amqplib().createChannel.mock.calls.length).toBe(checks);
+    });
+
+    it('reports the missing topology instead of a bare timeout to a CLI waiting for it', async () => {
+      jest.useFakeTimers();
+      topologyMissing();
+      verifier.onModuleInit();
+      publisher().disconnected = true;
+
+      const waiting = expect(verifier.waitForConnection(2_000)).rejects.toThrow(
+        new TopologyNotDeclaredError(MISSING_REASON),
+      );
+      await jest.advanceTimersByTimeAsync(2_000);
+      await waiting;
+    });
+
+    it('caches the readiness answer and shares one check between concurrent callers', async () => {
+      jest.useFakeTimers();
+      verifier.onModuleInit();
+      await publisher().setupDone;
+      const before = amqplib().createChannel.mock.calls.length;
+
+      // Кеш действует 5 секунд: readiness опрашивают Docker и Prometheus.
+      await jest.advanceTimersByTimeAsync(5_000);
+      const answers = await Promise.all([verifier.topologyReady(), verifier.topologyReady()]);
+      expect(answers).toEqual([true, true]);
+      expect(amqplib().createChannel.mock.calls.length).toBe(before + 1);
+
+      // Без соединения — не готов, без попытки открыть канал.
+      connection.connected = false;
+      await expect(verifier.topologyReady()).resolves.toBe(false);
+      expect(amqplib().createChannel.mock.calls.length).toBe(before + 1);
+    });
+
+    it('does not blame the topology for other failures of the check', async () => {
+      jest.useFakeTimers();
+      // Например, у пользователя нет ни одного права на проверяемый exchange.
+      const refused =
+        'Operation failed: ExchangeDeclare; 403 (ACCESS-REFUSED) with message ' +
+        `"ACCESS_REFUSED - configure access to exchange 'bet.events' in vhost '/' refused"`;
+      amqplib().createChannel.mockImplementation(() => {
+        const channel = new FakeChannel();
+        channel.checkExchange.mockRejectedValue(Object.assign(new Error(refused), { code: 403 }));
+        return Promise.resolve(channel);
+      });
+      verifier.onModuleInit();
+      publisher().disconnected = true;
+
+      await expect(verifier.topologyReady()).resolves.toBe(false);
+      expect(logged(logger.warn, NOT_DECLARED_LOG)).toEqual([]);
+      expect(
+        logged(
+          logger.warn,
+          'RabbitMQ topology check failed: not ready and not publishing until it passes',
+        ),
+      ).toEqual([{ reason: refused, mode: 'verify' }]);
+      const waiting = verifier.waitForConnection(2_000).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      await jest.advanceTimersByTimeAsync(2_000);
+      const error = await waiting;
+      expect(error).not.toBeInstanceOf(TopologyNotDeclaredError);
+      expect(error).toEqual(new Error(`RabbitMQ topology check failed (${refused})`));
+    });
+
+    it('opens the service channel for dlq:redrive with a passive check only', async () => {
+      verifier.onModuleInit();
+      const channel = (await verifier.openChannel(1_000)) as unknown as FakeChannel;
+
+      expect(channel.assertExchange).not.toHaveBeenCalled();
+      expect(channel.assertQueue).not.toHaveBeenCalled();
+      expect(channel.checkExchange.mock.calls.map(([name]) => name as string)).toEqual([
+        BET_EVENTS_EXCHANGE,
+      ]);
+      expect(channel.checkQueue).not.toHaveBeenCalled();
+    });
+
+    it('closes the service channel and explains when the topology is missing', async () => {
+      verifier.onModuleInit();
+      await publisher().setupDone;
+      const missing = new FakeChannel();
+      missing.checkExchange.mockRejectedValue(NOT_FOUND);
+      amqplib().createConfirmChannel.mockResolvedValueOnce(missing);
+
+      await expect(verifier.openChannel(1_000)).rejects.toThrow(
+        new TopologyNotDeclaredError(MISSING_REASON),
+      );
+      expect(missing.close).toHaveBeenCalledTimes(1);
+    });
+
+    it('refuses to consume: only the Worker consumes messages', async () => {
+      verifier.onModuleInit();
+
+      await expect(verifier.consume(BET_EVENTS_QUEUE, () => Promise.resolve())).rejects.toThrow(
+        'Only the Worker consumes messages: use RabbitMQModule.forWorker()',
+      );
+      expect(connection.wrappers).toHaveLength(1);
+    });
+  });
+
   describe('consuming', () => {
     let controls: MessageControls | undefined;
     let handler: jest.Mock<Promise<void>, [ConsumeMessage, MessageControls]>;
@@ -725,17 +950,37 @@ describe('RabbitMQService', () => {
       expect(service.consumerState()).toBe('active');
     });
 
-    it('takes the prefetch from the configuration', async () => {
-      connection = new FakeConnection();
-      const configured = new RabbitMQService(
-        unitConfig({ RABBITMQ_PREFETCH: '5' }),
-        logger as unknown as PinoLogger,
-        metrics,
-      );
-      configured.onModuleInit();
-      await configured.consume(BET_EVENTS_QUEUE, handler);
+    // Брокер может передать больше одного неподтверждённого сообщения (повторная доставка
+    // после переподключения): обработчики всё равно выполняются строго по одному (§27.5).
+    it('processes delivered messages strictly one at a time in delivery order', async () => {
+      const channel = consumerChannel();
+      const started: number[] = [];
+      const releases: Array<() => void> = [];
+      handler.mockImplementation((delivered: ConsumeMessage, received: MessageControls) => {
+        started.push(delivered.fields.deliveryTag);
+        return new Promise<void>((resolve) => {
+          releases.push(() => {
+            received.ack();
+            resolve();
+          });
+        });
+      });
 
-      expect((connection.wrappers[1] as FakeWrapper).channel.prefetch).toHaveBeenCalledWith(5);
+      channel.deliver(BET_EVENTS_QUEUE, message({}, 1));
+      channel.deliver(BET_EVENTS_QUEUE, message({}, 2));
+      await settle();
+      expect(started).toEqual([1]);
+
+      releases[0]?.();
+      await settle();
+      await settle();
+      expect(started).toEqual([1, 2]);
+      expect(channel.ack).toHaveBeenCalledTimes(1);
+
+      releases[1]?.();
+      await settle();
+      await settle();
+      expect(channel.ack).toHaveBeenCalledTimes(2);
     });
 
     // Канал consumer'а объявляет топологию до подписки: очередь существует к basic.consume.

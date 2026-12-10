@@ -17,7 +17,13 @@
  * сообщения. eventId не меняется: уже применённое событие станет дубликатом (идемпотентность).
  * Возвращайте события только после устранения причины: иначе они снова окажутся в DLQ.
  *
- * В контейнере: docker compose exec worker node apps/api/dist/scripts/redrive-dlq.js [опции]
+ * Один запуск берёт из каждой DLQ не больше сообщений, чем в ней было в начале: событие, которое
+ * после replay снова не прошло обработку, возвращается в DLQ новой копией (x-redrive-count + 1)
+ * и ждёт следующего запуска.
+ *
+ * В контейнере — сервис cli: у его пользователя RabbitMQ есть чтение DLQ, у Worker-а и API нет
+ * (`--no-deps`, если стек уже поднят):
+ *   docker compose run --rm cli apps/api/dist/scripts/redrive-dlq.js [опции]
  * Отчёт печатается в stdout в виде JSON (без payload).
  */
 
@@ -54,7 +60,7 @@ useCliLogLevel();
     ConfigModule.forRoot(configModuleOptions('cli')),
     CliLogModule,
     LoggerModule.forRoot(),
-    RabbitMQModule,
+    RabbitMQModule.forCli(),
   ],
   providers: [PrismaService, DeadLetterRedriveService],
 })

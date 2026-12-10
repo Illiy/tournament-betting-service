@@ -6,7 +6,7 @@ import { MetricsService } from '../../../apps/api/src/infrastructure/metrics/met
 import { AccessTokenService } from '../../../apps/api/src/modules/auth/access-token.service';
 import { AuthMetrics } from '../../../apps/api/src/modules/auth/auth.metrics';
 import { AuthService } from '../../../apps/api/src/modules/auth/auth.service';
-import { LoginAttemptsService } from '../../../apps/api/src/modules/auth/login-attempts.service';
+import type { LoginAttemptsService } from '../../../apps/api/src/modules/auth/login-attempts.service';
 import {
   generateRefreshToken,
   hashRefreshToken,
@@ -23,6 +23,7 @@ import { metricValue } from '../../support/metrics';
 import { unitConfig } from '../../support/unit';
 
 const USER_ID = '550e8400-e29b-41d4-a716-446655440000';
+const SESSION_ID = '7d444840-9dc0-11d1-b245-5ffdce74fad2';
 const PASSWORD = 'correct horse battery staple';
 const CLIENT = { userAgent: 'jest', ipAddress: '127.0.0.1' };
 const TX = { tx: true };
@@ -38,7 +39,39 @@ async function rejectionOf(promise: Promise<unknown>): Promise<ApiException> {
   return error;
 }
 
-/** §23.5–23.12: вход, ротация refresh token, reuse detection, блокировка. */
+/**
+ * LoginAttemptsService без PostgreSQL: та же семантика (неудачи до блокировки, блокировка на
+ * loginLockoutSeconds, сброс после успешного входа) в памяти процесса. SQL самого сервиса
+ * проверяет integration-тест на PostgreSQL.
+ */
+class InMemoryLoginAttempts {
+  private readonly entries = new Map<string, { failures: number; lockedUntil: number }>();
+
+  constructor(private readonly config: AppConfig) {}
+
+  readonly lockedForSeconds = jest.fn((email: string): Promise<number> => {
+    const lockedUntil = this.entries.get(email)?.lockedUntil ?? 0;
+    return Promise.resolve(Math.max(0, Math.ceil((lockedUntil - Date.now()) / 1000)));
+  });
+
+  readonly recordFailure = jest.fn((email: string): Promise<boolean> => {
+    const entry = this.entries.get(email) ?? { failures: 0, lockedUntil: 0 };
+    entry.failures += 1;
+    const lockedNow = entry.failures >= this.config.auth.loginMaxFailures;
+    if (lockedNow) {
+      entry.lockedUntil = Date.now() + this.config.auth.loginLockoutSeconds * 1000;
+    }
+    this.entries.set(email, entry);
+    return Promise.resolve(lockedNow);
+  });
+
+  readonly reset = jest.fn((email: string): Promise<void> => {
+    this.entries.delete(email);
+    return Promise.resolve();
+  });
+}
+
+/** §23.5–23.12: вход, ротация refresh token, reuse detection, блокировка, `sid` сессии. */
 describe('AuthService', () => {
   let config: AppConfig;
   let metrics: MetricsService;
@@ -47,6 +80,8 @@ describe('AuthService', () => {
   let sessions: Record<keyof SessionsRepository, jest.Mock>;
   let hasher: { hash: jest.Mock; verify: jest.Mock; verifyDummy: jest.Mock };
   let logger: { info: jest.Mock; warn: jest.Mock; error: jest.Mock };
+  let loginAttempts: InMemoryLoginAttempts;
+  let tokens: AccessTokenService;
   let auth: AuthService;
 
   beforeEach(() => {
@@ -55,7 +90,7 @@ describe('AuthService', () => {
     users = { registerPlayer: jest.fn(), findById: jest.fn() };
     usersRepository = { findCredentialsByEmail: jest.fn(), revokeAllSessions: jest.fn() };
     sessions = {
-      createSession: jest.fn().mockResolvedValue('session-1'),
+      createSession: jest.fn().mockResolvedValue(SESSION_ID),
       insertRefreshToken: jest.fn().mockResolvedValue('token-new'),
       findForRotation: jest.fn(),
       markUsed: jest.fn().mockResolvedValue(true),
@@ -72,14 +107,16 @@ describe('AuthService', () => {
     const transactions = {
       run: jest.fn((work: (tx: unknown) => Promise<unknown>) => work(TX)),
     };
+    loginAttempts = new InMemoryLoginAttempts(config);
+    tokens = new AccessTokenService(config);
     auth = new AuthService(
       users as unknown as UsersService,
       usersRepository as unknown as UsersRepository,
       sessions,
       transactions as unknown as IamTransactions,
       hasher,
-      new AccessTokenService(config),
-      new LoginAttemptsService(config),
+      tokens,
+      loginAttempts as unknown as LoginAttemptsService,
       new AuthMetrics(metrics),
       config,
       logger as unknown as PinoLogger,
@@ -97,7 +134,7 @@ describe('AuthService', () => {
 
   const stored = (overrides: Partial<StoredRefreshToken> = {}): StoredRefreshToken => ({
     id: 'token-old',
-    sessionId: 'session-1',
+    sessionId: SESSION_ID,
     familyId: 'family-1',
     used: false,
     revoked: false,
@@ -157,6 +194,16 @@ describe('AuthService', () => {
       expect(result.refreshToken).toMatch(/^[A-Za-z0-9_-]{43}$/);
       expect(result.user).toEqual({ id: USER_ID, email: 'player@example.com', role: 'PLAYER' });
       expect(result.expiresIn).toBe(config.auth.jwtAccessTtlSeconds);
+      // Access token привязан к созданной сессии: её отзыв сразу отзывает и токен (§23.12).
+      expect(tokens.verify(result.accessToken)).toMatchObject({
+        id: USER_ID,
+        role: 'PLAYER',
+        sessionId: SESSION_ID,
+      });
+      expect(logger.info).toHaveBeenCalledWith(
+        { securityEvent: 'auth.register', userId: USER_ID, sessionId: SESSION_ID },
+        expect.any(String),
+      );
       expectNoSecretsInLogs(PASSWORD, result.refreshToken, result.accessToken);
     });
   });
@@ -174,8 +221,29 @@ describe('AuthService', () => {
       expect(usersRepository.findCredentialsByEmail).toHaveBeenCalledWith('player@example.com');
       expect(result.user.id).toBe(USER_ID);
       expect(sessions.createSession).toHaveBeenCalled();
+      expect(tokens.verify(result.accessToken)).toMatchObject({
+        id: USER_ID,
+        role: 'PLAYER',
+        sessionId: SESSION_ID,
+      });
+      // Счётчик неудач нормализованного email обнуляется после успешного входа.
+      expect(loginAttempts.lockedForSeconds).toHaveBeenCalledWith('player@example.com');
+      expect(loginAttempts.reset).toHaveBeenCalledWith('player@example.com');
       expect(await metric('auth_login_attempts_total')).toBe(1);
       expectNoSecretsInLogs(PASSWORD, result.refreshToken);
+    });
+
+    it('gives every login its own session: the access tokens carry different sid', async () => {
+      usersRepository.findCredentialsByEmail.mockResolvedValue(credentials());
+      hasher.verify.mockResolvedValue(true);
+      const secondSession = 'e0c4a6d5-6f63-4b44-9c51-8d2d1f0a7b31';
+      sessions.createSession.mockResolvedValueOnce(SESSION_ID).mockResolvedValueOnce(secondSession);
+
+      const first = await auth.login({ email: 'player@example.com', password: PASSWORD }, CLIENT);
+      const second = await auth.login({ email: 'player@example.com', password: PASSWORD }, CLIENT);
+
+      expect(tokens.verify(first.accessToken).sessionId).toBe(SESSION_ID);
+      expect(tokens.verify(second.accessToken).sessionId).toBe(secondSession);
     });
 
     it('gives the same neutral 401 for an unknown email and a wrong password', async () => {
@@ -217,6 +285,12 @@ describe('AuthService', () => {
 
       expect(locked.getStatus()).toBe(429);
       expect(locked.code).toBe('LOGIN_TEMPORARILY_LOCKED');
+      expect(loginAttempts.recordFailure).toHaveBeenCalledTimes(3);
+      expect(loginAttempts.recordFailure).toHaveBeenLastCalledWith('player@example.com');
+      expect(logger.warn).toHaveBeenLastCalledWith(
+        expect.objectContaining({ securityEvent: 'auth.login_failed', lockedNow: true }),
+        expect.any(String),
+      );
       expect(locked.retryAfterSeconds).toBeGreaterThan(0);
       expect(locked.retryAfterSeconds).toBeLessThanOrEqual(120);
       // Во время блокировки пароль даже не проверяется.
@@ -256,17 +330,35 @@ describe('AuthService', () => {
         tokenHash: string;
         familyId: string;
       };
-      expect(inserted).toMatchObject({ sessionId: 'session-1', familyId: 'family-1' });
+      expect(inserted).toMatchObject({ sessionId: SESSION_ID, familyId: 'family-1' });
       expect(inserted.tokenHash).toBe(hashRefreshToken(result.refreshToken));
       expect(result.refreshToken).not.toBe(presented);
       expect(sessions.markUsed).toHaveBeenCalledWith(TX, 'token-old', 'token-new');
       expect(sessions.touchSession).toHaveBeenCalledWith(
         TX,
-        'session-1',
+        SESSION_ID,
         config.auth.refreshTokenTtlDays,
       );
       expect(result.user).toEqual({ id: USER_ID, email: 'player@example.com', role: 'PLAYER' });
+      // Новый access token — в той же сессии: refresh не создаёт сессий.
+      expect(tokens.verify(result.accessToken)).toMatchObject({
+        id: USER_ID,
+        sessionId: SESSION_ID,
+      });
+      expect(sessions.createSession).not.toHaveBeenCalled();
       expect(await metric('auth_refresh_total', { outcome: 'success' })).toBe(1);
+    });
+
+    it('issues the new access token with the current role from the database', async () => {
+      sessions.findForRotation.mockResolvedValue(stored({ role: 'ADMIN' }));
+
+      const result = await auth.refresh(generateRefreshToken());
+
+      expect(result.user.role).toBe('ADMIN');
+      expect(tokens.verify(result.accessToken)).toMatchObject({
+        role: 'ADMIN',
+        sessionId: SESSION_ID,
+      });
     });
 
     it('detects reuse of a used token: revokes the family and the session', async () => {
@@ -278,7 +370,7 @@ describe('AuthService', () => {
       expect(error.getStatus()).toBe(401);
       expect(error.code).toBe('REFRESH_TOKEN_REUSED');
       expect(sessions.revokeFamily).toHaveBeenCalledWith(TX, 'family-1');
-      expect(sessions.revokeSession).toHaveBeenCalledWith(TX, 'session-1');
+      expect(sessions.revokeSession).toHaveBeenCalledWith(TX, SESSION_ID);
       expect(sessions.insertRefreshToken).not.toHaveBeenCalled();
       expect(await metric('auth_refresh_reuse_detected_total')).toBe(1);
       expect(await metric('auth_sessions_revoked_total', { reason: 'reuse' })).toBe(1);
@@ -323,7 +415,7 @@ describe('AuthService', () => {
 
       expect(error.getStatus()).toBe(403);
       expect(error.code).toBe('ACCOUNT_BLOCKED');
-      expect(sessions.revokeSession).toHaveBeenCalledWith(TX, 'session-1');
+      expect(sessions.revokeSession).toHaveBeenCalledWith(TX, SESSION_ID);
       expect(sessions.insertRefreshToken).not.toHaveBeenCalled();
     });
 
@@ -344,7 +436,7 @@ describe('AuthService', () => {
 
       await auth.logout(generateRefreshToken());
 
-      expect(sessions.revokeSession).toHaveBeenCalledWith(TX, 'session-1');
+      expect(sessions.revokeSession).toHaveBeenCalledWith(TX, SESSION_ID);
       expect(await metric('auth_sessions_revoked_total', { reason: 'logout' })).toBe(1);
     });
 

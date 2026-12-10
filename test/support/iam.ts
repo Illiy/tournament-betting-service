@@ -79,14 +79,20 @@ function sessionOf(response: Response, email: string, password: string): HttpSes
   };
 }
 
-/** Регистрация игрока через HTTP: POST /api/v1/auth/register (ожидается 201). */
+/**
+ * Регистрация игрока через HTTP: POST /api/v1/auth/register (ожидается 201). `headers` —
+ * дополнительные заголовки запроса (например, X-Forwarded-For клиента за прокси).
+ */
 export async function registerViaHttp(
   http: HttpAgent,
-  options: { email?: string; password?: string } = {},
+  options: { email?: string; password?: string; headers?: Record<string, string> } = {},
 ): Promise<HttpSession> {
   const email = options.email ?? uniqueEmail();
   const password = options.password ?? TEST_PASSWORD;
-  const response = await http.post('/api/v1/auth/register').send({ email, password });
+  const response = await http
+    .post('/api/v1/auth/register')
+    .set(options.headers ?? {})
+    .send({ email, password });
   if (response.status !== 201) {
     throw new Error(`POST /api/v1/auth/register returned ${response.status}`);
   }
@@ -114,17 +120,56 @@ export function refreshViaHttp(http: HttpAgent, refreshToken: string): request.T
     .set('Cookie', `${REFRESH_COOKIE}=${refreshToken}`);
 }
 
+/** Сессия, созданная тестом без HTTP: строка auth_sessions и access token с её `sid`. */
+export interface TestAccessSession {
+  sessionId: string;
+  accessToken: string;
+}
+
 /**
- * Access token без HTTP: выпускается тем же AccessTokenService, что и у API
- * (тот же секрет, iss, aud). Пользователь с этим id должен существовать для запросов,
- * которые читают базу (рейтинг, /auth/me).
+ * Сессия без HTTP (§23.12): строка auth_sessions, как при входе, и access token с её `sid`,
+ * выпущенный тем же AccessTokenService, что и у API (секрет, iss, aud). JwtAuthGuard проверяет
+ * сессию и пользователя в БД на каждом запросе, поэтому пользователь с этим id должен
+ * существовать. Роль токена по умолчанию — текущая роль пользователя в БД; другая роль даёт
+ * токен с устаревшей ролью (API ответит 403 ROLE_CHANGED).
  */
-export function accessTokenFor(
+export async function createAccessSession(
   app: INestApplicationContext,
   userId: string,
-  role: UserRole = 'PLAYER',
-): string {
-  return app.get(AccessTokenService).issue({ id: userId, role }).token;
+  role?: UserRole,
+): Promise<TestAccessSession> {
+  const rows = await app.get(PrismaService).$queryRaw<
+    Array<{ session_id: string; role: UserRole }>
+  >`
+    WITH session AS (
+      INSERT INTO auth_sessions (user_id, expires_at)
+      SELECT id, NOW() + interval '1 day' FROM users WHERE id = ${userId}::uuid
+      RETURNING id, user_id
+    )
+    SELECT session.id::text AS session_id, users.role::text AS role
+    FROM session
+    JOIN users ON users.id = session.user_id
+  `;
+  const row = rows[0];
+  if (!row) {
+    throw new Error(`User ${userId} does not exist: create it before issuing an access token`);
+  }
+  const { token } = app
+    .get(AccessTokenService)
+    .issue({ id: userId, role: role ?? row.role, sessionId: row.session_id });
+  return { sessionId: row.session_id, accessToken: token };
+}
+
+/**
+ * Access token без HTTP: новая сессия пользователя (см. createAccessSession) и её токен.
+ * Асинхронный: без строки auth_sessions токен API не примет.
+ */
+export async function accessTokenFor(
+  app: INestApplicationContext,
+  userId: string,
+  role?: UserRole,
+): Promise<string> {
+  return (await createAccessSession(app, userId, role)).accessToken;
 }
 
 /** Сервисы IAM на реальном PostgreSQL без HTTP и RabbitMQ (integration-тесты). */

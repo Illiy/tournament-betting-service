@@ -7,8 +7,10 @@ import { ApiErrorCode, ApiException } from '../filters/api-exception';
 import type { AuthenticatedRequest } from './authenticated-user';
 
 /**
- * RBAC (§23.10): маршрут с @Roles(...) доступен только перечисленным ролям. Роль берётся из
- * проверенного access token (JwtAuthGuard выполняется раньше). PLAYER на ADMIN-маршруте → 403.
+ * RBAC (§23.10): маршрут с @Roles(...) доступен только перечисленным ролям. Роль — из
+ * `request.user`, который ставит JwtAuthGuard (выполняется раньше) только после проверки по БД:
+ * она совпадает с текущей ролью пользователя в базе (§23.12), а не просто взята из токена.
+ * PLAYER на ADMIN-маршруте → 403.
  */
 @Injectable()
 export class RolesGuard implements CanActivate {

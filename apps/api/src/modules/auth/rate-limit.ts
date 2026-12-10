@@ -14,6 +14,7 @@ import {
 import { ApiErrorCode, ApiException } from '../../common/filters/api-exception';
 import { appConfig } from '../../config/configuration';
 import { AuthMetrics, AuthMetricsModule, type RateLimitedEndpoint } from './auth.metrics';
+import { PostgresThrottlerStorage } from './postgres-throttler.storage';
 
 const RATE_LIMIT_ENDPOINT = 'iam:rateLimitEndpoint';
 
@@ -49,12 +50,17 @@ const throttlerOf = (context: ExecutionContext): string | undefined => {
  * Лимиты (§23.11): register/login/refresh — config.auth.rateLimitMaxAttempts за
  * config.auth.rateLimitTtlSeconds с одного IP на каждый маршрут; dev-tools — свой лимит.
  *
- * Счётчики в памяти процесса: у каждого экземпляра API свои. IP — `req.ip`: за обратным
- * прокси нужен `trust proxy` Express, иначе все клиенты получат один адрес прокси.
+ * Счётчики — в PostgreSQL (PostgresThrottlerStorage): общие для всех экземпляров API.
+ * IP — `req.ip`: за обратным прокси его определяет настройка TRUST_PROXY (`trust proxy`
+ * Express), иначе все клиенты получили бы один адрес прокси.
  */
-export const throttlerOptions = (config: ConfigType<typeof appConfig>): ThrottlerModuleOptions => ({
+export const throttlerOptions = (
+  config: ConfigType<typeof appConfig>,
+  storage?: ThrottlerStorage,
+): ThrottlerModuleOptions => ({
   // Заголовки X-RateLimit-* не нужны; Retry-After ставит AllExceptionsFilter.
   setHeaders: false,
+  ...(storage ? { storage } : {}),
   throttlers: [
     {
       name: AUTH_THROTTLER,
@@ -105,13 +111,22 @@ export class RateLimitGuard extends ThrottlerGuard {
   }
 }
 
+/** Хранилище счётчиков в PostgreSQL: провайдер для фабрики ThrottlerModule. */
+@Module({
+  providers: [PostgresThrottlerStorage],
+  exports: [PostgresThrottlerStorage],
+})
+export class RateLimitStorageModule {}
+
 /** ThrottlerModule (глобальный) + guard; подключают AuthModule и DevToolsModule. */
 @Module({
   imports: [
     AuthMetricsModule,
     ThrottlerModule.forRootAsync({
-      inject: [appConfig.KEY],
-      useFactory: throttlerOptions,
+      imports: [RateLimitStorageModule],
+      inject: [appConfig.KEY, PostgresThrottlerStorage],
+      useFactory: (config: ConfigType<typeof appConfig>, storage: PostgresThrottlerStorage) =>
+        throttlerOptions(config, storage),
     }),
   ],
   providers: [RateLimitGuard],

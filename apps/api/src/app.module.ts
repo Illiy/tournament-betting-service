@@ -32,7 +32,8 @@ import { UsersModule } from './modules/users/users.module';
     LoggerModule.forRoot(),
     MetricsModule,
     DatabaseModule,
-    RabbitMQModule,
+    // Только публикация и пассивная проверка топологии: её объявляет Worker (§31.4).
+    RabbitMQModule.forApi(),
     EventsPublisherModule,
     AuditModule,
     UsersModule,

@@ -6,6 +6,7 @@ const PLAYER: AuthenticatedUser = {
   id: '550e8400-e29b-41d4-a716-446655440000',
   role: 'PLAYER',
   tokenId: 'jti-1',
+  sessionId: '550e8400-e29b-41d4-a716-446655440099',
 };
 const OTHER = '550e8400-e29b-41d4-a716-446655440001';
 

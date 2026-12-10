@@ -6,7 +6,7 @@ import { type JwtPayload, sign, TokenExpiredError, verify } from 'jsonwebtoken';
 
 import { isAnyUuid } from '../../common/decorators/validation.decorators';
 import { ApiErrorCode, ApiException } from '../../common/filters/api-exception';
-import type { AuthenticatedUser } from '../../common/guards/authenticated-user';
+import type { AccessTokenClaims } from '../../common/guards/authenticated-user';
 import { appConfig } from '../../config/configuration';
 import { isUserRole, type UserRole } from '../users/user.types';
 
@@ -20,12 +20,24 @@ export interface IssuedAccessToken {
   tokenId: string;
 }
 
+/** Для кого выпускается access token: пользователь, его роль и сессия (auth_sessions.id). */
+export interface AccessTokenSubject {
+  id: string;
+  role: UserRole;
+  sessionId: string;
+}
+
 /**
- * Access JWT (§23.6): короткоживущий, HS256, claims sub/iss/aud/iat/exp/jti/role.
+ * Access JWT (§23.6): короткоживущий, HS256, claims sub/iss/aud/iat/exp/jti/role/sid.
+ *
+ * `sid` — id сессии (auth_sessions), в которой выпущен токен. По нему JwtAuthGuard на каждом
+ * запросе проверяет в БД, что сессия не отозвана и не истекла, пользователь не заблокирован и
+ * роль не изменилась (§23.12): logout, logout-all и блокировка действуют сразу, а не после exp.
  *
  * Проверка: подпись; алгоритм строго из allowlist (не из заголовка токена — защита от `none`
- * и подмены алгоритма); iss; aud; exp (обязателен) и nbf, если есть; `sub` — UUID;
- * `role` — PLAYER или ADMIN; `jti` — непустая строка. В токене нет персональных данных.
+ * и подмены алгоритма); iss; aud; exp (обязателен) и nbf, если есть; `sub` и `sid` — UUID;
+ * `role` — PLAYER или ADMIN; `jti` — непустая строка. Токен без `sid` (формат до v1.4) не
+ * принимается. В токене нет персональных данных.
  *
  * Подпись и проверка — библиотека jsonwebtoken (на ней же построен @nestjs/jwt; сам @nestjs/jwt 12
  * распространяется только как ESM, и Jest на Node 22 загрузить его не может).
@@ -38,21 +50,24 @@ export class AccessTokenService {
     return this.config.auth.jwtAccessTtlSeconds;
   }
 
-  issue(user: { id: string; role: UserRole }): IssuedAccessToken {
+  issue(subject: AccessTokenSubject): IssuedAccessToken {
     const tokenId = randomUUID();
-    const token = sign({ role: user.role }, this.secret(), {
+    const token = sign({ role: subject.role, sid: subject.sessionId }, this.secret(), {
       algorithm: this.config.auth.jwtAlgorithm,
       issuer: this.config.auth.jwtIssuer,
       audience: this.config.auth.jwtAudience,
-      subject: user.id,
+      subject: subject.id,
       expiresIn: this.ttlSeconds,
       jwtid: tokenId,
     });
     return { token, expiresIn: this.ttlSeconds, tokenId };
   }
 
-  /** Проверяет токен и возвращает identity; любая ошибка — 401 без подробностей причины. */
-  verify(token: string): AuthenticatedUser {
+  /**
+   * Проверяет подпись и claims токена; любая ошибка — 401 без подробностей причины.
+   * Состояние сессии и пользователя проверяет JwtAuthGuard (AccessSessionVerifier).
+   */
+  verify(token: string): AccessTokenClaims {
     let payload: string | JwtPayload;
     try {
       payload = verify(token, this.secret(), {
@@ -68,14 +83,19 @@ export class AccessTokenService {
           'Access token has expired',
         );
       }
-      throw invalidToken();
+      throw invalidAccessToken();
     }
     if (typeof payload !== 'object' || payload === null) {
-      throw invalidToken();
+      throw invalidAccessToken();
     }
-    const { sub, role, jti, exp, iat } = payload as JwtPayload & { role?: unknown };
+    const { sub, role, jti, exp, iat, sid } = payload as JwtPayload & {
+      role?: unknown;
+      sid?: unknown;
+    };
     if (
       !isAnyUuid(sub) ||
+      // Токен старого формата (без sid) не привязан к сессии и не может быть отозван: отказ.
+      !isAnyUuid(sid) ||
       !isUserRole(role) ||
       typeof jti !== 'string' ||
       jti.length === 0 ||
@@ -84,9 +104,9 @@ export class AccessTokenService {
       typeof exp !== 'number' ||
       typeof iat !== 'number'
     ) {
-      throw invalidToken();
+      throw invalidAccessToken();
     }
-    return { id: sub.toLowerCase(), role, tokenId: jti };
+    return { id: sub.toLowerCase(), role, tokenId: jti, sessionId: sid.toLowerCase() };
   }
 
   private secret(): string {
@@ -99,7 +119,8 @@ export class AccessTokenService {
   }
 }
 
-function invalidToken(): ApiException {
+/** 401 INVALID_ACCESS_TOKEN: клиенту не сообщается, что именно не так с токеном. */
+export function invalidAccessToken(): ApiException {
   return new ApiException(
     HttpStatus.UNAUTHORIZED,
     ApiErrorCode.INVALID_ACCESS_TOKEN,

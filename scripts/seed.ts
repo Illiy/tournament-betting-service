@@ -15,8 +15,9 @@
  *   pnpm seed -- --mode database --players 100000
  *
  * Права ролей БД (§33): игроков создаёт роль API (INSERT users, player_scores), поэтому в
- * Docker Compose режим rabbitmq запускается в контейнере api:
- *   docker compose exec api node apps/api/dist/scripts/seed.js [опции]
+ * Docker Compose режим rabbitmq запускается сервисом cli: PostgreSQL — пользователь API,
+ * RabbitMQ — пользователь CLI (публикация в bet.events; `--no-deps`, если стек уже поднят):
+ *   docker compose run --rm cli apps/api/dist/scripts/seed.js [опции]
  * Режим database пишет и ставки, и пользователей — ему нужен владелец схемы (DATABASE_URL
  * из .env при запуске с хоста).
  */
@@ -146,7 +147,7 @@ if (values.mode === 'database') {
       ConfigModule.forRoot(configModuleOptions('cli')),
       CliLogModule,
       LoggerModule.forRoot(),
-      RabbitMQModule,
+      RabbitMQModule.forCli(),
     ],
     providers: [PrismaService, BetEventProducer],
   })

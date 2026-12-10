@@ -1,7 +1,7 @@
 # Локальное окружение Tournament Betting Service (§14.3, §22, §31.4).
 #
-#   docker compose up -d --wait postgres rabbitmq      # только инфраструктура
-#   docker compose up --build -d --wait                # API, Worker и мониторинг
+#   docker compose up -d --wait postgres rabbitmq rabbitmq-users   # только инфраструктура (pnpm dev)
+#   docker compose up --build -d --wait                            # API, Worker и мониторинг
 #   docker compose --profile test up -d --wait postgres-test rabbitmq-test   # для тестов
 #
 # Процессы backend (§4.1) — один образ, две команды:
@@ -9,9 +9,16 @@
 #   worker — потребитель событий bet.events.queue, наружу не публикуется (health 3002).
 # Каждый процесс входит в PostgreSQL своим пользователем с минимальными правами
 # (tournament_api, tournament_worker); схемой владеет только POSTGRES_USER (сервис migrate).
+# В RabbitMQ у API, Worker и CLI тоже свои пользователи (§31.4): API только публикует в
+# bet.events, Worker объявляет топологию, потребляет и пишет в retry/DLQ, CLI читает DLQ
+# (dlq:redrive) и публикует в bet.events. Права — infrastructure/rabbitmq/permissions.json,
+# пользователей создаёт сервис rabbitmq-users; администратор брокера приложением не используется.
+# Административные команды — отдельным сервисом cli (профиль cli):
+#   docker compose run --rm cli apps/api/dist/scripts/redrive-dlq.js [опции]
 #
 # Значения по умолчанию подходят только для локальной разработки; переопределяются через .env
-# (см. .env.example). JWT_SECRET по умолчанию не задан: без него API не запускается.
+# (см. .env.example). JWT_SECRET и пароли RabbitMQ по умолчанию не заданы: без них API и Worker
+# не запускаются.
 # Порты публикуются только на 127.0.0.1 (BIND_ADDRESS): с паролями по умолчанию сервисы
 # недоступны из сети.
 
@@ -27,8 +34,9 @@ x-backend-environment: &backend-environment
   DATABASE_LOCK_TIMEOUT_MS: ${DATABASE_LOCK_TIMEOUT_MS:-5000}
   DATABASE_STATEMENT_TIMEOUT_MS: ${DATABASE_STATEMENT_TIMEOUT_MS:-10000}
   DATABASE_TRANSACTION_MAX_RETRIES: ${DATABASE_TRANSACTION_MAX_RETRIES:-3}
-  RABBITMQ_URL: amqp://${RABBITMQ_DEFAULT_USER:-tournament}:${RABBITMQ_DEFAULT_PASS:-tournament}@rabbitmq:5672
-  RABBITMQ_MANAGEMENT_URL: http://${RABBITMQ_DEFAULT_USER:-tournament}:${RABBITMQ_DEFAULT_PASS:-tournament}@rabbitmq:15672
+  # RABBITMQ_URL у каждого процесса свой (свой пользователь RabbitMQ). Management API
+  # (RABBITMQ_MANAGEMENT_URL) процессам не передаётся: приложение его не вызывает, а адрес
+  # содержал бы учётные данные администратора брокера.
   # Один активный потребитель и prefetch 1: события одной ставки обрабатываются по порядку.
   RABBITMQ_PREFETCH: ${RABBITMQ_PREFETCH:-1}
   RABBITMQ_RETRY_DELAYS_MS: ${RABBITMQ_RETRY_DELAYS_MS:-5000,30000,120000}
@@ -56,6 +64,9 @@ services:
       METRICS_PORT: "9464"
       # API входит своим пользователем: без записи ставок и журнала очков, без DDL (§31.4).
       DATABASE_URL: postgresql://${API_DATABASE_USER:-tournament_api}:${API_DATABASE_PASSWORD:-tournament_api}@postgres:5432/${POSTGRES_DB:-tournament_betting}?schema=public
+      # RabbitMQ: только публикация в bet.events; топологию API проверяет пассивно, объявляет
+      # её Worker. Получать сообщения пользователь API не может (§31.4).
+      RABBITMQ_URL: amqp://${RABBITMQ_API_USER:-tournament_api}:${RABBITMQ_API_PASSWORD:-}@rabbitmq:5672
       # Swagger в production-образе выключен по умолчанию; локальное окружение его включает.
       SWAGGER_ENABLED: ${SWAGGER_ENABLED:-true}
       # Аутентификация (§23): секрет только из .env, значения по умолчанию у него нет.
@@ -75,9 +86,13 @@ services:
       AUTH_LOGIN_LOCKOUT_SECONDS: ${AUTH_LOGIN_LOCKOUT_SECONDS:-900}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://localhost:5174}
       HTTP_BODY_LIMIT: ${HTTP_BODY_LIMIT:-100kb}
+      TRUST_PROXY: ${TRUST_PROXY:-false}
       DEV_TOOLS_ENABLED: ${DEV_TOOLS_ENABLED:-true}
       DEV_TOOLS_BATCH_MAX: ${DEV_TOOLS_BATCH_MAX:-100}
       LEADERBOARD_REQUIRE_PLAYER_HEADER: ${LEADERBOARD_REQUIRE_PLAYER_HEADER:-false}
+    # Worker-а API не ждёт: пока Worker не объявил топологию RabbitMQ, readiness API сообщает
+    # «не готов» (причина — в логе API), а затем становится готовым сам. Так API не зависит от
+    # запуска Worker-а и замечает пропавшую топологию и после старта.
     depends_on: &backend-depends-on
       postgres:
         condition: service_healthy
@@ -87,13 +102,16 @@ services:
         condition: service_completed_successfully
       db-users:
         condition: service_completed_successfully
+      rabbitmq-users:
+        condition: service_completed_successfully
     ports:
       - "${BIND_ADDRESS:-127.0.0.1}:${APP_PORT:-3000}:3000"
     # Порт метрик 9464 не публикуется на хост: его читает только Prometheus во внутренней сети.
     expose:
       - "9464"
     healthcheck:
-      # Готовность API: PostgreSQL и соединение публикации с RabbitMQ (§22.5).
+      # Готовность API: PostgreSQL, соединение публикации с RabbitMQ и объявленная Worker-ом
+      # топология (§22.5).
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/health/ready >/dev/null || exit 1"]
       interval: 10s
       timeout: 3s
@@ -116,6 +134,9 @@ services:
       # Worker входит своим пользователем: ставки и журнал пишет, но не правит и не удаляет
       # записи журнала и inbox, DDL не выполняет (§31.4).
       DATABASE_URL: postgresql://${WORKER_DATABASE_USER:-tournament_worker}:${WORKER_DATABASE_PASSWORD:-tournament_worker}@postgres:5432/${POSTGRES_DB:-tournament_betting}?schema=public
+      # RabbitMQ: объявляет топологию, потребляет bet.events.queue, пишет в bet.retry и bet.dlx;
+      # DLQ не читает (§31.4).
+      RABBITMQ_URL: amqp://${RABBITMQ_WORKER_USER:-tournament_worker}:${RABBITMQ_WORKER_PASSWORD:-}@rabbitmq:5672
     depends_on: *backend-depends-on
     # Наружу ничего не публикуется: health (3002) читает Docker, /metrics (9465) — Prometheus.
     expose:
@@ -132,6 +153,29 @@ services:
     # вернул бы его в очередь посреди транзакции (повтор безопасен, но лишний).
     stop_grace_period: ${APP_STOP_GRACE_PERIOD:-30s}
     restart: unless-stopped
+    networks:
+      - backend
+
+  # Административные команды (§29.4): dlq:redrive, publish:settled, publish:rollback, seed.
+  # Свой пользователь RabbitMQ: читает DLQ и публикует в bet.events; потреблять bet.events.queue,
+  # объявлять топологию и писать в retry/DLQ не может. Не запускается с `up` (профиль cli):
+  #   docker compose run --rm cli apps/api/dist/scripts/redrive-dlq.js [опции]
+  #   docker compose run --rm cli apps/api/dist/scripts/publish-settled.js --player <uuid>
+  # PostgreSQL — пользователь API: его прав хватает на аудит replay (admin_audit_log) и на
+  # регистрацию демо-игроков seed.
+  cli:
+    profiles: ["cli"]
+    build: *backend-build
+    image: tournament-betting:local
+    entrypoint: ["node"]
+    command: ["apps/api/dist/scripts/redrive-dlq.js"]
+    environment:
+      <<: *backend-environment
+      SERVICE_NAME: tournament-betting-cli
+      DATABASE_URL: postgresql://${API_DATABASE_USER:-tournament_api}:${API_DATABASE_PASSWORD:-tournament_api}@postgres:5432/${POSTGRES_DB:-tournament_betting}?schema=public
+      RABBITMQ_URL: amqp://${RABBITMQ_CLI_USER:-tournament_cli}:${RABBITMQ_CLI_PASSWORD:-}@rabbitmq:5672
+    depends_on: *backend-depends-on
+    restart: "no"
     networks:
       - backend
 
@@ -176,6 +220,33 @@ services:
     networks:
       - backend
 
+  # Пользователи RabbitMQ процессов (API, Worker, CLI): создаются и обновляются при каждом
+  # запуске через management API (идемпотентно, пароли из .env). Права — из
+  # infrastructure/rabbitmq/permissions.json; администратор брокера используется только здесь.
+  rabbitmq-users:
+    image: node:22.24.0-alpine3.25
+    user: node
+    command: ["node", "/scripts/users.mjs"]
+    environment:
+      RABBITMQ_MANAGEMENT_API: http://rabbitmq:15672
+      RABBITMQ_ADMIN_USER: ${RABBITMQ_DEFAULT_USER:-tournament}
+      RABBITMQ_ADMIN_PASSWORD: ${RABBITMQ_DEFAULT_PASS:-}
+      RABBITMQ_API_USER: ${RABBITMQ_API_USER:-tournament_api}
+      RABBITMQ_API_PASSWORD: ${RABBITMQ_API_PASSWORD:-}
+      RABBITMQ_WORKER_USER: ${RABBITMQ_WORKER_USER:-tournament_worker}
+      RABBITMQ_WORKER_PASSWORD: ${RABBITMQ_WORKER_PASSWORD:-}
+      RABBITMQ_CLI_USER: ${RABBITMQ_CLI_USER:-tournament_cli}
+      RABBITMQ_CLI_PASSWORD: ${RABBITMQ_CLI_PASSWORD:-}
+    volumes:
+      - ./infrastructure/rabbitmq/users.mjs:/scripts/users.mjs:ro
+      - ./infrastructure/rabbitmq/permissions.json:/scripts/permissions.json:ro
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    restart: "no"
+    networks:
+      - backend
+
   postgres:
     image: postgres:18.7-alpine3.25
     environment:
@@ -208,8 +279,11 @@ services:
     # Стабильное имя узла: иначе после пересоздания контейнера данные в volume не найдутся.
     hostname: rabbitmq
     environment:
+      # Администратор брокера: management UI и создание пользователей (сервис rabbitmq-users).
+      # Создаётся только при первом запуске с пустым томом rabbitmq_data. Приложение входит
+      # пользователями из permissions.json, не им.
       RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER:-tournament}
-      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS:-tournament}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS:-}
     volumes:
       - rabbitmq_data:/var/lib/rabbitmq
       - ./infrastructure/rabbitmq/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro

@@ -1,0 +1,24 @@
+{
+  "description": "Пользователи RabbitMQ процессов Tournament Betting Service и их права на vhost (§31.4, принцип наименьших привилегий). Единственное место, где описаны права: их применяет infrastructure/rabbitmq/users.mjs (docker compose, сервис rabbitmq-users) и проверяют тесты (test/unit/rabbitmq/rabbitmq-permissions.spec.ts, test/integration/rabbitmq-permissions.spec.ts). Права — регулярные выражения имён ресурсов (configure, write, read) с якорями ^...$: RabbitMQ ищет совпадение в любой части имени. '^$' — ни одного ресурса. ack/nack, qos и confirm.select прав не требуют; пассивную проверку (exchange.declare и queue.declare с passive=true) RabbitMQ 4 разрешает при любом из трёх прав на ресурс. Администратор брокера (RABBITMQ_DEFAULT_USER) приложением не используется.",
+  "vhost": "/",
+  "accounts": {
+    "api": {
+      "description": "API Producer (§29.2): basic.publish в bet.events. Не потребляет сообщения (read пуст), не объявляет топологию (configure пуст), не пишет в bet.retry и bet.dlx; топологию проверяет пассивно (exchange bet.events, на который у него есть write).",
+      "configure": "^$",
+      "write": "^bet\\.events$",
+      "read": "^$"
+    },
+    "worker": {
+      "description": "Worker: объявляет топологию (configure на свои exchanges и очереди), потребляет bet.events.queue, публикует копии в bet.retry и bet.dlx. Write на очереди и read на exchanges — для queue.bind; write на bet.events и bet.dlx и read на bet.events.queue и retry-очереди — для объявления очередей с x-dead-letter-exchange (брокер проверяет право публиковать в DLX). DLQ не читает: возврат из DLQ — только через CLI.",
+      "configure": "^(bet\\.events|bet\\.retry|bet\\.dlx|bet\\.events\\.queue|bet\\.retry\\.[0-9]+(ms|s|m)\\.queue|bet\\.settled\\.dlq|bet\\.rollback\\.dlq)$",
+      "write": "^(bet\\.events|bet\\.retry|bet\\.dlx|bet\\.events\\.queue|bet\\.retry\\.[0-9]+(ms|s|m)\\.queue|bet\\.settled\\.dlq|bet\\.rollback\\.dlq)$",
+      "read": "^(bet\\.events|bet\\.retry|bet\\.dlx|bet\\.events\\.queue|bet\\.retry\\.[0-9]+(ms|s|m)\\.queue)$"
+    },
+    "cli": {
+      "description": "Административные команды (§29.4): dlq:redrive читает DLQ (basic.get, ack/nack) и возвращает события в bet.events; publish:settled, publish:rollback и seed публикуют в bet.events. Не потребляет bet.events.queue, не объявляет топологию, не пишет в bet.retry и bet.dlx.",
+      "configure": "^$",
+      "write": "^bet\\.events$",
+      "read": "^bet\\.(settled|rollback)\\.dlq$"
+    }
+  }
+}

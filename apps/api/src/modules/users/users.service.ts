@@ -112,6 +112,8 @@ export class UsersService {
   /**
    * Блокировка/разблокировка (§23.11): одна транзакция — проверка администратора, смена статуса,
    * при блокировке отзыв всех сессий и refresh token families, запись admin_audit_log.
+   * Access tokens заблокированного пользователя отклоняются сразу после commit: JwtAuthGuard
+   * проверяет статус пользователя и сессию `sid` по БД на каждом запросе (§23.12).
    */
   private async changeStatus(
     command: StatusChangeCommand,
@@ -120,7 +122,7 @@ export class UsersService {
     const action = status === 'BLOCKED' ? AuditAction.USER_BLOCK : AuditAction.USER_UNBLOCK;
     const result = await this.transactions.run(async (tx) => {
       const actor = await this.users.findById(command.actorId, tx);
-      // Токен администратора действует до exp: статус проверяется по базе на каждое изменение.
+      // JwtAuthGuard уже сверил роль и статус с БД; здесь — повторно внутри транзакции изменения.
       if (!actor || actor.role !== 'ADMIN' || actor.status !== 'ACTIVE') {
         throw new ApiException(
           HttpStatus.FORBIDDEN,

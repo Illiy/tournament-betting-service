@@ -74,6 +74,8 @@ const TABLES = [
   'auth_sessions',
   'admin_audit_log',
   'event_diagnostics',
+  'rate_limit_counters',
+  'login_attempts',
   'users',
 ] as const;
 export type Table = (typeof TABLES)[number];

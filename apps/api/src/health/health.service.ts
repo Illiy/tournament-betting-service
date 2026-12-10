@@ -22,9 +22,9 @@ const DATABASE_CHECK_TIMEOUT_MS = 2_000;
  * Liveness и readiness (§22.5). Ответ содержит только статусы:
  * без адресов, учётных данных и текстов ошибок.
  *
- * Проверка RabbitMQ зависит от процесса (§4.1): API только публикует (dev-tools), поэтому
- * ему достаточно соединения с брокером; Worker потребляет сообщения и готов, только пока
- * его consumer подписан на очередь.
+ * Проверка RabbitMQ зависит от процесса (§4.1): API только публикует (dev-tools) — ему нужны
+ * соединение с брокером и объявленная Worker-ом топология; Worker потребляет сообщения и
+ * готов, только пока его consumer подписан на очередь.
  */
 @Injectable()
 export class HealthService implements OnModuleInit, OnModuleDestroy {
@@ -64,7 +64,8 @@ export class HealthService implements OnModuleInit, OnModuleDestroy {
 
   async readiness(): Promise<ReadinessReport> {
     const database = await this.databaseStatus();
-    const rabbitmq = this.profile === 'worker' ? this.consumerStatus() : this.publisherStatus();
+    const rabbitmq =
+      this.profile === 'worker' ? this.consumerStatus() : await this.publisherStatus();
     const ready = database === 'up' && rabbitmq === 'up' && !this.shuttingDown;
     return {
       status: ready ? 'ok' : 'error',
@@ -83,11 +84,16 @@ export class HealthService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * API: соединение, через которое идёт публикация (dev-tools, §29.2). Consumers у API нет,
-   * поэтому их состояние на готовность API не влияет.
+   * API: соединение, через которое идёт публикация (dev-tools, §29.2), и топология. Её объявляет
+   * только Worker (у пользователя RabbitMQ API нет права configure, §31.4): пока её нет,
+   * публиковать некуда, и API не готов (причина — в логе RabbitMQService). Consumers у API
+   * нет, поэтому их состояние на готовность API не влияет.
    */
-  private publisherStatus(): DependencyStatus {
-    return this.rabbitmq.isConnected() ? 'up' : 'down';
+  private async publisherStatus(): Promise<DependencyStatus> {
+    if (!this.rabbitmq.isConnected()) {
+      return 'down';
+    }
+    return (await this.rabbitmq.topologyReady()) ? 'up' : 'down';
   }
 
   /**

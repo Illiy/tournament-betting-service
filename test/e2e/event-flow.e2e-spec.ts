@@ -64,7 +64,7 @@ describe('Event flow through RabbitMQ to the Leaderboard API', () => {
       });
 
       await e2e.waitForScore(event.playerId, '120.500000');
-      await expect(e2e.leaderboard(accessTokenFor(e2e.api, playerId))).resolves.toEqual({
+      await expect(e2e.leaderboard(await accessTokenFor(e2e.api, playerId))).resolves.toEqual({
         top: [{ rank: 1, playerId: event.playerId, score: '120.500000' }],
         currentPlayer: { playerId: event.playerId, rank: 1, score: '120.500000' },
       });

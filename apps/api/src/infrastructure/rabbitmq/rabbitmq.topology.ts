@@ -77,3 +77,66 @@ export async function assertTopology(
     }
   }
 }
+
+/**
+ * Кто объявляет топологию (§31.4, принцип наименьших привилегий):
+ * - declare — Worker: объявляет exchanges, очереди и привязки (у его пользователя RabbitMQ есть
+ *   право configure на свою топологию);
+ * - verify — API и CLI: только проверяют её пассивно. Права configure у их пользователей нет:
+ *   объявление закончилось бы ACCESS_REFUSED.
+ */
+export type TopologyMode = 'declare' | 'verify';
+
+/** Токен режима топологии процесса: задают RabbitMQModule.forWorker() / forApi() / forCli(). */
+export const RABBITMQ_TOPOLOGY_MODE = Symbol('RABBITMQ_TOPOLOGY_MODE');
+
+/** Топологии ещё нет (её объявляет Worker) или она неполна. */
+export class TopologyNotDeclaredError extends Error {
+  constructor(readonly reason: string) {
+    super(`RabbitMQ topology is not declared yet (${reason}); the Worker declares it on start`);
+    this.name = 'TopologyNotDeclaredError';
+  }
+}
+
+/**
+ * Exchange, наличие которого проверяют процессы в режиме verify: в него публикуют и API, и CLI.
+ *
+ * Пассивное объявление (passive=true) RabbitMQ 4 разрешает, только если у пользователя есть
+ * хотя бы одно право (configure, write или read) на ресурс; иначе — 403 ACCESS_REFUSED
+ * (проверено на rabbitmq:4.3.8). Общее право API и CLI — write на bet.events, поэтому
+ * проверяется только он. Очереди и привязки объявляет Worker сразу после exchanges; публикация
+ * с mandatory сообщает о неготовой очереди (UnroutableMessageError), а basic.get из DLQ у
+ * dlq:redrive — 404 NOT_FOUND с именем очереди.
+ */
+export const VERIFIED_EXCHANGES: readonly string[] = [BET_EVENTS_EXCHANGE];
+
+/**
+ * Пассивная проверка топологии (режим verify): exchange bet.events существует, то есть
+ * Worker объявил топологию.
+ *
+ * Отсутствующий ресурс брокер сообщает ошибкой канала 404 NOT_FOUND и закрывает канал,
+ * поэтому проверка выполняется на отдельном временном канале, а не на канале публикации.
+ */
+export async function verifyTopology(channel: Channel): Promise<void> {
+  try {
+    for (const exchange of VERIFIED_EXCHANGES) {
+      await channel.checkExchange(exchange);
+    }
+  } catch (error) {
+    // Остальные ошибки (нет прав, канал или соединение закрыты, таймаут) — не про топологию.
+    if (isNotFound(error)) {
+      throw new TopologyNotDeclaredError(notFoundReason(error));
+    }
+    throw error;
+  }
+}
+
+/** Ответ брокера 404 NOT_FOUND: amqplib кладёт reply code в поле code ошибки. */
+function isNotFound(error: unknown): error is Error {
+  return error instanceof Error && (error as Error & { code?: unknown }).code === 404;
+}
+
+/** Причина из ответа брокера: `NOT_FOUND - no exchange 'bet.events' in vhost '/'`. */
+function notFoundReason(error: Error): string {
+  return /"([^"]+)"/.exec(error.message)?.[1] ?? error.message;
+}

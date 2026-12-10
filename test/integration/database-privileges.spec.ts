@@ -23,8 +23,11 @@ const API_PRIVILEGES: Record<string, string[]> = {
   bets: ['SELECT'],
   currency_rate_snapshots: ['SELECT'],
   event_diagnostics: ['INSERT', 'SELECT'],
+  // Общие счётчики rate limit и блокировки входа (§23.11): пишет и очищает только API.
+  login_attempts: ['DELETE', 'INSERT', 'SELECT', 'UPDATE'],
   player_scores: ['INSERT', 'SELECT'],
   processed_events: ['SELECT'],
+  rate_limit_counters: ['DELETE', 'INSERT', 'SELECT', 'UPDATE'],
   refresh_tokens: ['INSERT', 'SELECT', 'UPDATE'],
   score_ledger: ['SELECT'],
   users: ['INSERT', 'SELECT', 'UPDATE'],
@@ -70,6 +73,15 @@ const FORBIDDEN_FOR_WORKER: Array<[string, string]> = [
   ['change a user', "UPDATE users SET status = 'BLOCKED'"],
   ['read sessions', 'SELECT count(*) FROM auth_sessions'],
   ['read refresh tokens', 'SELECT count(*) FROM refresh_tokens'],
+  ['read rate limit counters', 'SELECT count(*) FROM rate_limit_counters'],
+  [
+    'write a rate limit counter',
+    `INSERT INTO rate_limit_counters (key, throttler, hits, window_expires_at, expires_at)
+     VALUES ('worker', 'auth', 1, NOW(), NOW())`,
+  ],
+  ['delete rate limit counters', 'DELETE FROM rate_limit_counters'],
+  ['read login attempts', 'SELECT count(*) FROM login_attempts'],
+  ['delete login attempts', 'DELETE FROM login_attempts'],
   ['update the audit log', "UPDATE admin_audit_log SET action = 'changed'"],
   ['delete from the audit log', 'DELETE FROM admin_audit_log'],
   ['update a diagnostic record', "UPDATE event_diagnostics SET stage = 'DUPLICATE'"],
@@ -108,6 +120,8 @@ const FORBIDDEN_FOR_API: Array<[string, string]> = [
   ['delete a refresh token', 'DELETE FROM refresh_tokens'],
   ['delete a diagnostic record', 'DELETE FROM event_diagnostics'],
   ['update the audit log', "UPDATE admin_audit_log SET action = 'changed'"],
+  ['truncate the rate limit counters', 'TRUNCATE rate_limit_counters'],
+  ['truncate the login attempts', 'TRUNCATE login_attempts'],
 ];
 
 function withCredentials(url: string, user: string, password: string): string {
@@ -368,6 +382,41 @@ describe('Database roles of the API and the Worker', () => {
           `INSERT INTO admin_audit_log (actor_id, actor, action) VALUES ($1::uuid, 'admin', 'privileges-test')`,
           [userId],
         );
+      });
+    });
+
+    it('keeps the shared rate limit and login lockout counters', async () => {
+      await inRolledBackTransaction(api, async (session) => {
+        const key = `privileges-${suffix}`;
+        await session.query(
+          `INSERT INTO rate_limit_counters (key, throttler, hits, window_expires_at, expires_at)
+           VALUES ($1, 'auth', 1, NOW() + interval '1 minute', NOW() + interval '1 minute')
+           ON CONFLICT (key, throttler) DO UPDATE SET hits = rate_limit_counters.hits + 1`,
+          [key],
+        );
+        await expect(
+          session.query(
+            `UPDATE rate_limit_counters SET hits = hits + 1 WHERE key = $1 RETURNING hits`,
+            [key],
+          ),
+        ).resolves.toMatchObject({ rows: [{ hits: 2 }] });
+        await expect(
+          session.query('DELETE FROM rate_limit_counters WHERE key = $1', [key]),
+        ).resolves.toMatchObject({ rowCount: 1 });
+
+        const hash = 'c'.repeat(64);
+        await session.query(
+          `INSERT INTO login_attempts (email_hash, failures, window_started_at, expires_at)
+           VALUES ($1, 1, NOW(), NOW() + interval '1 minute')`,
+          [hash],
+        );
+        await session.query(
+          'UPDATE login_attempts SET failures = failures + 1 WHERE email_hash = $1',
+          [hash],
+        );
+        await expect(
+          session.query('DELETE FROM login_attempts WHERE email_hash = $1', [hash]),
+        ).resolves.toMatchObject({ rowCount: 1 });
       });
     });
 

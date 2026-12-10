@@ -3,8 +3,8 @@
 // prisma/migrations.
 
 generator client {
-  provider     = "prisma-client"
-  output       = "../apps/api/src/infrastructure/database/generated/prisma"
+  provider            = "prisma-client"
+  output              = "../apps/api/src/infrastructure/database/generated/prisma"
   moduleFormat        = "cjs"
   importFileExtension = ""
 }
@@ -246,4 +246,38 @@ model AdminAuditLog {
 
   @@index([createdAt], map: "idx_admin_audit_log_created")
   @@map("admin_audit_log")
+}
+
+/// Общие счётчики rate limit всех экземпляров API (§23.11): фиксированное окно и блокировка.
+/// key — SHA-256 маршрута и клиента (IP) от ThrottlerGuard; IP в таблице не хранится.
+/// Строка не нужна после expires_at (конец окна или блокировки) и удаляется очисткой.
+model RateLimitCounter {
+  key             String    @db.VarChar(128)
+  /// Имя лимита (auth, devtools).
+  throttler       String    @db.VarChar(32)
+  /// Запросов в текущем окне.
+  hits            Int
+  windowExpiresAt DateTime  @map("window_expires_at") @db.Timestamptz(6)
+  /// До какого момента запросы отклоняются; NULL — блокировки нет.
+  blockedUntil    DateTime? @map("blocked_until") @db.Timestamptz(6)
+  expiresAt       DateTime  @map("expires_at") @db.Timestamptz(6)
+
+  @@id([key, throttler], map: "rate_limit_counters_pkey")
+  @@index([expiresAt], map: "idx_rate_limit_counters_expires")
+  @@map("rate_limit_counters")
+}
+
+/// Неудачные попытки входа по email (§23.11): общий счётчик блокировки всех экземпляров API.
+/// email_hash — SHA-256 нормализованного email: сами адреса в таблице не хранятся.
+model LoginAttempt {
+  emailHash       String    @id(map: "login_attempts_pkey") @map("email_hash") @db.Char(64)
+  /// Неудач в текущем окне.
+  failures        Int
+  windowStartedAt DateTime  @map("window_started_at") @db.Timestamptz(6)
+  /// До какого момента вход по email запрещён; NULL — блокировки нет.
+  lockedUntil     DateTime? @map("locked_until") @db.Timestamptz(6)
+  expiresAt       DateTime  @map("expires_at") @db.Timestamptz(6)
+
+  @@index([expiresAt], map: "idx_login_attempts_expires")
+  @@map("login_attempts")
 }

@@ -287,7 +287,7 @@ describe('Observability', () => {
     // Игрок и его токен — до отказа базы.
     const event = settledEvent({ winAmount: '33.00' });
     await registerPlayersOf(e2e.prisma, event);
-    const token = accessTokenFor(e2e.api, event.playerId);
+    const token = await accessTokenFor(e2e.api, event.playerId);
 
     await postgres.cut();
     try {
@@ -340,7 +340,7 @@ describe('Observability', () => {
     await waitForReadiness(200, { database: 'up', rabbitmq: 'up' });
     const unhandled = await apiMetric('app_unhandled_errors_total', { source: 'http' });
     const playerId = await createTestUser(e2e.prisma);
-    const token = accessTokenFor(e2e.api, playerId);
+    const token = await accessTokenFor(e2e.api, playerId);
     const databaseUrl = process.env.DATABASE_URL as string;
     // Прямые соединения мимо прокси: одно держит блокировку, другое следит за ожиданием.
     const holder = new Client({ connectionString: databaseUrl });
@@ -456,7 +456,7 @@ describe('Observability', () => {
     const failed = await metric('rabbitmq_errors_total', { kind: 'connect_failed' });
     const databaseErrors = await apiMetric('database_connection_errors_total');
     const playerId = await createTestUser(e2e.prisma);
-    const token = accessTokenFor(e2e.api, playerId);
+    const token = await accessTokenFor(e2e.api, playerId);
 
     await postgres.cut();
     await rabbitmq.cut();

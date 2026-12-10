@@ -13,6 +13,7 @@ import { PLAYER_ID_HEADER } from './common/pipes/player-id-header.pipe';
 import { createValidationPipe } from './common/pipes/validation.pipe';
 import { describeError } from './common/utils/sanitize.util';
 import { appConfig, type AppConfig } from './config/configuration';
+import { expressTrustProxy } from './config/trust-proxy.config';
 import { MetricsService } from './infrastructure/metrics/metrics.service';
 import { BetRollbackEventDto } from './modules/events/dto/bet-rollback-event.dto';
 import { BetSettledEventDto } from './modules/events/dto/bet-settled-event.dto';
@@ -87,6 +88,9 @@ export function configureApp(app: INestApplication): void {
 
   // Заголовок X-Powered-By сообщал бы клиентам, на чём написан сервис.
   expressApp.disable('x-powered-by');
+  // IP клиента за обратным прокси (TRUST_PROXY, §23.11): от req.ip зависят rate limit и IP
+  // сессий. По умолчанию false: X-Forwarded-For не читается, иначе клиент подставил бы любой адрес.
+  expressApp.set('trust proxy', expressTrustProxy(config.http.trustProxy));
   app.use(securityHeaders());
   app.use(cookieParser());
   // Только allowlist origins, с cookie (credentials); '*' с credentials браузеры не принимают,

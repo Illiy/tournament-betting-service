@@ -20,7 +20,12 @@ import { RabbitMQService } from '../../../apps/api/src/infrastructure/rabbitmq/r
     { provide: PrismaService, useValue: { api: { $queryRaw: () => Promise.resolve([]) } } },
     {
       provide: RabbitMQService,
-      useValue: { isConnected: () => true, consumerState: () => 'inactive', pausedFor: () => [] },
+      useValue: {
+        isConnected: () => true,
+        topologyReady: () => Promise.resolve(true),
+        consumerState: () => 'inactive',
+        pausedFor: () => [],
+      },
     },
     { provide: MetricsService, useValue: new MetricsService() },
   ],

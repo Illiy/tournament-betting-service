@@ -6,6 +6,7 @@ import {
   parseCurrencyRates,
   parseCurrencyScales,
 } from './currency-rates.config';
+import { parseTrustProxy, type TrustProxy } from './trust-proxy.config';
 import {
   type EnvironmentVariables,
   type LogLevel,
@@ -15,6 +16,7 @@ import {
 } from './validation.schema';
 
 export type { LogLevel, ProcessKind, SameSite } from './validation.schema';
+export type { TrustProxy } from './trust-proxy.config';
 
 export interface AppConfig {
   nodeEnv: EnvironmentVariables['NODE_ENV'];
@@ -75,6 +77,8 @@ export interface AppConfig {
   http: {
     corsOrigins: readonly string[];
     bodyLimit: string;
+    /** `trust proxy` Express: от него зависят req.ip, rate limit и IP сессий. */
+    trustProxy: TrustProxy;
   };
   devTools: {
     enabled: boolean;
@@ -150,6 +154,7 @@ export function loadAppConfig(env: NodeJS.ProcessEnv, kind: ProcessKind = 'api')
     http: {
       corsOrigins: validated.CORS_ORIGINS.split(','),
       bodyLimit: validated.HTTP_BODY_LIMIT,
+      trustProxy: parseTrustProxy(validated.TRUST_PROXY),
     },
     devTools: {
       enabled: validated.DEV_TOOLS_ENABLED,

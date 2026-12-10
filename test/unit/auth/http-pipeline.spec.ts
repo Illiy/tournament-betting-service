@@ -2,29 +2,69 @@ import type { Server } from 'node:http';
 
 import type { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
+import { ThrottlerStorageService } from '@nestjs/throttler';
+import { sign } from 'jsonwebtoken';
+import type { PinoLogger } from 'nestjs-pino';
 import request from 'supertest';
 
 import { AppModule } from '../../../apps/api/src/app.module';
 import { appConfig } from '../../../apps/api/src/config/configuration';
+import type { PrismaService } from '../../../apps/api/src/infrastructure/database/prisma.service';
 import { MetricsServer } from '../../../apps/api/src/infrastructure/metrics/metrics.server';
+import { MetricsService } from '../../../apps/api/src/infrastructure/metrics/metrics.service';
 import { RabbitMQService } from '../../../apps/api/src/infrastructure/rabbitmq/rabbitmq.service';
 import { configureApp } from '../../../apps/api/src/main';
+import {
+  type AccessSessionState,
+  AccessSessionVerifier,
+} from '../../../apps/api/src/modules/auth/access-session.verifier';
 import { AccessTokenService } from '../../../apps/api/src/modules/auth/access-token.service';
+import { AuthMetrics } from '../../../apps/api/src/modules/auth/auth.metrics';
 import { AuthService } from '../../../apps/api/src/modules/auth/auth.service';
+import { PostgresThrottlerStorage } from '../../../apps/api/src/modules/auth/postgres-throttler.storage';
 import { DevToolsService } from '../../../apps/api/src/modules/dev-tools/dev-tools.service';
 import { LeaderboardService } from '../../../apps/api/src/modules/leaderboard/leaderboard.service';
 import { UsersService } from '../../../apps/api/src/modules/users/users.service';
 import { logCaptureModule } from '../../support/log-capture';
+import { metricValue } from '../../support/metrics';
 import { unitConfig } from '../../support/unit';
 
 const PLAYER_ID = '550e8400-e29b-41d4-a716-446655440000';
 const OTHER_ID = '550e8400-e29b-41d4-a716-446655440001';
 const ADMIN_ID = '550e8400-e29b-41d4-a716-4466554400aa';
+const SESSION_ID = '7d444840-9dc0-11d1-b245-5ffdce74fad2';
 const REFRESH = 'a'.repeat(43);
 
+const ACTIVE_PLAYER: AccessSessionState = {
+  role: 'PLAYER',
+  status: 'ACTIVE',
+  revoked: false,
+  expired: false,
+};
+
 /**
- * HTTP-конвейер API без PostgreSQL и RabbitMQ: настоящие configureApp, глобальные guards,
- * ValidationPipe, CSRF, rate limit и фильтр ошибок; сервисы — заглушки (§23.10, §26.5).
+ * Состояние сессий «в базе»: настоящий AccessSessionVerifier выполняет свой запрос на этой
+ * заглушке PrismaService; строка зависит от пользователя (параметр запроса `sub`).
+ */
+const sessionStates = new Map<string, AccessSessionState>();
+const sessionQuery = jest.fn((_sql: TemplateStringsArray, ...values: unknown[]) => {
+  const state = sessionStates.get(String(values[1]));
+  return Promise.resolve(state ? [state] : []);
+});
+const sessionDatabase = { api: { $queryRaw: sessionQuery } } as unknown as PrismaService;
+
+function resetSessionStates(): void {
+  sessionStates.clear();
+  for (const id of [PLAYER_ID, OTHER_ID]) {
+    sessionStates.set(id, ACTIVE_PLAYER);
+  }
+  sessionStates.set(ADMIN_ID, { ...ACTIVE_PLAYER, role: 'ADMIN' });
+}
+
+/**
+ * HTTP-конвейер API без PostgreSQL и RabbitMQ: настоящие configureApp, глобальные guards
+ * (с проверкой сессии AccessSessionVerifier), ValidationPipe, CSRF, rate limit и фильтр ошибок;
+ * сервисы, запрос сессии и хранилище rate limit — заглушки (§23.10, §23.12, §26.5).
  */
 describe('API HTTP pipeline', () => {
   const auth = {
@@ -55,6 +95,17 @@ describe('API HTTP pipeline', () => {
       .useValue(devTools)
       .overrideProvider(UsersService)
       .useValue(users)
+      // Счётчики в памяти вместо PostgreSQL: SQL хранилища проверяют integration-тесты.
+      .overrideProvider(PostgresThrottlerStorage)
+      .useValue(new ThrottlerStorageService())
+      .overrideProvider(AccessSessionVerifier)
+      .useFactory({
+        factory: (metrics: AuthMetrics) =>
+          new AccessSessionVerifier(sessionDatabase, metrics, {
+            warn: () => undefined,
+          } as unknown as PinoLogger),
+        inject: [AuthMetrics],
+      })
       .compile();
     const app = moduleRef.createNestApplication();
     configureApp(app);
@@ -77,12 +128,13 @@ describe('API HTTP pipeline', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    resetSessionStates();
   });
 
   const serverOf = (nest: INestApplication): Server => nest.getHttpServer() as Server;
   const http = () => request(serverOf(app));
   const bearer = (id: string, role: 'PLAYER' | 'ADMIN' = 'PLAYER') =>
-    `Bearer ${tokens.issue({ id, role }).token}`;
+    `Bearer ${tokens.issue({ id, role, sessionId: SESSION_ID }).token}`;
 
   it('answers 401 in the unified error format without a token', async () => {
     const response = await http().get('/api/v1/leaderboard').set('X-Request-Id', 'req-401');
@@ -111,6 +163,107 @@ describe('API HTTP pipeline', () => {
     expect(spoofed.status).toBe(403);
     expect(spoofed.body).toMatchObject({ code: 'PLAYER_ID_MISMATCH' });
     expect(leaderboard.getLeaderboard).toHaveBeenCalledTimes(1);
+  });
+
+  describe('session check on every request (§23.12)', () => {
+    it('asks the database once per request with the sid and sub of the token', async () => {
+      leaderboard.getLeaderboard.mockResolvedValue({ top: [], currentPlayer: null });
+
+      await http().get('/api/v1/leaderboard').set('Authorization', bearer(PLAYER_ID)).expect(200);
+      await http().get('/api/v1/leaderboard').set('Authorization', bearer(PLAYER_ID)).expect(200);
+
+      expect(sessionQuery).toHaveBeenCalledTimes(2);
+      for (const call of sessionQuery.mock.calls) {
+        expect(call.slice(1)).toEqual([SESSION_ID, PLAYER_ID]);
+      }
+    });
+
+    it.each<[string, Partial<AccessSessionState>, number, string, string]>([
+      ['a revoked session', { revoked: true }, 401, 'SESSION_REVOKED', 'session_revoked'],
+      ['an expired session', { expired: true }, 401, 'SESSION_REVOKED', 'session_expired'],
+      ['a blocked user', { status: 'BLOCKED' }, 403, 'ACCOUNT_BLOCKED', 'account_blocked'],
+    ])(
+      'rejects %s on the leaderboard in the unified error format',
+      async (_case, change, status, code, reason) => {
+        sessionStates.set(PLAYER_ID, { ...ACTIVE_PLAYER, ...change });
+        const before =
+          metricValue(await app.get(MetricsService).render(), 'auth_access_denied_total', {
+            reason,
+          }) ?? 0;
+
+        const response = await http()
+          .get('/api/v1/leaderboard')
+          .set('Authorization', bearer(PLAYER_ID))
+          .set('X-Request-Id', 'req-session');
+
+        expect(response.status).toBe(status);
+        expect(response.body).toEqual({
+          statusCode: status,
+          code,
+          message: expect.any(String) as string,
+          details: [],
+          requestId: 'req-session',
+        });
+        expect(leaderboard.getLeaderboard).not.toHaveBeenCalled();
+        expect(
+          metricValue(await app.get(MetricsService).render(), 'auth_access_denied_total', {
+            reason,
+          }),
+        ).toBe(before + 1);
+      },
+    );
+
+    it('answers 401 INVALID_ACCESS_TOKEN for a session that does not exist', async () => {
+      sessionStates.delete(PLAYER_ID);
+
+      const response = await http()
+        .get('/api/v1/leaderboard')
+        .set('Authorization', bearer(PLAYER_ID));
+
+      expect(response.status).toBe(401);
+      expect(response.body).toMatchObject({ code: 'INVALID_ACCESS_TOKEN' });
+    });
+
+    it('rejects an ADMIN token of a user who is a PLAYER in the database (read-only dev-tools)', async () => {
+      sessionStates.set(ADMIN_ID, ACTIVE_PLAYER);
+
+      const response = await http()
+        .get('/api/v1/dev-tools/users')
+        .set('Authorization', bearer(ADMIN_ID, 'ADMIN'));
+
+      expect(response.status).toBe(403);
+      expect(response.body).toMatchObject({ code: 'ROLE_CHANGED' });
+      expect(devTools.listUsers).not.toHaveBeenCalled();
+    });
+
+    it('rejects a token without sid before the session query', async () => {
+      // Токен формата до v1.4: подпись, iss, aud и срок верны, но `sid` нет.
+      const { auth: settings } = unitConfig();
+      const legacy = sign({ role: 'PLAYER' }, settings.jwtSecret, {
+        algorithm: 'HS256',
+        issuer: settings.jwtIssuer,
+        audience: settings.jwtAudience,
+        subject: PLAYER_ID,
+        expiresIn: 300,
+        jwtid: 'legacy',
+      });
+
+      const response = await http()
+        .get('/api/v1/leaderboard')
+        .set('Authorization', `Bearer ${legacy}`);
+
+      expect(response.status).toBe(401);
+      expect(response.body).toMatchObject({ code: 'INVALID_ACCESS_TOKEN' });
+      expect(sessionQuery).not.toHaveBeenCalled();
+    });
+
+    it('does not query the session for public routes', async () => {
+      await http().get('/health/live').expect(200);
+      auth.register.mockRejectedValue(new Error('not reached in this test'));
+      await http().post('/api/v1/auth/register').send({});
+
+      expect(sessionQuery).not.toHaveBeenCalled();
+    });
   });
 
   it('keeps health probes public and sends security headers', async () => {
@@ -267,9 +420,79 @@ describe('API HTTP pipeline', () => {
         expect(response.body).toMatchObject({ code: 'RATE_LIMITED' });
         expect(Number(response.headers['retry-after'])).toBeGreaterThan(0);
         expect(auth.login).toHaveBeenCalledTimes(2);
+        // Счётчики ведёт хранилище провайдера PostgresThrottlerStorage (в production — общее в
+        // PostgreSQL), а не встроенная память ThrottlerModule.
+        const storage = limited.get<ThrottlerStorageService>(PostgresThrottlerStorage);
+        expect(storage.storage.size).toBe(1);
       } finally {
         await limited.close();
       }
+    });
+
+    describe('TRUST_PROXY', () => {
+      async function loginFrom(nest: INestApplication, forwardedFor?: string) {
+        const call = request(serverOf(nest))
+          .post('/api/v1/auth/login')
+          .send({ email: 'a@example.com', password: 'whatever-password' });
+        return forwardedFor === undefined ? call : call.set('X-Forwarded-For', forwardedFor);
+      }
+      const clientIps = () =>
+        auth.login.mock.calls.map(
+          ([, client]) => (client as { ipAddress: string | null }).ipAddress,
+        );
+
+      it('ignores X-Forwarded-For by default: a client cannot pick its own IP', async () => {
+        auth.login.mockRejectedValue(new Error('not reached in this test'));
+        const limited = await start({ AUTH_RATE_LIMIT_MAX_ATTEMPTS: '2' });
+        try {
+          await loginFrom(limited, '203.0.113.1');
+          await loginFrom(limited, '203.0.113.2');
+          const response = await loginFrom(limited, '203.0.113.3');
+
+          // Все запросы — с одного адреса соединения: лимит общий, подмена заголовка не помогает.
+          expect(response.status).toBe(429);
+          expect(clientIps()).toHaveLength(2);
+          for (const ip of clientIps()) {
+            expect(ip).not.toMatch(/^203\.0\.113\./);
+          }
+        } finally {
+          await limited.close();
+        }
+      });
+
+      it('takes the client IP from X-Forwarded-For of a trusted proxy', async () => {
+        auth.login.mockRejectedValue(new Error('not reached in this test'));
+        const limited = await start({ AUTH_RATE_LIMIT_MAX_ATTEMPTS: '2', TRUST_PROXY: 'loopback' });
+        try {
+          await loginFrom(limited, '203.0.113.10');
+          await loginFrom(limited, '203.0.113.10');
+          const third = await loginFrom(limited, '203.0.113.10');
+          const otherClient = await loginFrom(limited, '203.0.113.11');
+
+          expect(third.status).toBe(429);
+          // У другого клиента за тем же прокси — свой счётчик.
+          expect(otherClient.status).not.toBe(429);
+          expect(clientIps()).toEqual(['203.0.113.10', '203.0.113.10', '203.0.113.11']);
+        } finally {
+          await limited.close();
+        }
+      });
+
+      it('counts only trusted hops: addresses a client prepends do not change its IP', async () => {
+        auth.login.mockRejectedValue(new Error('not reached in this test'));
+        const limited = await start({ AUTH_RATE_LIMIT_MAX_ATTEMPTS: '2', TRUST_PROXY: '1' });
+        try {
+          // Прокси дописывает адрес клиента справа; всё левее клиент мог подставить сам.
+          await loginFrom(limited, '198.51.100.1, 203.0.113.20');
+          await loginFrom(limited, '198.51.100.2, 203.0.113.20');
+          const response = await loginFrom(limited, '198.51.100.3, 203.0.113.20');
+
+          expect(response.status).toBe(429);
+          expect(clientIps()).toEqual(['203.0.113.20', '203.0.113.20']);
+        } finally {
+          await limited.close();
+        }
+      });
     });
   });
 });

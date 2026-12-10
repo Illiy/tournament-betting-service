@@ -63,7 +63,7 @@ describe('Leaderboard API', () => {
     return events.map((event) => event.playerId);
   }
 
-  const tokenOf = (playerId: string): string => accessTokenFor(e2e.api, playerId);
+  const tokenOf = (playerId: string): Promise<string> => accessTokenFor(e2e.api, playerId);
   const byUuid = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 
   describe('authentication', () => {
@@ -97,7 +97,7 @@ describe('Leaderboard API', () => {
 
       const response = await e2e.http
         .get('/api/v1/leaderboard')
-        .set('Authorization', `Bearer ${tokenOf(me as string)}`)
+        .set('Authorization', `Bearer ${await tokenOf(me as string)}`)
         .set('X-Player-Id', victim as string);
 
       expect(response.status).toBe(403);
@@ -111,7 +111,7 @@ describe('Leaderboard API', () => {
     it('accepts an X-Player-Id equal to the token subject (original contract)', async () => {
       const [me] = await seed(['1.00']);
 
-      const body = await e2e.leaderboard(tokenOf(me as string), (me as string).toUpperCase());
+      const body = await e2e.leaderboard(await tokenOf(me as string), (me as string).toUpperCase());
 
       expect(body.currentPlayer).toEqual({ playerId: me, rank: 1, score: '1.000000' });
     });
@@ -121,7 +121,7 @@ describe('Leaderboard API', () => {
 
       const response = await e2e.http
         .get('/api/v1/leaderboard')
-        .set('Authorization', `Bearer ${tokenOf(me as string)}`)
+        .set('Authorization', `Bearer ${await tokenOf(me as string)}`)
         .set('X-Player-Id', 'player-1');
 
       expect(response.status).toBe(400);
@@ -151,7 +151,7 @@ describe('Leaderboard API', () => {
     const [player] = await seed(['3.00']);
     const admin = await createTestUser(e2e.prisma, { role: 'ADMIN' });
 
-    const body = await e2e.leaderboard(accessTokenFor(e2e.api, admin, 'ADMIN'));
+    const body = await e2e.leaderboard(await accessTokenFor(e2e.api, admin, 'ADMIN'));
 
     expect(body).toEqual({
       top: [{ rank: 1, playerId: player, score: '3.000000' }],
@@ -163,7 +163,7 @@ describe('Leaderboard API', () => {
     // 105 игроков с очками 1 … 105.
     const players = await seed(Array.from({ length: 105 }, (_, i) => `${i + 1}.00`));
 
-    const body = await e2e.leaderboard(tokenOf(players[0] as string));
+    const body = await e2e.leaderboard(await tokenOf(players[0] as string));
 
     expect(body.top).toHaveLength(100);
     expect(body.top[0]).toEqual({ rank: 1, playerId: players[104], score: '105.000000' });
@@ -176,7 +176,7 @@ describe('Leaderboard API', () => {
     const [leader] = await seed(['75.00']);
     const inOrder = [...tied].sort(byUuid);
 
-    const body = await e2e.leaderboard(tokenOf(inOrder[2] as string));
+    const body = await e2e.leaderboard(await tokenOf(inOrder[2] as string));
 
     expect(body.top).toEqual([
       { rank: 1, playerId: leader, score: '75.000000' },
@@ -193,11 +193,11 @@ describe('Leaderboard API', () => {
 
     await e2e.http
       .get('/api/v1/leaderboard')
-      .set('Authorization', `Bearer ${tokenOf(me as string)}`)
+      .set('Authorization', `Bearer ${await tokenOf(me as string)}`)
       .expect(200);
     await e2e.http
       .get('/api/v1/leaderboard')
-      .set('Authorization', `Bearer ${tokenOf(me as string)}`)
+      .set('Authorization', `Bearer ${await tokenOf(me as string)}`)
       .set('X-Player-Id', 'bad')
       .expect(400);
 

@@ -110,7 +110,9 @@ const MAX_ACTOR_LENGTH = 320;
 const MAX_REASON_LENGTH = 500;
 
 /**
- * Просмотр DLQ и безопасный replay (§29.4, DEC-041): команда `dlq:redrive` и административный API.
+ * Просмотр DLQ и безопасный replay (§29.4, DEC-041, DEC-068): команда `dlq:redrive`. HTTP API для
+ * replay нет: вернуть события может только оператор с доступом к сервису cli, пользователь
+ * RabbitMQ которого читает DLQ (DEC-067).
  *
  * По умолчанию — dry-run: сообщения только показываются. Реальный replay требует исполнителя
  * и причины и пишет запись в admin_audit_log (кто, когда, почему, что) до возврата первого
@@ -155,8 +157,13 @@ export class DeadLetterRedriveService {
     try {
       for (const queue of queues) {
         let scanned = 0;
+        // Сколько сообщений было в DLQ в начале команды. Событие, которое после replay снова
+        // не прошло обработку, worker возвращает в конец DLQ новой копией; без этой границы
+        // цикл забирал бы его снова и снова, пока не упрётся в --limit.
+        let present: number | undefined;
         while (
           scanned < options.scanLimit &&
+          (present === undefined || scanned < present) &&
           report.redriven + report.wouldRedrive < options.limit
         ) {
           // Сообщения, оставленные в DLQ, не подтверждены до конца команды: get их не вернёт снова.
@@ -164,6 +171,8 @@ export class DeadLetterRedriveService {
           if (message === false) {
             break;
           }
+          // basic.get-ok: messageCount — сколько сообщений осталось в очереди после выданного.
+          present ??= message.fields.messageCount + 1;
           scanned += 1;
           report.scanned += 1;
           await this.handle(channel, queue, message, options, dryRun, report, kept);

@@ -144,7 +144,15 @@ describe('DeadLetterRedriveService', () => {
   beforeEach(() => {
     queues = { [DEAD_LETTER_QUEUES.settled]: [], [DEAD_LETTER_QUEUES.rollback]: [] };
     channel = {
-      get: jest.fn((queue: string) => Promise.resolve(queues[queue]?.shift() ?? false)),
+      get: jest.fn((queue: string) => {
+        const message = queues[queue]?.shift();
+        if (message === undefined) {
+          return Promise.resolve(false);
+        }
+        // Как basic.get-ok: сколько сообщений осталось в очереди после выданного.
+        message.fields.messageCount = queues[queue]!.length;
+        return Promise.resolve(message);
+      }),
       ack: jest.fn(),
       nack: jest.fn(),
       close: jest.fn().mockResolvedValue(undefined),
@@ -315,6 +323,44 @@ describe('DeadLetterRedriveService', () => {
 
     expect((await service.redrive(options({ limit: 2 }))).wouldRedrive).toBe(2);
     expect((await service.redrive(options({ scanLimit: 1, queue: 'settled' }))).scanned).toBe(1);
+  });
+
+  it('does not take again an event that failed again and came back during the same run', async () => {
+    queues[DEAD_LETTER_QUEUES.settled]!.push(
+      dlqMessage({ messageId: EVENT_ID, headers: failed('BET_NOT_FOUND') }),
+    );
+    // Worker сразу снова не может обработать событие и кладёт новую копию в конец DLQ.
+    rabbitmq.publishEvent.mockImplementation(() => {
+      queues[DEAD_LETTER_QUEUES.settled]!.push(
+        dlqMessage({
+          messageId: EVENT_ID,
+          headers: failed('BET_NOT_FOUND', { [HEADERS.redriveCount]: 1 }),
+        }),
+      );
+      return Promise.resolve();
+    });
+
+    const report = await service.redrive(options({ dryRun: false, authorization }));
+
+    expect(report).toMatchObject({ scanned: 1, redriven: 1 });
+    expect(rabbitmq.publishEvent).toHaveBeenCalledTimes(1);
+    // Новая копия ждёт следующего запуска с увеличенным счётчиком redrive.
+    expect(queues[DEAD_LETTER_QUEUES.settled]).toHaveLength(1);
+  });
+
+  it('still takes every message that was in the DLQ at the start', async () => {
+    for (let index = 0; index < 3; index += 1) {
+      queues[DEAD_LETTER_QUEUES.settled]!.push(dlqMessage({ headers: failed('BET_NOT_FOUND') }));
+    }
+    rabbitmq.publishEvent.mockImplementation(() => {
+      queues[DEAD_LETTER_QUEUES.settled]!.push(dlqMessage({ headers: failed('BET_NOT_FOUND') }));
+      return Promise.resolve();
+    });
+
+    const report = await service.redrive(options({ dryRun: false, authorization }));
+
+    expect(report).toMatchObject({ scanned: 3, redriven: 3 });
+    expect(queues[DEAD_LETTER_QUEUES.settled]).toHaveLength(3);
   });
 
   it('increments the redrive counter of an event returned before', async () => {

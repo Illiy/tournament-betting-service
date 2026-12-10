@@ -81,7 +81,7 @@ describe('loadAppConfig', () => {
       DATABASE_API_POOL_MAX: '4',
       DATABASE_LOCK_TIMEOUT_MS: '0',
       DATABASE_STATEMENT_TIMEOUT_MS: '30000',
-      RABBITMQ_PREFETCH: '50',
+      RABBITMQ_PREFETCH: '1',
       RABBITMQ_RETRY_DELAYS_MS: '300,600,900',
       WORKER_PORT: '4002',
       EVENT_DIAGNOSTICS_RETENTION_HOURS: '24',
@@ -92,7 +92,7 @@ describe('loadAppConfig', () => {
     expect(config.database.apiPoolMax).toBe(4);
     expect(config.database.lockTimeoutMs).toBe(0);
     expect(config.database.statementTimeoutMs).toBe(30000);
-    expect(config.rabbitmq.prefetch).toBe(50);
+    expect(config.rabbitmq.prefetch).toBe(1);
     // Число задержек — максимум повторов до DLQ (§29.1).
     expect(config.rabbitmq.retryDelaysMs).toEqual([300, 600, 900]);
     expect(config.worker.port).toBe(4002);
@@ -232,7 +232,9 @@ describe('loadAppConfig', () => {
       { DATABASE_STATEMENT_TIMEOUT_MS: '1.5' },
       '"DATABASE_STATEMENT_TIMEOUT_MS" must be an integer',
     ],
-    [{ RABBITMQ_PREFETCH: '0' }, '"RABBITMQ_PREFETCH" must be greater than or equal to 1'],
+    // Обработка строго по одному сообщению (§27.5): другое значение — ошибка запуска.
+    [{ RABBITMQ_PREFETCH: '0' }, '"RABBITMQ_PREFETCH" must be 1'],
+    [{ RABBITMQ_PREFETCH: '10' }, '"RABBITMQ_PREFETCH" must be 1'],
     [{ RABBITMQ_RETRY_DELAYS_MS: '300,,600' }, '"RABBITMQ_RETRY_DELAYS_MS" with value'],
     [{ CORS_ORIGINS: '*' }, '"CORS_ORIGINS" with value'],
     [{ AUTH_COOKIE_SAME_SITE: 'lenient' }, '"AUTH_COOKIE_SAME_SITE" must be one of'],

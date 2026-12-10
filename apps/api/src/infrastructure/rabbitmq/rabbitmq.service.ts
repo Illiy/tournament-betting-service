@@ -31,7 +31,13 @@ import {
   HEADERS,
   retryRoutingKey,
 } from './rabbitmq.constants';
-import { assertTopology } from './rabbitmq.topology';
+import {
+  assertTopology,
+  RABBITMQ_TOPOLOGY_MODE,
+  type TopologyMode,
+  TopologyNotDeclaredError,
+  verifyTopology,
+} from './rabbitmq.topology';
 
 /** Подтверждение сообщения в том канале, из которого оно получено. Повторный вызов игнорируется. */
 export interface MessageControls {
@@ -68,6 +74,8 @@ interface ConsumerRegistration {
   /** Повторная подписка после отмены брокером. */
   resubscribeTimer?: NodeJS.Timeout;
   resubscribeAttempt: number;
+  /** Последнее сообщение в цепочке обработки: следующее начинается после его завершения. */
+  serial?: Promise<void>;
 }
 
 export interface RetryPublication {
@@ -125,6 +133,15 @@ const PUBLISH_TIMEOUT_MS = 10_000;
 const REQUEUE_DELAY_MS = 1_000;
 const RESUBSCRIBE_BASE_DELAY_MS = 1_000;
 const RESUBSCRIBE_MAX_DELAY_MS = 30_000;
+/** Пассивная проверка топологии (режим verify): не дольше. */
+const TOPOLOGY_CHECK_TIMEOUT_MS = 2_000;
+/** Сколько действует результат проверки для readiness: её опрашивают Docker и Prometheus. */
+const TOPOLOGY_CHECK_TTL_MS = 5_000;
+/** Интервал проверок, пока Worker не объявил топологию (публикации ждут её). */
+const TOPOLOGY_WAIT_INTERVAL_MS = 1_000;
+
+/** Результат пассивной проверки топологии (режим verify). */
+type TopologyState = 'ok' | 'missing' | 'failed';
 
 /**
  * Заголовки, которые не переносятся в повторную публикацию: брокер или publish() ставят их сами,
@@ -142,9 +159,17 @@ const REPUBLISH_DROPPED_HEADERS: readonly string[] = [
  * consumers с ручным подтверждением и ограниченным prefetch (§8.2),
  * пауза consumers по запросу (DEC-037), корректное закрытие при остановке.
  *
- * Соединение восстанавливается автоматически; при каждом переподключении
- * заново объявляется топология и возобновляются подписки. Подписку, отменённую
- * брокером (например, очередь удалена), сервис восстанавливает сам (DEC-039).
+ * Режим топологии задаёт процесс (RabbitMQModule.forWorker() / forApi() / forCli(), §31.4):
+ * - declare (Worker) — при каждом (пере)подключении канала топология объявляется заново,
+ *   подписки возобновляются; подписку, отменённую брокером (например, очередь удалена),
+ *   сервис восстанавливает сам (DEC-039). Подписываться на очереди может только этот режим;
+ * - verify (API, CLI) — у пользователя RabbitMQ нет права configure: топология только
+ *   проверяется пассивно на отдельном канале. Канал публикации не отправляет сообщения,
+ *   пока топологии нет: публикация в несуществующий exchange закрыла бы его ошибкой 404,
+ *   и до переподключения он бы не восстановился. Публикации ждут (не дольше своего
+ *   таймаута), readiness API сообщает «не готов», причина — в логе.
+ *
+ * Соединение восстанавливается автоматически.
  */
 @Injectable()
 export class RabbitMQService implements OnModuleInit, OnModuleDestroy, OnApplicationShutdown {
@@ -157,10 +182,17 @@ export class RabbitMQService implements OnModuleInit, OnModuleDestroy, OnApplica
   private readonly returned = new Set<string>();
   private blocked = false;
   private stopping = false;
+  /** Последняя пассивная проверка топологии; пусто — не проверялась на этом соединении. */
+  private topologyChecked?: { at: number; state: TopologyState; reason?: string };
+  /** Идущая проверка: одновременные вызовы ждут её, а не открывают свои каналы. */
+  private topologyChecking?: Promise<boolean>;
+  /** Состояние топологии, о котором уже написано в лог: пишем только смену. */
+  private topologyLogged?: TopologyState;
 
   constructor(
     @Inject(appConfig.KEY) private readonly config: ConfigType<typeof appConfig>,
     @InjectPinoLogger(RabbitMQService.name) private readonly logger: PinoLogger,
+    @Inject(RABBITMQ_TOPOLOGY_MODE) private readonly topologyMode: TopologyMode,
     // Нет в процессах без /metrics (CLI-скрипты): там ошибки только логируются.
     @Optional() private readonly metrics?: MetricsService,
   ) {}
@@ -175,6 +207,8 @@ export class RabbitMQService implements OnModuleInit, OnModuleDestroy, OnApplica
       this.logger.info('RabbitMQ connection established');
     });
     connection.on('disconnect', ({ err }) => {
+      // Новое соединение может прийти к брокеру с другим состоянием (например, после рестарта).
+      this.topologyChecked = undefined;
       this.countError('connection_lost');
       this.logger.warn({ ...describeError(err) }, 'RabbitMQ connection lost, reconnecting');
     });
@@ -204,7 +238,12 @@ export class RabbitMQService implements OnModuleInit, OnModuleDestroy, OnApplica
         // basic.return приходит раньше подтверждения той же публикации: к моменту
         // разрешения publish() возврат уже записан (DEC-038).
         channel.on('return', (message: Message) => this.onReturned(message));
-        await assertTopology(channel, this.config.rabbitmq.retryDelaysMs);
+        if (this.topologyMode === 'declare') {
+          await assertTopology(channel, this.config.rabbitmq.retryDelaysMs);
+        } else {
+          // Пока setup не завершён, обёртка не отправляет публикации: они ждут топологию.
+          await this.waitForTopology(channel);
+        }
       },
     });
     this.publisher.on('error', (error) => {
@@ -238,10 +277,41 @@ export class RabbitMQService implements OnModuleInit, OnModuleDestroy, OnApplica
     return [...this.pauseReasons];
   }
 
-  /** Ждёт готовности канала публикации (используют CLI-скрипты). */
+  /** Режим топологии процесса: declare (Worker) или verify (API, CLI). */
+  get topology(): TopologyMode {
+    return this.topologyMode;
+  }
+
+  /**
+   * Ждёт готовности канала публикации (используют CLI-скрипты). В режиме verify канал готов,
+   * когда топология объявлена: иначе ошибка с причиной (её объявляет Worker).
+   */
   async waitForConnection(timeoutMs: number): Promise<void> {
     const publisher = this.requirePublisher();
-    await withTimeout(publisher.waitForConnect(), timeoutMs, 'RabbitMQ connection timeout');
+    try {
+      await withTimeout(publisher.waitForConnect(), timeoutMs, 'RabbitMQ connection timeout');
+    } catch (error) {
+      throw this.topologyErrorOr(error);
+    }
+  }
+
+  /**
+   * Топология на месте: пассивная проверка на временном канале (readiness API, §22.5).
+   * Результат действует TOPOLOGY_CHECK_TTL_MS: readiness опрашивают Docker и Prometheus, а
+   * одновременные вызовы ждут одну проверку. Смена состояния пишется в лог вместе с причиной.
+   */
+  async topologyReady(timeoutMs = TOPOLOGY_CHECK_TIMEOUT_MS): Promise<boolean> {
+    if (!this.isConnected()) {
+      return false;
+    }
+    const checked = this.topologyChecked;
+    if (checked && Date.now() - checked.at < TOPOLOGY_CHECK_TTL_MS) {
+      return checked.state === 'ok';
+    }
+    this.topologyChecking ??= this.checkTopology(timeoutMs).finally(() => {
+      this.topologyChecking = undefined;
+    });
+    return this.topologyChecking;
   }
 
   /**
@@ -273,7 +343,7 @@ export class RabbitMQService implements OnModuleInit, OnModuleDestroy, OnApplica
       // Брокер не подтвердил публикацию (nack, таймаут, канал закрыт): вызывающий решает, что дальше.
       this.returned.delete(publishId);
       this.countError('publish_failed');
-      throw error;
+      throw this.topologyErrorOr(error);
     }
     if (this.returned.delete(publishId)) {
       this.countError('publish_unroutable');
@@ -360,7 +430,9 @@ export class RabbitMQService implements OnModuleInit, OnModuleDestroy, OnApplica
     });
     try {
       await withTimeout(
-        assertTopology(channel, this.config.rabbitmq.retryDelaysMs),
+        this.topologyMode === 'declare'
+          ? assertTopology(channel, this.config.rabbitmq.retryDelaysMs)
+          : verifyTopology(channel),
         timeoutMs,
         'RabbitMQ topology check timeout',
       );
@@ -373,8 +445,8 @@ export class RabbitMQService implements OnModuleInit, OnModuleDestroy, OnApplica
 
   /**
    * Публикация снова возможна: соединение и канал открыты, брокер не блокирует
-   * публикацию, топология на месте (заново объявляется: удалённая очередь или привязка
-   * восстанавливаются). Используется перед снятием паузы 'publisher' (DEC-037).
+   * публикацию, топология на месте (Worker объявляет её заново: удалённая очередь или
+   * привязка восстанавливаются). Используется перед снятием паузы 'publisher' (DEC-037).
    */
   async checkPublisher(timeoutMs: number): Promise<void> {
     const publisher = this.requirePublisher();
@@ -397,6 +469,11 @@ export class RabbitMQService implements OnModuleInit, OnModuleDestroy, OnApplica
    * Подписка восстанавливается при переподключении и после отмены брокером.
    */
   async consume(queue: string, handler: MessageHandler): Promise<void> {
+    if (this.topologyMode !== 'declare') {
+      // Сообщения потребляет только Worker (§4.1): у пользователей API и CLI нет права
+      // configure на очереди, а у API — и права read.
+      throw new Error('Only the Worker consumes messages: use RabbitMQModule.forWorker()');
+    }
     const connection = this.requireConnection();
     const registration: ConsumerRegistration = {
       queue,
@@ -655,8 +732,20 @@ export class RabbitMQService implements OnModuleInit, OnModuleDestroy, OnApplica
         }),
     };
 
-    const task = registration
-      .handler(message, controls)
+    // Сообщения одной подписки обрабатываются строго по одному в порядке доставки (§27.5),
+    // даже если брокер передал больше одного неподтверждённого сообщения (например, при
+    // повторной доставке после переподключения): следующее ждёт завершения предыдущего.
+    // Без предыдущего обработчик запускается сразу, как и раньше.
+    const start = (): Promise<void> => {
+      if (this.stopping) {
+        // Остановка началась, пока сообщение ждало своей очереди: возвращаем его брокеру.
+        once(() => this.settle(queue, () => channel.nack(message, false, true)));
+        return Promise.resolve();
+      }
+      return registration.handler(message, controls);
+    };
+    const previous = registration.serial;
+    const task = (previous ? previous.then(start) : start())
       .then(() => {
         if (!settled) {
           this.metrics?.unhandledErrors.inc({ source: 'consumer' });
@@ -679,7 +768,13 @@ export class RabbitMQService implements OnModuleInit, OnModuleDestroy, OnApplica
         controls.reject();
       })
       .then(() => pendingRequeue)
-      .finally(() => this.inFlight.delete(task));
+      .finally(() => {
+        this.inFlight.delete(task);
+        if (registration.serial === task) {
+          registration.serial = undefined;
+        }
+      });
+    registration.serial = task;
     this.inFlight.add(task);
   }
 
@@ -727,6 +822,93 @@ export class RabbitMQService implements OnModuleInit, OnModuleDestroy, OnApplica
         'Shutdown timeout reached with messages in flight',
       );
     }
+  }
+
+  /**
+   * Режим verify: ждёт, пока Worker объявит топологию, — проверка раз в секунду на отдельном
+   * канале. Прекращается с закрытием канала публикации (переподключение, остановка).
+   */
+  private async waitForTopology(channel: Channel): Promise<void> {
+    let closed = false;
+    channel.once('close', () => {
+      closed = true;
+    });
+    while (!closed && !this.stopping) {
+      // Свежая проверка, а не результат readiness: канал не должен ждать лишние секунды.
+      this.topologyChecked = undefined;
+      if (await this.topologyReady()) {
+        return;
+      }
+      await sleep(TOPOLOGY_WAIT_INTERVAL_MS);
+    }
+  }
+
+  private async checkTopology(timeoutMs: number): Promise<boolean> {
+    let state: TopologyState = 'ok';
+    let reason: string | undefined;
+    try {
+      await this.verifyOnServiceChannel(timeoutMs);
+    } catch (error) {
+      // missing — топологии нет (её объявит Worker); failed — проверка не прошла по другой
+      // причине: нет прав (ACCESS_REFUSED), канал или соединение закрыты, таймаут.
+      state = error instanceof TopologyNotDeclaredError ? 'missing' : 'failed';
+      reason =
+        error instanceof TopologyNotDeclaredError
+          ? error.reason
+          : describeError(error).errorMessage;
+    }
+    this.topologyChecked = { at: Date.now(), state, reason };
+    if (this.topologyLogged !== state) {
+      this.topologyLogged = state;
+      if (state === 'ok') {
+        this.logger.info('RabbitMQ topology is in place');
+      } else if (state === 'missing') {
+        this.logger.warn(
+          { reason, mode: this.topologyMode },
+          'RabbitMQ topology is not declared yet: the Worker declares it; ' +
+            'not ready and not publishing until then',
+        );
+      } else {
+        this.logger.warn(
+          { reason, mode: this.topologyMode },
+          'RabbitMQ topology check failed: not ready and not publishing until it passes',
+        );
+      }
+    }
+    return state === 'ok';
+  }
+
+  /** Пассивная проверка на временном канале: ошибка 404 закрывает только его. */
+  private async verifyOnServiceChannel(timeoutMs: number): Promise<void> {
+    const connection = this.requireConnection().connection;
+    if (!connection) {
+      throw new Error('RabbitMQ connection is not established');
+    }
+    const channel = await withTimeout(
+      connection.createChannel(),
+      timeoutMs,
+      'RabbitMQ channel open timeout',
+    );
+    // Ошибка канала здесь — ожидаемый ответ проверки (её же получает verifyTopology):
+    // без обработчика событие 'error' завершило бы процесс.
+    channel.on('error', () => undefined);
+    try {
+      await withTimeout(verifyTopology(channel), timeoutMs, 'RabbitMQ topology check timeout');
+    } finally {
+      await channel.close().catch(() => undefined);
+    }
+  }
+
+  /** Публикация не удалась, пока проверка топологии не проходит: причина важнее таймаута. */
+  private topologyErrorOr(error: unknown): unknown {
+    const checked = this.topologyChecked;
+    if (this.topologyMode !== 'verify' || !checked || checked.state === 'ok') {
+      return error;
+    }
+    const reason = checked.reason ?? 'unknown reason';
+    return checked.state === 'missing'
+      ? new TopologyNotDeclaredError(reason)
+      : new Error(`RabbitMQ topology check failed (${reason})`);
   }
 
   private countError(kind: RabbitMQErrorKind): void {

@@ -32,9 +32,13 @@ export const ApiErrorCode = {
   INVALID_CREDENTIALS: 'INVALID_CREDENTIALS',
   INVALID_REFRESH_TOKEN: 'INVALID_REFRESH_TOKEN',
   REFRESH_TOKEN_REUSED: 'REFRESH_TOKEN_REUSED',
+  /** Сессия access token (claim `sid`) отозвана (logout, logout-all, блокировка) или истекла. */
+  SESSION_REVOKED: 'SESSION_REVOKED',
   // 403
   FORBIDDEN: 'FORBIDDEN',
   ACCOUNT_BLOCKED: 'ACCOUNT_BLOCKED',
+  /** Роль пользователя в БД изменилась после выпуска access token: нужен refresh или вход. */
+  ROLE_CHANGED: 'ROLE_CHANGED',
   PLAYER_ID_MISMATCH: 'PLAYER_ID_MISMATCH',
   CSRF_REJECTED: 'CSRF_REJECTED',
   // 404

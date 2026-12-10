@@ -123,6 +123,7 @@ describe('HealthService (api)', () => {
   let queryRaw: jest.Mock;
   let rabbitmq: {
     isConnected: jest.Mock<boolean, []>;
+    topologyReady: jest.Mock<Promise<boolean>, []>;
     consumerState: jest.Mock<ConsumerState, []>;
     pausedFor: jest.Mock<ConsumerPauseReason[], []>;
   };
@@ -140,6 +141,7 @@ describe('HealthService (api)', () => {
     // У API consumers нет: подписок не бывает, consumerState() всегда 'inactive'.
     rabbitmq = {
       isConnected: jest.fn(() => true),
+      topologyReady: jest.fn(() => Promise.resolve(true)),
       consumerState: jest.fn((): ConsumerState => 'inactive'),
       pausedFor: jest.fn((): ConsumerPauseReason[] => []),
     };
@@ -165,6 +167,24 @@ describe('HealthService (api)', () => {
       status: 'error',
       checks: { database: 'up', rabbitmq: 'down', shutdown: 'running' },
     });
+  });
+
+  // Топологию объявляет только Worker (у пользователя API нет права configure, §31.4).
+  it('is not ready until the Worker declares the topology', async () => {
+    rabbitmq.topologyReady.mockResolvedValue(false);
+
+    await expect(create('api').readiness()).resolves.toEqual({
+      status: 'error',
+      checks: { database: 'up', rabbitmq: 'down', shutdown: 'running' },
+    });
+  });
+
+  it('does not check the topology without a connection', async () => {
+    rabbitmq.isConnected.mockReturnValue(false);
+
+    await create('api').readiness();
+
+    expect(rabbitmq.topologyReady).not.toHaveBeenCalled();
   });
 
   it('reports PostgreSQL down when SELECT 1 fails', async () => {

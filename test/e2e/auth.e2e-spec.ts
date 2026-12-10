@@ -1,9 +1,13 @@
+import { sign } from 'jsonwebtoken';
+import type { Response } from 'supertest';
+
 import { BrokerProbe } from '../support/broker';
 import { resetDatabase } from '../support/database';
 import { createE2eApp, type E2eApp } from '../support/e2e';
 import { uuid } from '../support/events';
 import {
   CSRF_HEADERS,
+  type HttpAgent,
   loginViaHttp,
   REFRESH_COOKIE,
   refreshCookieOf,
@@ -13,8 +17,41 @@ import {
   uniqueEmail,
 } from '../support/iam';
 import { metricValue } from '../support/metrics';
+import { type AppConfig, appConfig } from '../../apps/api/src/config/configuration';
+import type { PrismaService } from '../../apps/api/src/infrastructure/database/prisma.service';
+import { AccessTokenService } from '../../apps/api/src/modules/auth/access-token.service';
 import { PasswordHasher } from '../../apps/api/src/modules/auth/password-hasher.service';
 import { UsersService } from '../../apps/api/src/modules/users/users.service';
+
+/**
+ * Счётчики rate limit и блокировки входа живут в PostgreSQL и общие для всех экземпляров API
+ * (§23.11): тесты начинают с пустых таблиц, иначе счётчики одного теста (и блокировка адреса
+ * 127.0.0.1) переходили бы в следующие.
+ */
+async function resetRateLimits(prisma: PrismaService): Promise<void> {
+  await prisma.$executeRaw`TRUNCATE rate_limit_counters, login_attempts`;
+}
+
+/**
+ * Адрес клиента за доверенным прокси (TRUST_PROXY): у каждого вызова свой, из диапазона
+ * 198.18.0.0/15 (RFC 2544, для тестов). Свой адрес — свой счётчик rate limit.
+ */
+let lastClientIp = 0;
+function clientIp(): string {
+  lastClientIp += 1;
+  return `198.18.${(lastClientIp >> 8) & 0xff}.${lastClientIp & 0xff}`;
+}
+
+/** POST /api/v1/auth/login с неверным паролем от имени клиента `ip` (X-Forwarded-For). */
+function failedLogin(http: HttpAgent, ip: string, email = uniqueEmail()) {
+  return http
+    .post('/api/v1/auth/login')
+    .set('X-Forwarded-For', ip)
+    .send({ email, password: 'wrong password!!' });
+}
+
+const statusesOf = (responses: Response[]): number[] =>
+  responses.map((response) => response.status);
 
 /** §23.5–23.12, §24.4: регистрация, вход, ротация refresh token, RBAC и dev-tools по HTTP. */
 describe('Auth API', () => {
@@ -28,12 +65,16 @@ describe('Auth API', () => {
   });
 
   afterAll(async () => {
+    if (e2e) {
+      await resetRateLimits(e2e.prisma);
+    }
     await e2e?.close();
     await broker?.close();
   });
 
   beforeEach(async () => {
     await resetDatabase(e2e.prisma);
+    await resetRateLimits(e2e.prisma);
   });
 
   /** Администратор создаётся только сервисом (в production — CLI create-admin). */
@@ -253,6 +294,170 @@ describe('Auth API', () => {
     });
   });
 
+  describe('access token revocation (§23.12)', () => {
+    const me = (token: string) =>
+      e2e.http.get('/api/v1/auth/me').set('Authorization', `Bearer ${token}`);
+    const leaderboard = (token: string) =>
+      e2e.http.get('/api/v1/leaderboard').set('Authorization', `Bearer ${token}`);
+    const devToolsUsers = (token: string) =>
+      e2e.http.get('/api/v1/dev-tools/users').set('Authorization', `Bearer ${token}`);
+    const denied = async (reason: string): Promise<number> =>
+      metricValue(await e2e.metrics(), 'auth_access_denied_total', { reason }) ?? 0;
+
+    it('rejects the access token of a session right after logout', async () => {
+      const session = await registerViaHttp(e2e.http);
+      await me(session.accessToken).expect(200);
+      await leaderboard(session.accessToken).expect(200);
+      const before = await denied('session_revoked');
+
+      await e2e.http
+        .post('/api/v1/auth/logout')
+        .set(CSRF_HEADERS)
+        .set('Cookie', `${REFRESH_COOKIE}=${session.refreshToken}`)
+        .expect(204);
+
+      for (const response of [
+        await me(session.accessToken),
+        await leaderboard(session.accessToken),
+      ]) {
+        expect(response.status).toBe(401);
+        expect(response.body).toMatchObject({
+          statusCode: 401,
+          code: 'SESSION_REVOKED',
+          details: [],
+        });
+      }
+      expect(await denied('session_revoked')).toBe(before + 2);
+    });
+
+    it('rejects the access tokens of every session after logout-all', async () => {
+      const first = await registerViaHttp(e2e.http);
+      const second = await loginViaHttp(e2e.http, first.email);
+      await leaderboard(second.accessToken).expect(200);
+
+      await e2e.http
+        .post('/api/v1/auth/logout-all')
+        .set('Authorization', `Bearer ${first.accessToken}`)
+        .expect(204);
+
+      for (const token of [first.accessToken, second.accessToken]) {
+        const response = await leaderboard(token);
+        expect(response.status).toBe(401);
+        expect(response.body).toMatchObject({ code: 'SESSION_REVOKED' });
+      }
+      // Новый вход — новая сессия: её токен действует.
+      const again = await loginViaHttp(e2e.http, first.email);
+      await leaderboard(again.accessToken).expect(200);
+    });
+
+    it('answers 403 ACCOUNT_BLOCKED to a blocked player at once, on the leaderboard too', async () => {
+      const admin = await adminSession();
+      const player = await registerViaHttp(e2e.http);
+      await leaderboard(player.accessToken).expect(200);
+
+      await e2e.http
+        .post(`/api/v1/admin/users/${player.userId}/block`)
+        .set('Authorization', `Bearer ${admin.accessToken}`)
+        .send({ reason: 'Abuse report' })
+        .expect(200);
+
+      for (const response of [
+        await leaderboard(player.accessToken),
+        await me(player.accessToken),
+      ]) {
+        expect(response.status).toBe(403);
+        expect(response.body).toMatchObject({ code: 'ACCOUNT_BLOCKED' });
+      }
+    });
+
+    it('answers 403 ACCOUNT_BLOCKED to a blocked administrator on read-only dev-tools', async () => {
+      const admin = await adminSession();
+      const other = await adminSession();
+      await devToolsUsers(other.accessToken).expect(200);
+
+      await e2e.http
+        .post(`/api/v1/admin/users/${other.userId}/block`)
+        .set('Authorization', `Bearer ${admin.accessToken}`)
+        .send({ reason: 'Compromised account' })
+        .expect(200);
+
+      const response = await devToolsUsers(other.accessToken);
+      expect(response.status).toBe(403);
+      expect(response.body).toMatchObject({ code: 'ACCOUNT_BLOCKED' });
+      await devToolsUsers(admin.accessToken).expect(200);
+    });
+
+    it('answers 403 ACCOUNT_BLOCKED when the status is changed in the database directly', async () => {
+      const player = await registerViaHttp(e2e.http);
+
+      await e2e.prisma.$executeRaw`
+        UPDATE users SET status = 'BLOCKED', updated_at = NOW() WHERE id = ${player.userId}::uuid
+      `;
+
+      const response = await leaderboard(player.accessToken);
+      expect(response.status).toBe(403);
+      expect(response.body).toMatchObject({ code: 'ACCOUNT_BLOCKED' });
+    });
+
+    it('rejects an old ADMIN token with 403 ROLE_CHANGED after a demotion in the database', async () => {
+      const admin = await adminSession();
+      await devToolsUsers(admin.accessToken).expect(200);
+
+      await e2e.prisma.$executeRaw`
+        UPDATE users SET role = 'PLAYER', updated_at = NOW() WHERE id = ${admin.userId}::uuid
+      `;
+
+      for (const response of [
+        await devToolsUsers(admin.accessToken),
+        await e2e.http
+          .post(`/api/v1/admin/users/${uuid()}/block`)
+          .set('Authorization', `Bearer ${admin.accessToken}`)
+          .send({ reason: 'test' }),
+      ]) {
+        expect(response.status).toBe(403);
+        expect(response.body).toMatchObject({ code: 'ROLE_CHANGED' });
+      }
+      // Refresh выдаёт токен с текущей ролью: он действует, но прав ADMIN у него нет.
+      const refreshed = await refreshViaHttp(e2e.http, admin.refreshToken).expect(200);
+      const token = (refreshed.body as { accessToken: string }).accessToken;
+      await me(token).expect(200);
+      const forbidden = await devToolsUsers(token);
+      expect(forbidden.status).toBe(403);
+      expect(forbidden.body).toMatchObject({ code: 'FORBIDDEN' });
+    });
+
+    it('rejects a signed token without sid with 401 INVALID_ACCESS_TOKEN', async () => {
+      const session = await registerViaHttp(e2e.http);
+      const { auth } = e2e.api.get<AppConfig>(appConfig.KEY);
+      // Формат до v1.4: подпись, iss, aud и срок верны, но токен не привязан к сессии.
+      const legacy = sign({ role: 'PLAYER' }, auth.jwtSecret, {
+        algorithm: 'HS256',
+        issuer: auth.jwtIssuer,
+        audience: auth.jwtAudience,
+        subject: session.userId,
+        expiresIn: 300,
+        jwtid: uuid(),
+      });
+
+      const response = await leaderboard(legacy);
+
+      expect(response.status).toBe(401);
+      expect(response.body).toMatchObject({ code: 'INVALID_ACCESS_TOKEN' });
+    });
+
+    it('rejects a token for a session that does not exist', async () => {
+      const session = await registerViaHttp(e2e.http);
+      const { token } = e2e.api
+        .get(AccessTokenService)
+        .issue({ id: session.userId, role: 'PLAYER', sessionId: uuid() });
+
+      const response = await leaderboard(token);
+
+      expect(response.status).toBe(401);
+      expect(response.body).toMatchObject({ code: 'INVALID_ACCESS_TOKEN' });
+    });
+  });
+
   describe('RBAC', () => {
     it('forbids a PLAYER on ADMIN endpoints', async () => {
       const player = await registerViaHttp(e2e.http);
@@ -391,6 +596,142 @@ describe('Auth API', () => {
       ).toBe(1);
     } finally {
       await limited.close();
+      // Адрес 127.0.0.1 заблокирован на login в общей таблице: остальные тесты начинают с чистой.
+      await resetRateLimits(e2e.prisma);
+    }
+  });
+
+  /**
+   * §23.11: два экземпляра API на одной базе — один лимит на клиента. Оба доверяют loopback-прокси
+   * (TRUST_PROXY=loopback): адрес клиента — из X-Forwarded-For, у каждого теста свои адреса.
+   */
+  describe('rate limits shared by API instances', () => {
+    const LIMIT = 4;
+    let instances: [E2eApp, E2eApp];
+
+    beforeAll(async () => {
+      const options = {
+        apiEnv: { AUTH_RATE_LIMIT_MAX_ATTEMPTS: String(LIMIT), TRUST_PROXY: 'loopback' },
+        waitForConsumers: false,
+      };
+      const a = await createE2eApp(options);
+      try {
+        instances = [a, await createE2eApp(options)];
+      } catch (error) {
+        await a.close();
+        throw error;
+      }
+    });
+
+    afterAll(async () => {
+      for (const instance of instances ?? []) {
+        await instance.close();
+      }
+    });
+
+    it('sums the requests of one client to both instances', async () => {
+      const [a, b] = instances;
+      const ip = clientIp();
+      const before = metricValue(await b.metrics(), 'auth_rate_limit_hits_total', {
+        endpoint: 'login',
+      });
+
+      const allowed = [
+        await failedLogin(a.http, ip),
+        await failedLogin(b.http, ip),
+        await failedLogin(a.http, ip),
+        await failedLogin(b.http, ip),
+      ];
+      const rejected = await failedLogin(b.http, ip);
+
+      // По отдельности каждый экземпляр видел 2 запроса из лимита 4 — вместе 4.
+      expect(statusesOf(allowed)).toEqual([401, 401, 401, 401]);
+      expect(rejected.status).toBe(429);
+      expect(rejected.body).toMatchObject({ code: 'RATE_LIMITED' });
+      expect(Number(rejected.headers['retry-after'])).toBeGreaterThan(0);
+      expect(
+        metricValue(await b.metrics(), 'auth_rate_limit_hits_total', { endpoint: 'login' }),
+      ).toBe((before ?? 0) + 1);
+      // Блокировку, включённую одним экземпляром, соблюдает и другой.
+      expect((await failedLogin(a.http, ip)).status).toBe(429);
+      // Другой клиент за тем же прокси не затронут.
+      expect((await failedLogin(a.http, clientIp())).status).toBe(401);
+    });
+
+    it('never lets parallel requests of one client through above the limit', async () => {
+      const [a, b] = instances;
+      const ip = clientIp();
+
+      const responses = await Promise.all(
+        Array.from({ length: 12 }, (_, index) =>
+          failedLogin(index % 2 === 0 ? a.http : b.http, ip),
+        ),
+      );
+
+      const statuses = statusesOf(responses);
+      expect(statuses.filter((status) => status !== 429)).toHaveLength(LIMIT);
+      expect(statuses.filter((status) => status === 429)).toHaveLength(12 - LIMIT);
+    });
+
+    it('shares the login lockout of an email between instances', async () => {
+      const [a, b] = instances;
+      const { email } = await registerViaHttp(a.http, {
+        headers: { 'X-Forwarded-For': clientIp() },
+      });
+      // AUTH_LOGIN_MAX_FAILURES=5 (.env.test): 3 неудачи на одном экземпляре, 2 — на другом.
+      // Каждая попытка — с нового адреса: проверяется блокировка email, а не rate limit по IP.
+      for (const http of [a.http, a.http, a.http, b.http, b.http]) {
+        expect((await failedLogin(http, clientIp(), email)).status).toBe(401);
+      }
+
+      for (const http of [a.http, b.http]) {
+        const response = await http
+          .post('/api/v1/auth/login')
+          .set('X-Forwarded-For', clientIp())
+          .send({ email, password: TEST_PASSWORD });
+        expect(response.status).toBe(429);
+        expect(response.body).toMatchObject({ code: 'LOGIN_TEMPORARILY_LOCKED' });
+        expect(Number(response.headers['retry-after'])).toBeGreaterThan(0);
+      }
+    });
+
+    it('takes the client IP of sessions from X-Forwarded-For of the trusted proxy', async () => {
+      const [a] = instances;
+      const ip = clientIp();
+
+      const session = await registerViaHttp(a.http, { headers: { 'X-Forwarded-For': ip } });
+
+      const rows = await a.prisma.$queryRaw<Array<{ ip: string }>>`
+        SELECT host(ip_address) AS ip FROM auth_sessions WHERE user_id = ${session.userId}::uuid
+      `;
+      expect(rows).toEqual([{ ip }]);
+    });
+  });
+
+  it('ignores X-Forwarded-For without TRUST_PROXY: the client cannot pick its own IP', async () => {
+    const untrusted = await createE2eApp({
+      apiEnv: { AUTH_RATE_LIMIT_MAX_ATTEMPTS: '2', AUTH_RATE_LIMIT_TTL_SECONDS: '5' },
+      waitForConsumers: false,
+    });
+    try {
+      const ip = clientIp();
+      const session = await registerViaHttp(untrusted.http, { headers: { 'X-Forwarded-For': ip } });
+      const rows = await untrusted.prisma.$queryRaw<Array<{ ip: string }>>`
+        SELECT host(ip_address) AS ip FROM auth_sessions WHERE user_id = ${session.userId}::uuid
+      `;
+      expect(rows).toHaveLength(1);
+      expect(rows[0]?.ip).not.toBe(ip);
+
+      // Каждый запрос — с «новым» X-Forwarded-For, но счётчик один: адрес соединения.
+      const responses = [
+        await failedLogin(untrusted.http, clientIp()),
+        await failedLogin(untrusted.http, clientIp()),
+        await failedLogin(untrusted.http, clientIp()),
+      ];
+      expect(statusesOf(responses)).toEqual([401, 401, 429]);
+    } finally {
+      await untrusted.close();
+      await resetRateLimits(e2e.prisma);
     }
   });
 

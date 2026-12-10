@@ -15,6 +15,19 @@ export type RefreshOutcome = (typeof REFRESH_OUTCOMES)[number];
 export const SESSION_REVOKE_REASONS = ['logout', 'logout_all', 'reuse', 'blocked'] as const;
 export type SessionRevokeReason = (typeof SESSION_REVOKE_REASONS)[number];
 
+/**
+ * Почему отклонён подписанный access token при проверке сессии в БД (§23.12): label reason.
+ * unknown_session — сессии `sid` нет или она чужая.
+ */
+export const ACCESS_DENIAL_REASONS = [
+  'unknown_session',
+  'session_revoked',
+  'session_expired',
+  'account_blocked',
+  'role_changed',
+] as const;
+export type AccessDenialReason = (typeof ACCESS_DENIAL_REASONS)[number];
+
 /** Какой endpoint упёрся в rate limit: label endpoint. */
 export const RATE_LIMITED_ENDPOINTS = ['register', 'login', 'refresh', 'dev_tools'] as const;
 export type RateLimitedEndpoint = (typeof RATE_LIMITED_ENDPOINTS)[number];
@@ -31,6 +44,7 @@ export class AuthMetrics {
   readonly refreshReuseDetected: Counter;
   readonly sessionsRevoked: Counter<'reason'>;
   readonly rateLimitHits: Counter<'endpoint'>;
+  readonly accessDenied: Counter<'reason'>;
 
   constructor(metrics: MetricsService) {
     const registers = [metrics.registry];
@@ -68,6 +82,12 @@ export class AuthMetrics {
       labelNames: ['endpoint'] as const,
       registers,
     });
+    this.accessDenied = new Counter({
+      name: 'auth_access_denied_total',
+      help: 'Signed access tokens rejected by the session check (revoked or expired session, blocked user, changed role)',
+      labelNames: ['reason'] as const,
+      registers,
+    });
 
     // Серии существуют с нулём с момента старта: rate() и алерты видят их до первого события.
     this.loginAttempts.inc(0);
@@ -83,6 +103,9 @@ export class AuthMetrics {
     }
     for (const endpoint of RATE_LIMITED_ENDPOINTS) {
       this.rateLimitHits.inc({ endpoint }, 0);
+    }
+    for (const reason of ACCESS_DENIAL_REASONS) {
+      this.accessDenied.inc({ reason }, 0);
     }
   }
 }

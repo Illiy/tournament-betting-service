@@ -1,6 +1,7 @@
 import Joi from 'joi';
 
 import { parseCurrencyRates, parseCurrencyScales } from './currency-rates.config';
+import { parseTrustProxy } from './trust-proxy.config';
 
 export const LOG_LEVELS = ['trace', 'debug', 'info', 'warn', 'error', 'fatal', 'silent'] as const;
 
@@ -52,6 +53,7 @@ export interface EnvironmentVariables {
   AUTH_LOGIN_LOCKOUT_SECONDS: number;
   CORS_ORIGINS: string;
   HTTP_BODY_LIMIT: string;
+  TRUST_PROXY: string;
   DEV_TOOLS_ENABLED: boolean;
   DEV_TOOLS_BATCH_MAX: number;
   LEADERBOARD_REQUIRE_PLAYER_HEADER: boolean;
@@ -91,7 +93,12 @@ export const validationSchema = Joi.object<EnvironmentVariables>({
     .uri({ scheme: ['amqp', 'amqps'] })
     .required(),
   // Последовательная обработка (§27.5, DEC v1.4): одно сообщение в работе на процесс.
-  RABBITMQ_PREFETCH: Joi.number().integer().min(1).max(1000).default(1),
+  // Строго последовательная обработка общей очереди (§27.5): одно неподтверждённое сообщение.
+  // Значение больше 1 позволило бы брокеру выдать consumer'у несколько сообщений сразу,
+  // поэтому другие значения отклоняются при старте (consumer к тому же обрабатывает их по одному).
+  RABBITMQ_PREFETCH: Joi.number().integer().valid(1).default(1).messages({
+    'any.only': '"RABBITMQ_PREFETCH" must be 1: bet events are processed strictly one at a time',
+  }),
   // Задержки ограниченного retry (§29.1): число задержек = число повторов, затем DLQ.
   RABBITMQ_RETRY_DELAYS_MS: Joi.string()
     .trim()
@@ -166,6 +173,16 @@ export const validationSchema = Joi.object<EnvironmentVariables>({
   HTTP_BODY_LIMIT: Joi.string()
     .pattern(/^\d+(b|kb|mb)$/)
     .default('100kb'),
+  // Каким прокси доверять при определении IP клиента (rate limit, сессии): false (по умолчанию —
+  // X-Forwarded-For не читается), число доверенных hop или список IP/CIDR через запятую.
+  // true запрещено: клиент подставлял бы любой адрес и обходил rate limit.
+  TRUST_PROXY: Joi.string()
+    .trim()
+    .default('false')
+    .custom((value: string) => {
+      parseTrustProxy(value);
+      return value;
+    }, 'trust proxy'),
 
   // Dev-tools (§24.4): по умолчанию выключены при NODE_ENV=production.
   DEV_TOOLS_ENABLED: Joi.boolean().default(
