@@ -21,6 +21,7 @@ import {
   parseIntegerOption,
   parseJsonOption,
   runCli,
+  useCliLogLevel,
 } from '../src/common/utils/cli.util';
 import { configModuleOptions } from '../src/config/configuration';
 import { LoggerModule } from '../src/infrastructure/logger/logger.module';
@@ -35,9 +36,8 @@ import {
 const CONNECTION_TIMEOUT_MS = 10_000;
 
 // Результат CLI печатается в stdout, логи идут в stderr (CliLogModule) и по умолчанию
-// только уровня warn и выше. Задаётся до ConfigModule.forRoot(): тот читает .env при
-// объявлении модуля. Явно заданный LOG_LEVEL (LOG_LEVEL=info npm run ...) имеет приоритет.
-process.env.LOG_LEVEL ??= 'warn';
+// только уровня warn и выше; подробнее — CLI_LOG_LEVEL=info npm run ...
+useCliLogLevel();
 
 @Module({
   imports: [

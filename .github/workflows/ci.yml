@@ -61,8 +61,10 @@ jobs:
           POSTGRES_PASSWORD: tournament_test
         ports:
           - 55432:5432
+        # По TCP, как подключаются тесты: сокет готов раньше, чем сервер принимает
+        # TCP-подключения после initdb.
         options: >-
-          --health-cmd "pg_isready -U tournament_test -d tournament_betting_test"
+          --health-cmd "pg_isready -h 127.0.0.1 -U tournament_test -d tournament_betting_test"
           --health-interval 3s
           --health-timeout 3s
           --health-retries 30

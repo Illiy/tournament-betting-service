@@ -23,7 +23,7 @@ export default function globalSetup(): void {
     // eslint-disable-next-line preserve-caught-error
     throw new Error(
       'Failed to apply migrations to the test database. Is the test infrastructure running?\n' +
-        '  docker compose --profile test up -d postgres-test rabbitmq-test\n' +
+        '  docker compose --profile test up -d --wait postgres-test rabbitmq-test\n' +
         redactCredentials(output),
     );
   }

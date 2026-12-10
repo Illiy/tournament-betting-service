@@ -53,7 +53,15 @@ export function configureApp(app: INestApplication): void {
 }
 
 async function bootstrap(): Promise<void> {
-  const app = await NestFactory.create(AppModule, { bufferLogs: true });
+  // Ошибку запуска (например, неверную конфигурацию — её проверяет асинхронный
+  // ConfigModule.forRoot) Nest по умолчанию печатает своим текстовым логгером и сам
+  // завершает процесс. Здесь он её пробрасывает: обработчик ниже пишет одну строку JSON.
+  // Буфер логов сбрасывается в Pino явно (flushLogs), после неудачного запуска — отбрасывается.
+  const app = await NestFactory.create(AppModule, {
+    bufferLogs: true,
+    autoFlushLogs: false,
+    abortOnError: false,
+  });
   // Сигнатура Nest LoggerService: (поля, сообщение, контекст).
   const logger = app.get(Logger);
   app.useLogger(logger);

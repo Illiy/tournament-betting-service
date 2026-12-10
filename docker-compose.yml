@@ -1,8 +1,8 @@
 # Локальное окружение Tournament Betting Service (раздел 14 и 22 документации).
 #
-#   docker compose up -d postgres rabbitmq     # только инфраструктура
-#   docker compose up --build                  # полное окружение с мониторингом
-#   docker compose --profile test up -d postgres-test rabbitmq-test   # инфраструктура для тестов
+#   docker compose up -d --wait postgres rabbitmq      # только инфраструктура
+#   docker compose up --build -d --wait                # полное окружение с мониторингом
+#   docker compose --profile test up -d --wait postgres-test rabbitmq-test   # для тестов
 #
 # Значения по умолчанию подходят только для локальной разработки;
 # переопределяются через .env (см. .env.example). Порты публикуются только на 127.0.0.1
@@ -59,7 +59,9 @@ services:
       timeout: 3s
       retries: 6
       start_period: 20s
-    stop_grace_period: 30s
+    # Должен превышать SHUTDOWN_TIMEOUT_MS с запасом на закрытие соединений: иначе Docker
+    # завершит процесс SIGKILL посреди обработки.
+    stop_grace_period: ${APP_STOP_GRACE_PERIOD:-30s}
     restart: unless-stopped
     networks:
       - backend
@@ -117,7 +119,9 @@ services:
     ports:
       - "${BIND_ADDRESS:-127.0.0.1}:${POSTGRES_PORT:-5432}:5432"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      # Через TCP, а не сокет: во время initdb временный сервер слушает только сокет,
+      # и проверка через него прошла бы до запуска настоящего сервера.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s
       timeout: 3s
       retries: 20
@@ -258,7 +262,7 @@ services:
     ports:
       - "127.0.0.1:55432:5432"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U tournament_test -d tournament_betting_test"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U tournament_test -d tournament_betting_test"]
       interval: 3s
       timeout: 3s
       retries: 30

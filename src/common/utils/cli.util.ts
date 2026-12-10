@@ -5,8 +5,24 @@ import { NestFactory } from '@nestjs/core';
 import { Logger } from 'nestjs-pino';
 import { destination } from 'pino';
 
+import { LOG_LEVELS } from '../../config/validation.schema';
 import { LOG_DESTINATION } from '../../infrastructure/logger/logger.module';
 import { describeError } from './sanitize.util';
+
+/**
+ * Уровень логов CLI-скрипта: `CLI_LOG_LEVEL`, по умолчанию `warn`. `LOG_LEVEL` сервиса на CLI
+ * не влияет: в контейнере приложения он равен `info`, и строки лога смешивались бы
+ * с результатом в терминале. Вызывается до объявления модуля Nest: ConfigModule.forRoot()
+ * читает окружение сразу.
+ */
+export function useCliLogLevel(env: NodeJS.ProcessEnv = process.env): void {
+  const level = env.CLI_LOG_LEVEL ?? 'warn';
+  if (!(LOG_LEVELS as readonly string[]).includes(level)) {
+    process.stderr.write(`Error: CLI_LOG_LEVEL must be one of: ${LOG_LEVELS.join(', ')}\n`);
+    process.exit(1);
+  }
+  env.LOG_LEVEL = level;
+}
 
 /**
  * Логи CLI-скриптов пишутся в stderr: stdout занят результатом (JSON опубликованных
@@ -30,7 +46,13 @@ export async function runCli(
 ): Promise<void> {
   let app: INestApplicationContext | undefined;
   try {
-    app = await NestFactory.createApplicationContext(module, { bufferLogs: true });
+    // Ошибка запуска (например, неверная конфигурация) приходит в catch, а не печатается
+    // текстовым логгером Nest с завершением процесса (как в main.ts).
+    app = await NestFactory.createApplicationContext(module, {
+      bufferLogs: true,
+      autoFlushLogs: false,
+      abortOnError: false,
+    });
     app.useLogger(app.get(Logger));
     app.flushLogs();
     await main(app);
