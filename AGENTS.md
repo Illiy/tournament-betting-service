@@ -33,6 +33,11 @@ PostgreSQL — источник истины, RabbitMQ — только дост
 - `LeaderboardRepository` — SQL рейтинга, одна read-only транзакция `REPEATABLE READ` на ответ.
 - `apps/api/src/infrastructure` — PostgreSQL (Prisma, пулы соединений, `TransactionRunner`),
   RabbitMQ, логи, метрики.
+- Готовность API (`/health/ready`) зависит только от PostgreSQL и остановки: API сообщений не
+  потребляет, RabbitMQ у него в отчёте справочно (DEC-073). Готовность Worker-а требует брокера.
+- Пакет, который загружает код API, Worker-а или CLI-скриптов, объявляется в `dependencies`
+  `apps/api` (или `apps/worker`): в runtime-образ попадают только пакеты, достижимые из этих
+  зависимостей (`infrastructure/docker/prune-runtime-modules.mjs`, DEC-075).
 
 Гарантия: at-least-once доставка, effectively-once бизнес-эффект для каждого `eventId`. Не
 заявляйте exactly-once доставку. Фронтенды (§24) не реализованы (DEC-059): не создавайте
@@ -97,6 +102,9 @@ PostgreSQL — источник истины, RabbitMQ — только дост
 - Пользователь API определяется только проверенным access token: `sub` = `users.id`
   (`JwtAuthGuard`, `@CurrentUser()`). `playerId` из body, query или заголовка не доказывает
   владение: `X-Player-Id` лидерборда лишь сверяется с `sub` (`PLAYER_ID_MISMATCH`, DEC-052).
+  Исключение — явный тестовый режим `LEADERBOARD_PLAYER_HEADER_TEST_MODE` (запрещён при
+  `NODE_ENV=production`) на маршрутах с `@PlayerHeaderTestMode()` (DEC-076); не ставьте эту
+  метку на другие маршруты.
 - Аутентификация глобальная: каждый маршрут, кроме `@Public()` и health, проходит `JwtAuthGuard`,
   который на каждом запросе сверяет сессию `sid`, статус и роль с БД (`AccessSessionVerifier`,
   DEC-065). Не кешируйте это состояние: отзыв должен действовать сразу.
@@ -104,16 +112,21 @@ PostgreSQL — источник истины, RabbitMQ — только дост
   защита. Административное действие, которое что-то меняет, пишет `admin_audit_log` (actor,
   action, target, reason, requestId).
 - Endpoint, который аутентифицирует refresh cookie, защищается `CsrfGuard`
-  (`X-CSRF-Protection: 1`, `Origin` из `CORS_ORIGINS`).
+  (`X-CSRF-Protection: 1`, `Origin` из `CORS_ORIGINS`). Анонимный endpoint, который выставляет
+  cookie (`register`, `login`), — `TrustedOriginGuard`. Тело запроса — только JSON
+  (`requireJsonBody` в `main.ts`): не подключайте парсеры форм — urlencoded, multipart, text
+  (DEC-072).
 - JWT подписывается и проверяется пакетом `jsonwebtoken` (`AccessTokenService`; `@nestjs/jwt`
   только ESM и не грузится в Jest) со строго заданным алгоритмом (`JWT_ALGORITHM`), `iss`, `aud`,
   `exp`; `sid` обязателен. В токен не кладутся пароль, refresh token и персональные данные.
   Refresh token в БД — только SHA-256.
 - Rate limit и блокировка входа — общие счётчики в PostgreSQL (`PostgresThrottlerStorage`,
-  `LoginAttemptsService`, DEC-066). IP клиента — только `req.ip` по `TRUST_PROXY`;
-  `X-Forwarded-For` сами не читайте.
+  `LoginAttemptsService`, DEC-066). Блокировка входа — по паре «email + IP клиента», не по
+  одному email: иначе чужие неверные пароли закрывают вход владельцу (DEC-071). IP клиента —
+  только `req.ip` по `TRUST_PROXY`; `X-Forwarded-For` сами не читайте.
 - Регистрация создаёт `users`, строку `player_scores` с нулём и первую сессию в одной транзакции
-  (DEC-045); `ADMIN` — только `pnpm create-admin`, без строки рейтинга. Worker не создаёт пользователей:
+  (DEC-045). Строку рейтинга API вставляет только по `player_id`: у его роли `INSERT` лишь на эту
+  колонку, счёт и время — значения по умолчанию (DEC-074); `ADMIN` — только `pnpm create-admin`, без строки рейтинга. Worker не создаёт пользователей:
   неизвестный игрок — `PLAYER_NOT_FOUND` (DEC-050).
 - Пароли, хеши, токены, cookie и заголовок `Authorization` не попадают в логи, ответы и тексты
   ошибок.

@@ -586,9 +586,11 @@ Producer обязан публиковать события одной став�
 ### `rate_limit_counters` и `login_attempts` — общие лимиты API
 
 Миграция `20261211000100_shared_rate_limits` (DEC-066). `rate_limit_counters` (PK `key`,
-`throttler`): счётчик фиксированного окна throttler. `login_attempts` (PK `email_hash`): неудачные
-входы; email только как SHA-256 нормализованного адреса (`CHECK` на 64 hex). Время — `NOW()`
-базы; истёкшие строки удаляет API не чаще раза в минуту пачками по 1000.
+`throttler`): счётчик фиксированного окна throttler. `login_attempts` (PK `attempt_key`): неудачные
+входы по паре «email + IP клиента»; ключ — SHA-256 нормализованного email и IP (`CHECK` на 64
+hex), сами адреса не хранятся. Миграция `20261211120000_login_attempts_per_client` перевела ключ
+с одного email на пару и очистила прежние счётчики (DEC-071). Время — `NOW()` базы; истёкшие
+строки удаляет API не чаще раза в минуту пачками по 1000.
 
 ### `bets` — состояние ставки
 
@@ -679,13 +681,13 @@ DEC-048).
 ### Роли PostgreSQL
 
 Миграции применяет владелец схемы. API и Worker работают под разными ролями без DDL (DEC-061),
-права выдают миграции `20261210170000_v1_4_users_rates_ordering` и
-`20261211000100_shared_rate_limits`:
+права выдают миграции `20261210170000_v1_4_users_rates_ordering`,
+`20261211000100_shared_rate_limits` и `20261211130000_player_scores_api_zero_row`:
 
-| Роль                       | Права                                                                                                                                                                                                                                                                                                                              |
-| -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `tournament_api_access`    | `users`, `auth_sessions`, `refresh_tokens` — `SELECT, INSERT, UPDATE`; `rate_limit_counters`, `login_attempts` — `SELECT, INSERT, UPDATE, DELETE`; `player_scores` — `SELECT, INSERT`; `bets`, `score_ledger`, `processed_events`, `currency_rate_snapshots` — `SELECT`; `event_diagnostics`, `admin_audit_log` — `SELECT, INSERT` |
-| `tournament_worker_access` | `users` — `SELECT`; `bets`, `player_scores` — `SELECT, INSERT, UPDATE`; `score_ledger`, `processed_events`, `currency_rate_snapshots`, `admin_audit_log` — `SELECT, INSERT`; `event_diagnostics` — `SELECT, INSERT, DELETE`                                                                                                        |
+| Роль                       | Права                                                                                                                                                                                                                                                                                                                                                                                                  |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `tournament_api_access`    | `users`, `auth_sessions`, `refresh_tokens` — `SELECT, INSERT, UPDATE`; `rate_limit_counters`, `login_attempts` — `SELECT, INSERT, UPDATE, DELETE`; `player_scores` — `SELECT` и `INSERT` только колонки `player_id` (нулевая строка регистрации, DEC-074); `bets`, `score_ledger`, `processed_events`, `currency_rate_snapshots` — `SELECT`; `event_diagnostics`, `admin_audit_log` — `SELECT, INSERT` |
+| `tournament_worker_access` | `users` — `SELECT`; `bets`, `player_scores` — `SELECT, INSERT, UPDATE`; `score_ledger`, `processed_events`, `currency_rate_snapshots`, `admin_audit_log` — `SELECT, INSERT`; `event_diagnostics` — `SELECT, INSERT, DELETE`                                                                                                                                                                            |
 
 Роль v1.0 `tournament_app_access` прав больше не имеет.
 
@@ -734,8 +736,10 @@ PostgreSQL или публикация недоступны
 - manual ACK после COMMIT; события обрабатываются строго последовательно, защита в двух местах
   (DEC-049): `RABBITMQ_PREFETCH` принимает только 1 (другое значение — ошибка при старте), а
   consumer сам выполняет сообщения подписки по одному в порядке доставки, даже если брокер передал
-  больше одного неподтверждённого (повторная доставка после переподключения).
-  `x-single-active-consumer` оставляет у очереди один активный consumer;
+  больше одного неподтверждённого (повторная доставка после переподключения). E2E-тест
+  отправляет 300 пар settlement → rollback подряд: ни один rollback не уходит в повтор
+  (`event-ordering.e2e-spec.ts`). `x-single-active-consumer` оставляет у очереди один активный
+  consumer;
 - delayed retry: задержки `RABBITMQ_RETRY_DELAYS_MS` (по умолчанию 5 с, 30 с, 2 мин), их число —
   лимит повторов, на каждую задержку — своя TTL-очередь `bet.retry.<метка>.queue`; оригинал подтверждается только после подтверждения копии брокером;
   бесконечного `nack(requeue=true)` нет;
@@ -790,8 +794,9 @@ vhost `/` описаны только в `infrastructure/rabbitmq/permissions.js
 - Топологию объявляет только Worker (`RabbitMQModule.forWorker()`, режим `declare`), и только он
   потребляет сообщения. API и CLI (`forApi()`, `forCli()`, режим `verify`) пассивно проверяют
   один exchange `bet.events`: RabbitMQ 4.3.8 отвечает 403 на пассивную проверку ресурса, на
-  который у пользователя нет прав. Пока Worker не объявил топологию, `GET /health/ready` API
-  отвечает 503 (причина — в логе API), а публикации ждут не дольше своего таймаута.
+  который у пользователя нет прав. Пока Worker не объявил топологию, публикации API (dev-tools)
+  ждут не дольше своего таймаута и отклоняются (причина — в логе API и в `checks.rabbitmq`
+  readiness); готовность API от брокера не зависит (DEC-073).
 - В Docker Compose `RABBITMQ_URL` у каждого процесса свой, команды с RabbitMQ запускает сервис
   `cli` ([раздел 10](#вариант-2-всё-в-docker-compose)). С хоста API и Worker читают один `.env`: в
   нём пользователь Worker-а, его прав хватает обоим; `dlq:redrive` с хоста — под пользователем
@@ -827,28 +832,38 @@ Swagger UI: http://localhost:3000/api/docs, OpenAPI JSON: http://localhost:3000/
 - Запросы, которые аутентифицирует refresh cookie (`refresh`, `logout`), требуют заголовок
   `X-CSRF-Protection: 1`; если клиент передал `Origin`, он должен быть из `CORS_ORIGINS`, иначе
   `403 CSRF_REJECTED` (DEC-053).
+- `register` и `login` cookie не требуют, но выставляют её, поэтому вход с чужого сайта закрыт
+  отдельно (login CSRF, DEC-072): переданный `Origin` должен быть из `CORS_ORIGINS`, иначе
+  `403 CSRF_REJECTED`. Запрос без `Origin` (curl, серверный клиент) принимается.
 - CORS — только origins из `CORS_ORIGINS`, с credentials; `*` не используется.
 - `X-Request-Id` необязателен: принимается, если соответствует `^[\w.:-]{1,128}$`, иначе
-  генерируется; возвращается в ответе и в поле `requestId` ошибок.
-- Тело запроса — не больше `HTTP_BODY_LIMIT` (`100kb`), лишние поля DTO отклоняются.
+  генерируется; возвращается в ответе и в поле `requestId` ошибок, в том числе отказов до
+  маршрута (`413`, `415`, неверный JSON).
+- Тело запроса — только JSON (`Content-Type: application/json`). Тело другого типа, в том числе
+  то, что HTML-форма отправляет без preflight (`application/x-www-form-urlencoded`,
+  `multipart/form-data`, `text/plain`), отклоняется `415 UNSUPPORTED_MEDIA_TYPE` до разбора и до
+  маршрута (DEC-072). Размер — не больше `HTTP_BODY_LIMIT` (`100kb`), лишние поля DTO
+  отклоняются.
 
 ### Аутентификация — `/api/v1/auth`
 
-| Method | Endpoint                  | Доступ                | Назначение                                                                                                                                                                 | Ошибки                                                                                                                                                                          |
-| ------ | ------------------------- | --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| POST   | `/api/v1/auth/register`   | анонимно              | Регистрация `PLAYER`: пользователь, строка рейтинга с нулём и первая сессия в одной транзакции; `201` `{user: {id, email, role}, accessToken, expiresIn}` и refresh cookie | 400 `VALIDATION_ERROR`, 409 `EMAIL_ALREADY_REGISTERED`, 413 `PAYLOAD_TOO_LARGE`, 429 `RATE_LIMITED`                                                                             |
-| POST   | `/api/v1/auth/login`      | анонимно              | Вход: новая сессия; `200`, ответ как у регистрации                                                                                                                         | 401 `INVALID_CREDENTIALS` (без указания, есть ли email), 403 `ACCOUNT_BLOCKED` (только после верного пароля), 429 `RATE_LIMITED` или `LOGIN_TEMPORARILY_LOCKED` с `Retry-After` |
-| POST   | `/api/v1/auth/refresh`    | refresh cookie + CSRF | Rotation под `SELECT … FOR UPDATE`: новый access token и новый refresh cookie; `200`, ответ как у регистрации                                                              | 401 `INVALID_REFRESH_TOKEN`, `REFRESH_TOKEN_REUSED` (family и сессия отозваны), 403 `CSRF_REJECTED`, `ACCOUNT_BLOCKED`, 429 `RATE_LIMITED`                                      |
-| POST   | `/api/v1/auth/logout`     | refresh cookie + CSRF | Отзыв текущей сессии и её refresh tokens; cookie очищается; `204`, повтор безопасен                                                                                        | 403 `CSRF_REJECTED`                                                                                                                                                             |
-| POST   | `/api/v1/auth/logout-all` | Bearer                | Отзыв всех сессий пользователя; `204`                                                                                                                                      | 401                                                                                                                                                                             |
-| GET    | `/api/v1/auth/me`         | Bearer                | Текущий пользователь: `id`, `email`, `role`, `status`, `createdAt`                                                                                                         | 401                                                                                                                                                                             |
+| Method | Endpoint                  | Доступ                | Назначение                                                                                                                                                                 | Ошибки                                                                                                                                                                                                                                                            |
+| ------ | ------------------------- | --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| POST   | `/api/v1/auth/register`   | анонимно              | Регистрация `PLAYER`: пользователь, строка рейтинга с нулём и первая сессия в одной транзакции; `201` `{user: {id, email, role}, accessToken, expiresIn}` и refresh cookie | 400 `VALIDATION_ERROR`, 403 `CSRF_REJECTED` (чужой `Origin`), 409 `EMAIL_ALREADY_REGISTERED`, 413 `PAYLOAD_TOO_LARGE`, 415 `UNSUPPORTED_MEDIA_TYPE` (тело не JSON), 429 `RATE_LIMITED`                                                                            |
+| POST   | `/api/v1/auth/login`      | анонимно              | Вход: новая сессия; `200`, ответ как у регистрации                                                                                                                         | 401 `INVALID_CREDENTIALS` (без указания, есть ли email), 403 `ACCOUNT_BLOCKED` (только после верного пароля) или `CSRF_REJECTED` (чужой `Origin`), 415 `UNSUPPORTED_MEDIA_TYPE` (тело не JSON), 429 `RATE_LIMITED` или `LOGIN_TEMPORARILY_LOCKED` с `Retry-After` |
+| POST   | `/api/v1/auth/refresh`    | refresh cookie + CSRF | Rotation под `SELECT … FOR UPDATE`: новый access token и новый refresh cookie; `200`, ответ как у регистрации                                                              | 401 `INVALID_REFRESH_TOKEN`, `REFRESH_TOKEN_REUSED` (family и сессия отозваны), 403 `CSRF_REJECTED`, `ACCOUNT_BLOCKED`, 429 `RATE_LIMITED`                                                                                                                        |
+| POST   | `/api/v1/auth/logout`     | refresh cookie + CSRF | Отзыв текущей сессии и её refresh tokens; cookie очищается; `204`, повтор безопасен                                                                                        | 403 `CSRF_REJECTED`                                                                                                                                                                                                                                               |
+| POST   | `/api/v1/auth/logout-all` | Bearer                | Отзыв всех сессий пользователя; `204`                                                                                                                                      | 401                                                                                                                                                                                                                                                               |
+| GET    | `/api/v1/auth/me`         | Bearer                | Текущий пользователь: `id`, `email`, `role`, `status`, `createdAt`                                                                                                         | 401                                                                                                                                                                                                                                                               |
 
 Email нормализуется (нижний регистр, без пробелов по краям), пароль — от 12 до 128 символов,
 хешируется Argon2id (m=19456, t=2, p=1); пароль и хеш не логируются и не возвращаются. Ответы с
 токенами — `Cache-Control: no-store`. `register`, `login` и
 `refresh` ограничены `AUTH_RATE_LIMIT_MAX_ATTEMPTS` запросами за `AUTH_RATE_LIMIT_TTL_SECONDS`
-(`429`, заголовок `Retry-After`); после `AUTH_LOGIN_MAX_FAILURES` неудачных входов вход по email
-блокируется на `AUTH_LOGIN_LOCKOUT_SECONDS` (DEC-054); успешный вход сбрасывает счётчик. Счётчики
+(`429`, заголовок `Retry-After`). Неудачные входы считаются по паре «email + IP клиента»: после
+`AUTH_LOGIN_MAX_FAILURES` неудач подряд вход по этому email с этого адреса блокируется на
+`AUTH_LOGIN_LOCKOUT_SECONDS`, а владелец с другого адреса входит как обычно — чужие неверные
+пароли не закрывают ему вход (DEC-071). Успешный вход сбрасывает счётчик своего адреса. Счётчики
 хранятся в PostgreSQL и общие для всех экземпляров API (DEC-066). Повторное предъявление
 использованного refresh token отзывает всю его семью и сессию: нужен новый вход.
 
@@ -856,7 +871,7 @@ Email нормализуется (нижний регистр, без пробе
 
 |                         |                                                                                                                                                                                      |
 | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `Authorization`         | Обязателен: `Bearer <access token>`; текущий игрок — `sub`                                                                                                                           |
+| `Authorization`         | Обязателен: `Bearer <access token>`; текущий игрок — `sub`. Исключение — тестовый режим исходного контракта (ниже)                                                                   |
 | Заголовок `X-Player-Id` | Необязателен; если передан — должен совпадать с `sub`, иначе `403 PLAYER_ID_MISMATCH`. При `LEADERBOARD_REQUIRE_PLAYER_HEADER=true` обязателен (совместимость с исходным контрактом) |
 | 200                     | `{ top, currentPlayer }`                                                                                                                                                             |
 | 400                     | `VALIDATION_ERROR`: `X-Player-Id` не UUID (`reason` `INVALID_UUID`) или отсутствует при `LEADERBOARD_REQUIRE_PLAYER_HEADER=true` (`REQUIRED`)                                        |
@@ -864,6 +879,23 @@ Email нормализуется (нижний регистр, без пробе
 | 403                     | `PLAYER_ID_MISMATCH` (в том числе для `ADMIN`), `ACCOUNT_BLOCKED`, `ROLE_CHANGED`                                                                                                    |
 | 500                     | `DATA_INTEGRITY_ERROR` — у игрока `PLAYER` нет строки `player_scores` (нарушен инвариант регистрации)                                                                                |
 | 503                     | `SERVICE_UNAVAILABLE` — PostgreSQL недоступен или запрос не уложился в таймаут базы                                                                                                  |
+
+**Тестовый режим исходного контракта.** Задание вызывает рейтинг одним заголовком `X-Player-Id`,
+без токена. Такой вызов работает только в явно включённом тестовом режиме:
+`LEADERBOARD_PLAYER_HEADER_TEST_MODE=true` при `NODE_ENV`, отличном от `production`. С
+`production` API не запускается (`"LEADERBOARD_PLAYER_HEADER_TEST_MODE" must be false when
+NODE_ENV=production…`). В тестовом режиме запрос без `Authorization` с `X-Player-Id` получает
+рейтинг, где `currentPlayer` — этот игрок; запрос с токеном проверяется как обычно; без токена и
+без заголовка — `401 AUTHENTICATION_REQUIRED`. При старте API пишет предупреждение `Leaderboard
+test mode is on…`. В Docker Compose:
+
+```bash
+API_NODE_ENV=development LEADERBOARD_PLAYER_HEADER_TEST_MODE=true docker compose up -d
+curl -s http://localhost:3000/api/v1/leaderboard -H "X-Player-Id: <id игрока>"
+```
+
+Заголовок в этом режиме ничего не доказывает: любой клиент видит позицию любого игрока. Поэтому
+режим только для проверки исходного контракта и выключен по умолчанию (DEC-076).
 
 Ответ 200:
 
@@ -922,12 +954,12 @@ SQL.
 
 ### Служебные endpoints
 
-| Endpoint            | Процесс и порт          | Назначение                                                                                                                                |
-| ------------------- | ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /health/live`  | API :3000, Worker :3002 | Процесс жив: `{"status":"ok"}`; зависимости не проверяются                                                                                |
-| `GET /health/ready` | API :3000               | 200, если PostgreSQL отвечает, соединение публикации RabbitMQ готово, Worker объявил топологию и остановка не идёт; иначе 503             |
-| `GET /health/ready` | Worker :3002            | 200, если PostgreSQL отвечает, RabbitMQ подключён, consumer подписан и остановка не идёт; иначе 503. Пауза из-за базы — `checks.database` |
-| `GET /metrics`      | API :9464, Worker :9465 | Метрики Prometheus; во внутренней сети Docker Compose, на хост не публикуются                                                             |
+| Endpoint            | Процесс и порт          | Назначение                                                                                                                                                                                                                        |
+| ------------------- | ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /health/live`  | API :3000, Worker :3002 | Процесс жив: `{"status":"ok"}`; зависимости не проверяются                                                                                                                                                                        |
+| `GET /health/ready` | API :3000               | 200, если PostgreSQL отвечает и остановка не идёт; иначе 503. `checks.rabbitmq` — справочно (соединение публикации и топология): без брокера работают рейтинг и аутентификация, не проходит только публикация dev-tools (DEC-073) |
+| `GET /health/ready` | Worker :3002            | 200, если PostgreSQL отвечает, RabbitMQ подключён, consumer подписан и остановка не идёт; иначе 503. Пауза из-за базы — `checks.database`                                                                                         |
+| `GET /metrics`      | API :9464, Worker :9465 | Метрики Prometheus; во внутренней сети Docker Compose, на хост не публикуются                                                                                                                                                     |
 
 ## 9. Environment Variables
 
@@ -962,30 +994,31 @@ SQL.
 
 ### API
 
-| Переменная                          | По умолчанию                                  | Описание                                                                                                                                                                                                                                                                                                                                     |
-| ----------------------------------- | --------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `PORT`                              | `3000`                                        | Порт HTTP API и health checks                                                                                                                                                                                                                                                                                                                |
-| `METRICS_PORT`                      | `9464`                                        | Порт `GET /metrics` API                                                                                                                                                                                                                                                                                                                      |
-| `SWAGGER_ENABLED`                   | `true`; при `NODE_ENV=production` — `false`   | Публиковать Swagger UI (`/api/docs`) и OpenAPI JSON (`/api/docs-json`)                                                                                                                                                                                                                                                                       |
-| `JWT_SECRET`                        | — (обязательна для API, ≥ 32 символов)        | Секрет подписи HS256. В репозитории — только заглушка в `.env.example`; генерировать `openssl rand -base64 48`                                                                                                                                                                                                                               |
-| `JWT_ALGORITHM`                     | `HS256`                                       | Единственный разрешённый алгоритм                                                                                                                                                                                                                                                                                                            |
-| `JWT_ISSUER`                        | `tournament-betting`                          | Claim `iss`                                                                                                                                                                                                                                                                                                                                  |
-| `JWT_AUDIENCE`                      | `tournament-betting-api`                      | Claim `aud`                                                                                                                                                                                                                                                                                                                                  |
-| `JWT_ACCESS_TTL_SECONDS`            | `900`                                         | Срок access token, с (60–3600)                                                                                                                                                                                                                                                                                                               |
-| `REFRESH_TOKEN_TTL_DAYS`            | `14`                                          | Срок refresh token и сессии, дни (1–90)                                                                                                                                                                                                                                                                                                      |
-| `AUTH_COOKIE_NAME`                  | `refresh_token`                               | Имя cookie refresh token                                                                                                                                                                                                                                                                                                                     |
-| `AUTH_COOKIE_SECURE`                | `true`                                        | Атрибут `Secure`; `false` — только для локального HTTP (curl без TLS, тесты)                                                                                                                                                                                                                                                                 |
-| `AUTH_COOKIE_SAME_SITE`             | `lax`                                         | Атрибут `SameSite`                                                                                                                                                                                                                                                                                                                           |
-| `AUTH_RATE_LIMIT_TTL_SECONDS`       | `60`                                          | Окно rate limit `register`, `login`, `refresh`, с                                                                                                                                                                                                                                                                                            |
-| `AUTH_RATE_LIMIT_MAX_ATTEMPTS`      | `10`                                          | Запросов за окно на клиента                                                                                                                                                                                                                                                                                                                  |
-| `AUTH_LOGIN_MAX_FAILURES`           | `5`                                           | Неудачных входов до временной блокировки входа                                                                                                                                                                                                                                                                                               |
-| `AUTH_LOGIN_LOCKOUT_SECONDS`        | `900`                                         | Длительность временной блокировки входа, с                                                                                                                                                                                                                                                                                                   |
-| `CORS_ORIGINS`                      | `http://localhost:5173,http://localhost:5174` | Разрешённые origins через запятую (раздел 21)                                                                                                                                                                                                                                                                                                |
-| `HTTP_BODY_LIMIT`                   | `100kb`                                       | Максимальный размер тела запроса                                                                                                                                                                                                                                                                                                             |
-| `TRUST_PROXY`                       | `false`                                       | Каким прокси доверять при определении IP клиента (`trust proxy` Express): `false`/`0`/пусто — никаким; число прокси 1–32; список IP, CIDR, `loopback`, `linklocal`, `uniquelocal` через запятую. `true` запрещено. От `req.ip` зависят лимиты, сессии и аудит: неверное значение даёт подмену IP или один счётчик на всех клиентов за прокси |
-| `DEV_TOOLS_ENABLED`                 | `true`; при `NODE_ENV=production` — `false`   | Включить `/api/v1/dev-tools`                                                                                                                                                                                                                                                                                                                 |
-| `DEV_TOOLS_BATCH_MAX`               | `100`                                         | Максимум событий в `POST /api/v1/dev-tools/events/batch` (1–1000)                                                                                                                                                                                                                                                                            |
-| `LEADERBOARD_REQUIRE_PLAYER_HEADER` | `false`                                       | Требовать `X-Player-Id` (должен совпадать с `sub`)                                                                                                                                                                                                                                                                                           |
+| Переменная                            | По умолчанию                                  | Описание                                                                                                                                                                                                                                                                                                                                     |
+| ------------------------------------- | --------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `PORT`                                | `3000`                                        | Порт HTTP API и health checks                                                                                                                                                                                                                                                                                                                |
+| `METRICS_PORT`                        | `9464`                                        | Порт `GET /metrics` API                                                                                                                                                                                                                                                                                                                      |
+| `SWAGGER_ENABLED`                     | `true`; при `NODE_ENV=production` — `false`   | Публиковать Swagger UI (`/api/docs`) и OpenAPI JSON (`/api/docs-json`)                                                                                                                                                                                                                                                                       |
+| `JWT_SECRET`                          | — (обязательна для API, ≥ 32 символов)        | Секрет подписи HS256. В репозитории — только заглушка в `.env.example`; генерировать `openssl rand -base64 48`                                                                                                                                                                                                                               |
+| `JWT_ALGORITHM`                       | `HS256`                                       | Единственный разрешённый алгоритм                                                                                                                                                                                                                                                                                                            |
+| `JWT_ISSUER`                          | `tournament-betting`                          | Claim `iss`                                                                                                                                                                                                                                                                                                                                  |
+| `JWT_AUDIENCE`                        | `tournament-betting-api`                      | Claim `aud`                                                                                                                                                                                                                                                                                                                                  |
+| `JWT_ACCESS_TTL_SECONDS`              | `900`                                         | Срок access token, с (60–3600)                                                                                                                                                                                                                                                                                                               |
+| `REFRESH_TOKEN_TTL_DAYS`              | `14`                                          | Срок refresh token и сессии, дни (1–90)                                                                                                                                                                                                                                                                                                      |
+| `AUTH_COOKIE_NAME`                    | `refresh_token`                               | Имя cookie refresh token                                                                                                                                                                                                                                                                                                                     |
+| `AUTH_COOKIE_SECURE`                  | `true`                                        | Атрибут `Secure`; `false` — только для локального HTTP (curl без TLS, тесты)                                                                                                                                                                                                                                                                 |
+| `AUTH_COOKIE_SAME_SITE`               | `lax`                                         | Атрибут `SameSite`                                                                                                                                                                                                                                                                                                                           |
+| `AUTH_RATE_LIMIT_TTL_SECONDS`         | `60`                                          | Окно rate limit `register`, `login`, `refresh`, с                                                                                                                                                                                                                                                                                            |
+| `AUTH_RATE_LIMIT_MAX_ATTEMPTS`        | `10`                                          | Запросов за окно на клиента                                                                                                                                                                                                                                                                                                                  |
+| `AUTH_LOGIN_MAX_FAILURES`             | `5`                                           | Неудачных входов подряд по паре email + IP клиента до временной блокировки входа с этого адреса (DEC-071)                                                                                                                                                                                                                                    |
+| `AUTH_LOGIN_LOCKOUT_SECONDS`          | `900`                                         | Длительность временной блокировки входа, с                                                                                                                                                                                                                                                                                                   |
+| `CORS_ORIGINS`                        | `http://localhost:5173,http://localhost:5174` | Разрешённые origins через запятую (раздел 21)                                                                                                                                                                                                                                                                                                |
+| `HTTP_BODY_LIMIT`                     | `100kb`                                       | Максимальный размер тела запроса                                                                                                                                                                                                                                                                                                             |
+| `TRUST_PROXY`                         | `false`                                       | Каким прокси доверять при определении IP клиента (`trust proxy` Express): `false`/`0`/пусто — никаким; число прокси 1–32; список IP, CIDR, `loopback`, `linklocal`, `uniquelocal` через запятую. `true` запрещено. От `req.ip` зависят лимиты, сессии и аудит: неверное значение даёт подмену IP или один счётчик на всех клиентов за прокси |
+| `DEV_TOOLS_ENABLED`                   | `true`; при `NODE_ENV=production` — `false`   | Включить `/api/v1/dev-tools`                                                                                                                                                                                                                                                                                                                 |
+| `DEV_TOOLS_BATCH_MAX`                 | `100`                                         | Максимум событий в `POST /api/v1/dev-tools/events/batch` (1–1000)                                                                                                                                                                                                                                                                            |
+| `LEADERBOARD_REQUIRE_PLAYER_HEADER`   | `false`                                       | Требовать `X-Player-Id` (должен совпадать с `sub`)                                                                                                                                                                                                                                                                                           |
+| `LEADERBOARD_PLAYER_HEADER_TEST_MODE` | `false`                                       | Тестовый режим исходного контракта: рейтинг по одному `X-Player-Id` без токена (DEC-076). При `NODE_ENV=production` — только `false`, иначе API не запускается                                                                                                                                                                               |
 
 ### Worker
 
@@ -1002,6 +1035,7 @@ SQL.
 | `BIND_ADDRESS`                                         | `127.0.0.1`                                      | Адрес хоста, на котором публикуются все порты (DEC-042)                                                                                              |
 | `APP_PORT`                                             | `3000`                                           | Порт API на хосте                                                                                                                                    |
 | `APP_STOP_GRACE_PERIOD`                                | `30s`                                            | Ожидание остановки `api` и `worker` до SIGKILL; больше `SHUTDOWN_TIMEOUT_MS`                                                                         |
+| `API_NODE_ENV`                                         | `production`                                     | `NODE_ENV` сервиса `api`; `development` — для тестового режима рейтинга (`LEADERBOARD_PLAYER_HEADER_TEST_MODE=true`, DEC-076)                        |
 | `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`    | `tournament_betting`, `tournament`, `tournament` | База и владелец схемы: применяет миграции (сервис `migrate`)                                                                                         |
 | `API_DATABASE_USER`, `API_DATABASE_PASSWORD`           | `tournament_api`, `tournament_api`               | Пользователь API, член роли `tournament_api_access` (DEC-061)                                                                                        |
 | `WORKER_DATABASE_USER`, `WORKER_DATABASE_PASSWORD`     | `tournament_worker`, `tournament_worker`         | Пользователь Worker, член роли `tournament_worker_access` (DEC-061)                                                                                  |
@@ -1079,8 +1113,13 @@ docker compose up --build -d --wait
 | `cli`            | тот же образ, `node apps/api/dist/scripts/redrive-dlq.js`       | Профиль `cli`, с `up` не запускается: `docker compose run --rm cli …`. PostgreSQL — пользователь API, RabbitMQ — пользователь CLI                                                                                                                                                                                    |
 
 `api` и `worker` стартуют, когда PostgreSQL и RabbitMQ здоровы, а `migrate`, `db-users` и
-`rabbitmq-users` завершились успешно; их healthcheck — `/health/ready`. CLI-скрипты — в том же
-образе:
+`rabbitmq-users` завершились успешно; их healthcheck — `/health/ready`.
+
+Образ `runtime` — скомпилированный код API, Worker и CLI-скриптов и только те production-пакеты,
+которые достижимы из зависимостей `apps/api` и `apps/worker`
+(`infrastructure/docker/prune-runtime-modules.mjs`): без Prisma CLI, Prisma Studio, TypeScript и
+`node_modules/.bin`. Размер — около 447 MB вместо 744 MB, `node_modules` — 156 MB вместо 386 MB
+(DEC-075). Prisma CLI есть только в `migrator`. CLI-скрипты — в том же образе:
 
 - с RabbitMQ (`redrive-dlq`, `publish-settled`, `publish-rollback`, `seed`) — сервис `cli`:
   `docker compose run --rm cli apps/api/dist/scripts/<имя>.js [опции]`
@@ -1260,7 +1299,7 @@ pnpm test:cov          # с отчётом покрытия в coverage/unit
 зависимостей, отпечаток события, классификация ошибок БД, повтор транзакций, RabbitMQService на
 заглушке amqp-connection-manager, права пользователей RabbitMQ и режим топологии каждого
 процесса, возврат из DLQ, readiness обоих процессов, Producer, фильтр ошибок HTTP, метрики, очистка
-секретов.
+секретов, отбор production-пакетов образа (`prune-runtime-modules.spec.ts`).
 
 ### Integration и E2E
 
@@ -1289,15 +1328,18 @@ auth. Игроков тесты создают через `test/support/players.
   одной ставки и одного игрока, повтор транзакции при deadlock, `lock_timeout` и
   `statement_timeout`, атомарность при сбоях на промежуточных шагах, рейтинг с игроками без
   очков, сверка и rebuild, в том числе курсов ставок (`reconciliation.spec.ts`),
-  права ролей БД (`database-privileges.spec.ts`), сессии и общие лимиты (`auth.spec.ts`,
-  `rate-limits.spec.ts`). `rabbitmq-permissions.spec.ts` проверяет на реальном брокере каждое
+  права ролей БД, в том числе `INSERT` роли API в `player_scores` только колонки `player_id`
+  (`database-privileges.spec.ts`), сессии и общие лимиты, блокировка входа по паре «email + IP»
+  (`auth.spec.ts`, `rate-limits.spec.ts`). `rabbitmq-permissions.spec.ts` проверяет на реальном брокере каждое
   право и каждый отказ пользователей API, Worker и CLI: временных пользователей создаёт тот же
   `users.mjs` через management API на `localhost:55673` (другой адрес — `RABBITMQ_MANAGEMENT_API`).
 - **E2E** (Producer → RabbitMQ → Worker → PostgreSQL → API): полный поток обоих событий в обоих
   форматах, delayed retry и DLQ по типам, нарушение порядка версий, задержанная доставка после
-  смены курсов (`rate-change.e2e-spec.ts`), регистрация, вход, refresh,
-  лидерборд по JWT, dev-tools, observability, отказ и восстановление PostgreSQL и RabbitMQ,
-  graceful shutdown.
+  смены курсов (`rate-change.e2e-spec.ts`), пачка из 300 пар settlement → rollback без единого
+  повтора (`event-ordering.e2e-spec.ts`), регистрация, вход, refresh, вход с чужого сайта (`415`,
+  `403`, без cookie) и блокировка входа по адресу (`auth.e2e-spec.ts`), лидерборд по JWT и в
+  тестовом режиме, dev-tools, observability, отказ и восстановление PostgreSQL и RabbitMQ (API
+  остаётся готов без брокера), graceful shutdown.
 
 Остальные integration- и E2E-тесты подключаются к тестовому брокеру администратором
 (`tournament_test` из `.env.test`).
@@ -1351,7 +1393,7 @@ pnpm audit --audit-level=high              # всё дерево
 | `integration-e2e` | `pnpm test:integration`, `pnpm test:e2e` на service containers PostgreSQL и RabbitMQ с параметрами `.env.test`                                                                             |
 | `security`        | gitleaks по всей истории git (`--redact`, правила `.github/gitleaks.toml`); `pnpm audit --prod --audit-level moderate` и `pnpm audit --audit-level high`                                   |
 | `monitoring`      | `pnpm check:monitoring`, `test:alerts`, `test:alert-routing`, `test:alert-inhibition`                                                                                                      |
-| `docker`          | Сборка образов `runtime` и `migrator`, наличие точек входа API и Worker в runtime-образе                                                                                                   |
+| `docker`          | Сборка образов `runtime` и `migrator`, наличие точек входа API и Worker в runtime-образе, отсутствие в нём `prisma`, `typescript` и `node_modules/.bin`, размер образа в логе (DEC-075)    |
 
 pnpm ставится через corepack из Node по полю `packageManager` (`pnpm/action-setup` работал на
 снятом с поддержки Node.js 20): `actions/setup-node` без кеша → `corepack enable && corepack
@@ -1758,7 +1800,7 @@ docker compose run --rm --no-deps -T cli apps/api/dist/scripts/redrive-dlq.js --
 | 405    | `METHOD_NOT_ALLOWED`                                                                                                                                                 | Метод не поддерживается                                                                                                        |
 | 409    | `CONFLICT`, `EMAIL_ALREADY_REGISTERED`                                                                                                                               | Конфликт состояния                                                                                                             |
 | 413    | `PAYLOAD_TOO_LARGE`                                                                                                                                                  | Тело больше `HTTP_BODY_LIMIT`                                                                                                  |
-| 415    | `UNSUPPORTED_MEDIA_TYPE`                                                                                                                                             | Неподдерживаемая кодировка или charset тела                                                                                    |
+| 415    | `UNSUPPORTED_MEDIA_TYPE`                                                                                                                                             | Тело не JSON (HTML-форма, `text/plain`), неподдерживаемая кодировка или charset тела                                           |
 | 422    | `UNPROCESSABLE_ENTITY`                                                                                                                                               | Формат допустим, значение семантически неприемлемо                                                                             |
 | 429    | `RATE_LIMITED`, `LOGIN_TEMPORARILY_LOCKED`                                                                                                                           | Rate limit или временная блокировка входа; заголовок `Retry-After`                                                             |
 | 500    | `INTERNAL_ERROR`, `DATA_INTEGRITY_ERROR`                                                                                                                             | Внутренняя ошибка или нарушение инварианта данных; детали только в логе                                                        |
@@ -1831,6 +1873,11 @@ Stack trace, SQL, строки подключения и claims JWT в отве�
   лимитов подряд. Флуд с одного IP сериализуется на одной строке счётчика. Лимиты считаются по
   `req.ip`: за обратным прокси нужен верный `TRUST_PROXY`, иначе возможна подмена IP или один
   счётчик на всех клиентов.
+- **Блокировка входа — по адресу** (DEC-071). Неудачи считаются по паре «email + IP клиента»:
+  перебор пароля одного email с многих адресов сдерживают только лимиты каждого адреса и
+  стоимость Argon2id; общего порога на email нет — им можно было бы закрыть вход владельцу.
+  Против распределённого перебора нужен внешний слой (WAF, CAPTCHA). Клиенты за одним NAT делят
+  счётчик.
 - **IAM без OAuth/SSO, 2FA, подтверждения email и восстановления пароля** (DEC-055).
 - **Права RabbitMQ — по ресурсам, не по routing key** (DEC-067). Topic permissions не заданы: API
   и CLI могут публиковать в `bet.events` с любым routing key, тип события проверяет consumer.
@@ -2003,7 +2050,10 @@ origin — добавить в `CORS_ORIGINS` и перезапустить API.
 **Cookie и CSRF.** Refresh cookie: `HttpOnly`, `Secure` (`AUTH_COOKIE_SECURE`), `SameSite`
 (`AUTH_COOKIE_SAME_SITE`, `lax`), `Path=/api/v1/auth`. `refresh` и `logout` обязаны передавать
 `X-CSRF-Protection: 1`, а переданный `Origin` должен быть в `CORS_ORIGINS`: с таким заголовком
-браузер не отправит запрос с чужого сайта без preflight, а preflight отклоняет CORS.
+браузер не отправит запрос с чужого сайта без preflight, а preflight отклоняет CORS. `register`
+и `login` cookie выставляют: чужой сайт не должен войти браузером под своей учётной записью
+(login CSRF). Поэтому API принимает тело только как JSON — HTML-форма без preflight получает
+`415` — и отклоняет `register` и `login` с чужим `Origin` (`403 CSRF_REJECTED`, DEC-072).
 
 **Переменные будущих фронтендов.** Оба приложения Vite использовали бы один параметр:
 
