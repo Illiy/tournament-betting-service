@@ -213,6 +213,9 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: ${{ env.NODE_VERSION }}
+          # Зависимости не устанавливаются: кешировать нечего (иначе post-шаг падает на
+          # отсутствующем store pnpm; setup-node@v5 включает кеш по полю packageManager).
+          package-manager-cache: false
       # Аудит читает pnpm-lock.yaml, установка зависимостей не нужна.
       # Зависимости образа приложения — без известных уязвимостей уровня moderate и выше.
       - run: pnpm audit --prod --audit-level moderate
@@ -237,6 +240,8 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: ${{ env.NODE_VERSION }}
+          # Без pnpm install кешировать нечего (см. job security).
+          package-manager-cache: false
       - run: pnpm check:monitoring
       - run: pnpm test:alerts
       - run: pnpm test:alert-routing
