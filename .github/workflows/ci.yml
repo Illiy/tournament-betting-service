@@ -7,6 +7,7 @@
 # и путь к отчёту о покрытии.
 #
 #   quality         — форматирование, ESLint, typecheck, сборка, unit-тесты с покрытием;
+#   audit           — известные уязвимости зависимостей (npm audit);
 #   integration-e2e — integration- и E2E-тесты на PostgreSQL и RabbitMQ (service containers
 #                     с теми же базой, пользователями и портами, что в .env.test);
 #   monitoring      — конфигурация Prometheus и Alertmanager, тесты правил и маршрутизации;
@@ -58,6 +59,26 @@ jobs:
           name: unit-coverage
           path: ${{ env.PROJECT_DIR }}/coverage/unit
           if-no-files-found: ignore
+
+  audit:
+    name: Dependency audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    defaults:
+      run:
+        working-directory: ${{ env.PROJECT_DIR }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      # Аудит читает package-lock.json, установка зависимостей не нужна.
+      # Зависимости образа приложения (те же флаги, что у npm ci в стадии prod-deps
+      # Dockerfile) — без известных уязвимостей уровня moderate и выше.
+      - run: npm audit --omit=dev --omit=optional --audit-level=moderate
+      # Всё дерево, включая инструменты разработки и Prisma CLI из образа миграций, —
+      # без уязвимостей уровня high и critical.
+      - run: npm audit --audit-level=high
 
   integration-e2e:
     name: Integration and E2E tests
