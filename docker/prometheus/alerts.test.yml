@@ -58,6 +58,32 @@ tests:
               summary: "PostgreSQL is unavailable"
               description: "PostgreSQL is not reachable from tournament-betting (app:9464) for more than 1 minute."
 
+  - name: A stopped postgres_exporter is a warning, not PostgresDown
+    interval: 1m
+    input_series:
+      - series: 'up{job="postgres", instance="postgres-exporter:9187"}'
+        values: "1 0 0 0"
+      # Exporter не отвечает — его серии пропадают.
+      - series: 'pg_up{job="postgres", instance="postgres-exporter:9187"}'
+        values: "1 stale"
+      - series: 'app_dependency_up{job="tournament-betting", instance="app:9464", dependency="postgres"}'
+        values: "1 1 1 1"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: PostgresDown
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: PostgresExporterDown
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: tournament-betting
+              job: postgres
+              instance: postgres-exporter:9187
+            exp_annotations:
+              summary: "postgres_exporter is down"
+              description: "Prometheus cannot scrape postgres-exporter:9187 for more than 1 minute: database metrics (pg_up, deadlocks) are not collected. PostgreSQL availability is still checked by the application (app_dependency_up)."
+
   - name: RabbitMQDown fires when the broker metrics endpoint is down
     interval: 1m
     input_series:
@@ -103,7 +129,31 @@ tests:
               queue: bet.settled.queue
             exp_annotations:
               summary: "No active consumers on bet.settled.queue"
-              description: "Queue bet.settled.queue has had no consumers for more than 2 minutes; bet events are not processed."
+              description: "Queue bet.settled.queue has had no consumers (or does not exist) for more than 2 minutes; bet events are not processed. If the application paused its consumers, app_consumers_paused shows the reason."
+
+  - name: ConsumerUnavailable fires when a main queue does not exist
+    interval: 1m
+    input_series:
+      - series: 'rabbitmq_queue_consumers{job="rabbitmq", instance="rabbitmq:15692", vhost="/", queue="bet.settled.queue"}'
+        values: "1 1 1 1 1"
+      # bet.rollback.queue удалена: серия пропадает (stale), как после следующего scrape.
+      - series: 'rabbitmq_queue_consumers{job="rabbitmq", instance="rabbitmq:15692", vhost="/", queue="bet.rollback.queue"}'
+        values: "1 stale"
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: ConsumerUnavailable
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: ConsumerUnavailable
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              service: tournament-betting
+              job: rabbitmq
+              queue: bet.rollback.queue
+            exp_annotations:
+              summary: "No active consumers on bet.rollback.queue"
+              description: "Queue bet.rollback.queue has had no consumers (or does not exist) for more than 2 minutes; bet events are not processed. If the application paused its consumers, app_consumers_paused shows the reason."
 
   - name: QueueBacklogHigh has warning and critical thresholds for the main queues only
     interval: 1m
@@ -152,25 +202,73 @@ tests:
               summary: "Backlog is critical in bet.rollback.queue"
               description: "bet.rollback.queue has 20000 ready messages (threshold 10000) for more than 5 minutes."
 
-  - name: DLQMessagesDetected fires when the dead-letter queue is not empty
+  - name: DLQMessagesDetected fires on new dead-lettered events and resolves without new ones
     interval: 1m
     input_series:
+      # Счётчики приложения начинаются с нуля для каждого кода ошибки (MetricsService).
+      - series: 'bet_event_dlq_total{job="tournament-betting", instance="app:9464", event_type="bet.settled", error_code="VALIDATION_FAILED"}'
+        values: "0 0 2 2 2 2 2 2 2 2 2 2 2 2 2 2 5 5"
+      - series: 'bet_event_dlq_total{job="tournament-betting", instance="app:9464", event_type="bet.rollback", error_code="BET_NOT_FOUND"}'
+        values: "0x17"
+      # Уровень очереди не важен: сообщения давно лежат в DLQ, новых нет — алерта нет.
       - series: 'rabbitmq_queue_messages{job="rabbitmq", instance="rabbitmq:15692", vhost="/", queue="bet.events.dlq"}'
-        values: "0 3 3 3"
+        values: "7x17"
     alert_rule_test:
+      - eval_time: 1m
+        alertname: DLQMessagesDetected
+        exp_alerts: []
       - eval_time: 2m
         alertname: DLQMessagesDetected
         exp_alerts:
           - exp_labels:
               severity: warning
               service: tournament-betting
+              event_type: bet.settled
+              error_code: VALIDATION_FAILED
+            exp_annotations:
+              summary: "Events sent to the dead-letter queue"
+              description: "New bet.settled events with errorCode VALIDATION_FAILED were sent to bet.events.dlq in the last 5 minutes. See the application logs; after fixing the cause return them with npm run dlq:redrive."
+      # Пять минут без новых сообщений — алерт разрешился, хотя DLQ не пуста.
+      - eval_time: 8m
+        alertname: DLQMessagesDetected
+        exp_alerts: []
+      # Новые сообщения — новый алерт.
+      - eval_time: 16m
+        alertname: DLQMessagesDetected
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: tournament-betting
+              event_type: bet.settled
+              error_code: VALIDATION_FAILED
+            exp_annotations:
+              summary: "Events sent to the dead-letter queue"
+              description: "New bet.settled events with errorCode VALIDATION_FAILED were sent to bet.events.dlq in the last 5 minutes. See the application logs; after fixing the cause return them with npm run dlq:redrive."
+
+  - name: DLQNotEmpty is an info reminder after an hour
+    interval: 1m
+    input_series:
+      - series: 'rabbitmq_queue_messages{job="rabbitmq", instance="rabbitmq:15692", vhost="/", queue="bet.events.dlq"}'
+        values: "0 3x70"
+      - series: 'rabbitmq_queue_messages{job="rabbitmq", instance="rabbitmq:15692", vhost="/", queue="bet.settled.queue"}'
+        values: "0 50x70"
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: DLQNotEmpty
+        exp_alerts: []
+      - eval_time: 62m
+        alertname: DLQNotEmpty
+        exp_alerts:
+          - exp_labels:
+              severity: info
+              service: tournament-betting
               job: rabbitmq
               instance: rabbitmq:15692
               vhost: /
               queue: bet.events.dlq
             exp_annotations:
-              summary: "Messages detected in the dead-letter queue"
-              description: "3 message(s) in bet.events.dlq need investigation (see errorCode in the application logs)."
+              summary: "The dead-letter queue is not empty"
+              description: "3 message(s) have stayed in bet.events.dlq for more than 1 hour. Investigate them, then return them with npm run dlq:redrive or remove them."
 
   - name: EventProcessingErrorsHigh uses the share of failed events and ignores BET_NOT_FOUND retries
     interval: 1m
@@ -272,14 +370,21 @@ tests:
         alertname: DatabaseDeadlocksDetected
         exp_alerts: []
 
-  - name: DatabasePoolExhausted needs a full pool and waiting requests
+  - name: DatabasePoolExhausted needs a full pool and waiting requests in the same pool
     interval: 1m
     input_series:
-      - series: 'database_pool_connections{job="tournament-betting", instance="app:9464", state="waiting"}'
+      # Пул events исчерпан, пул api свободен.
+      - series: 'database_pool_connections{job="tournament-betting", instance="app:9464", pool="events", state="waiting"}'
         values: "0 2 2 2"
-      - series: 'database_pool_connections{job="tournament-betting", instance="app:9464", state="total"}'
-        values: "10 10 10 10"
-      - series: 'database_pool_max_connections{job="tournament-betting", instance="app:9464"}'
+      - series: 'database_pool_connections{job="tournament-betting", instance="app:9464", pool="events", state="total"}'
+        values: "20 20 20 20"
+      - series: 'database_pool_max_connections{job="tournament-betting", instance="app:9464", pool="events"}'
+        values: "20 20 20 20"
+      - series: 'database_pool_connections{job="tournament-betting", instance="app:9464", pool="api", state="waiting"}'
+        values: "0 0 0 0"
+      - series: 'database_pool_connections{job="tournament-betting", instance="app:9464", pool="api", state="total"}'
+        values: "2 2 2 2"
+      - series: 'database_pool_max_connections{job="tournament-betting", instance="app:9464", pool="api"}'
         values: "10 10 10 10"
     alert_rule_test:
       - eval_time: 2m
@@ -290,20 +395,28 @@ tests:
               service: tournament-betting
               job: tournament-betting
               instance: app:9464
+              pool: events
               state: waiting
             exp_annotations:
-              summary: "Database connection pool is exhausted"
-              description: "All pool connections of app:9464 are busy and requests are waiting for more than 1 minute."
+              summary: "Database connection pool events is exhausted"
+              description: "All connections of the events pool of app:9464 are busy and requests are waiting for more than 1 minute."
 
   - name: DatabasePoolExhausted stays silent while the pool still has free connections
     interval: 1m
     input_series:
-      - series: 'database_pool_connections{job="tournament-betting", instance="app:9464", state="waiting"}'
+      # Ожидание есть в пуле api, а заполнен пул events: это не исчерпание одного пула.
+      - series: 'database_pool_connections{job="tournament-betting", instance="app:9464", pool="api", state="waiting"}'
         values: "0 2 2 2"
-      - series: 'database_pool_connections{job="tournament-betting", instance="app:9464", state="total"}'
+      - series: 'database_pool_connections{job="tournament-betting", instance="app:9464", pool="api", state="total"}'
         values: "4 4 4 4"
-      - series: 'database_pool_max_connections{job="tournament-betting", instance="app:9464"}'
+      - series: 'database_pool_max_connections{job="tournament-betting", instance="app:9464", pool="api"}'
         values: "10 10 10 10"
+      - series: 'database_pool_connections{job="tournament-betting", instance="app:9464", pool="events", state="waiting"}'
+        values: "0 0 0 0"
+      - series: 'database_pool_connections{job="tournament-betting", instance="app:9464", pool="events", state="total"}'
+        values: "20 20 20 20"
+      - series: 'database_pool_max_connections{job="tournament-betting", instance="app:9464", pool="events"}'
+        values: "20 20 20 20"
     alert_rule_test:
       - eval_time: 3m
         alertname: DatabasePoolExhausted

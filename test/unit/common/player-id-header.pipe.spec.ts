@@ -6,12 +6,18 @@ import { PlayerIdHeaderPipe } from '../../../src/common/pipes/player-id-header.p
 describe('PlayerIdHeaderPipe', () => {
   const pipe = new PlayerIdHeaderPipe();
 
-  it.each([
-    '550e8400-e29b-41d4-a716-446655440000',
-    '550E8400-E29B-41D4-A716-446655440000',
-    '01890a5d-ac96-774b-bcce-b302099a8057',
-  ])('accepts %s', (value) => {
-    expect(pipe.transform(value)).toBe(value);
+  it.each(['550e8400-e29b-41d4-a716-446655440000', '01890a5d-ac96-774b-bcce-b302099a8057'])(
+    'accepts %s',
+    (value) => {
+      expect(pipe.transform(value)).toBe(value);
+    },
+  );
+
+  // UUID сравниваются как текст: тот же игрок в верхнем регистре — тот же игрок.
+  it('normalizes an uppercase UUID to lowercase', () => {
+    expect(pipe.transform('550E8400-E29B-41D4-A716-446655440000')).toBe(
+      '550e8400-e29b-41d4-a716-446655440000',
+    );
   });
 
   it.each([undefined, ''])('requires the header (%p)', (value) => {

@@ -38,10 +38,10 @@
 | 2   | Может ли `winAmount` быть равен нулю?                                             | Да; отрицательные значения отклоняются                                      | [DEC-013](#dec-013-zero-winamount-is-allowed)               |
 | 3   | Допускаются ли дробные очки и какая точность?                                     | Да, 6 знаков после точки                                                    | [DEC-014](#dec-014-fractional-points-with-6-decimal-places) |
 | 4   | Какое правило округления?                                                         | `ROUND_HALF_UP`, один раз, в `ScoringService`                               | [DEC-015](#dec-015-round_half_up-in-one-place)              |
-| 5   | Можно ли расширить контракт `eventId`, `eventType`, `eventVersion`, `occurredAt`? | Да, используется расширенный контракт §5.1–5.2                              | [DEC-016](#dec-016-extended-event-contract)                 |
+| 5   | Можно ли расширить контракт `eventId`, `eventType`, `eventVersion`, `occurredAt`? | Да; принимаются и расширенный контракт §5.1–5.2, и исходный формат задания  | [DEC-016](#dec-016-extended-event-contract)                 |
 | 6   | Может ли rollback прийти раньше settlement?                                       | Да, это штатная ситуация                                                    | [DEC-017](#dec-017-rollback-before-settlement)              |
 | 7   | Гарантируется ли порядок событий одной ставки?                                    | Нет; порядок восстанавливается по `eventVersion`                            | [DEC-009](#dec-009-out-of-order-events)                     |
-| 8   | Rollback неизвестной ставки: retry, parking queue или DLQ?                        | Ограниченный retry, затем DLQ                                               | [DEC-017](#dec-017-rollback-before-settlement)              |
+| 8   | Rollback неизвестной ставки: retry, parking queue или DLQ?                        | Ограниченный retry, затем DLQ; вернуть из DLQ — командой `dlq:redrive`      | [DEC-017](#dec-017-rollback-before-settlement)              |
 | 9   | Какой tie-break при одинаковых очках?                                             | UUID игрока по возрастанию                                                  | [DEC-008](#dec-008-tie-break-by-player-uuid)                |
 | 10  | Учитывать ли игроков с нулевым счётом?                                            | Да, пока у игрока есть строка в `player_scores`                             | [DEC-018](#dec-018-players-with-zero-score-stay-ranked)     |
 
@@ -66,6 +66,12 @@
 | [DEC-033](#dec-033-test-infrastructure)                                           | Тестовая инфраструктура                                     |
 | [DEC-034](#dec-034-producer-cli-and-seed-script)                                  | CLI Producer и seed-скрипт                                  |
 | [DEC-035](#dec-035-continuous-integration)                                        | Continuous Integration                                      |
+| [DEC-036](#dec-036-separate-connection-pools-and-database-timeouts)               | Раздельные пулы соединений и таймауты PostgreSQL            |
+| [DEC-037](#dec-037-consumer-pause-while-a-dependency-is-unavailable)              | Пауза consumers при недоступной базе или публикации         |
+| [DEC-038](#dec-038-mandatory-publishing-and-the-canonical-retry-routing-key)      | Публикация с mandatory и канонический routing key повтора   |
+| [DEC-039](#dec-039-resubscribe-after-the-broker-cancels-a-consumer)               | Повторная подписка после отмены брокером                    |
+| [DEC-040](#dec-040-event-identity-content-fingerprint-and-uuid-case)              | Идентичность события: отпечаток содержимого и регистр UUID  |
+| [DEC-041](#dec-041-returning-events-from-the-dlq)                                 | Возврат событий из DLQ                                      |
 
 ---
 
@@ -73,7 +79,8 @@
 
 ## DEC-001: Idempotency strategy
 
-Status: Accepted
+Status: Accepted; дополнено 10.12.2026 — повтор `eventId` с другим содержимым считается
+конфликтом, а не дубликатом (DEC-040)
 
 Context:
 RabbitMQ доставляет сообщения at-least-once: одно сообщение может прийти повторно —
@@ -81,20 +88,23 @@ RabbitMQ доставляет сообщения at-least-once: одно соо�
 COMMIT и ACK не образуют общей транзакции (§8.3, §21.1).
 
 Decision:
-Каждое событие несёт `eventId` (UUID). Первая операция бизнес-транзакции —
-регистрация события в inbox `processed_events`:
+Каждое событие несёт `eventId` (UUID; в исходном формате задания — свойство AMQP
+`messageId`, DEC-016). Первая операция бизнес-транзакции — регистрация события в inbox
+`processed_events`:
 
 ```sql
-INSERT INTO processed_events (event_id, event_type) VALUES ($1, $2)
+INSERT INTO processed_events (event_id, event_type, payload_hash) VALUES ($1, $2, $3)
 ON CONFLICT (event_id) DO NOTHING
 RETURNING event_id;
 ```
 
 Строка вернулась — транзакция применяет бизнес-эффект. Не вернулась — событие уже
 обработано: транзакция фиксируется без изменений, сообщение подтверждается (ACK), растёт
-`bet_events_duplicate_total`. Регистрация и все бизнес-изменения выполняются в одной
-транзакции через один transaction client (`TransactionRunner.run`). Вторая линия защиты —
-`UNIQUE (score_ledger.event_id)` и `UNIQUE (score_ledger.bet_id, type)`.
+`bet_events_duplicate_total`. Если `eventId` зарегистрирован с другим типом или другим
+отпечатком содержимого (`payload_hash`), это не дубликат, а повторно использованный
+идентификатор: `EVENT_ID_CONFLICT`, DLQ (DEC-040). Регистрация и все бизнес-изменения
+выполняются в одной транзакции через один transaction client (`TransactionRunner.run`).
+Вторая линия защиты — `UNIQUE (score_ledger.event_id)` и `UNIQUE (score_ledger.bet_id, type)`.
 
 Alternatives:
 
@@ -103,8 +113,9 @@ Alternatives:
 - Отдельный Redis lock: ещё одна система, блокировка не атомарна с COMMIT PostgreSQL.
 - Регистрировать `eventId` отдельной транзакцией: сбой между транзакциями пометит событие
   обработанным без бизнес-эффекта.
-- Считать идентификатором события AMQP `messageId`: значение зависит от транспорта
-  (см. DEC-016).
+- Считать идентификатором события только AMQP `messageId`: значение зависит от транспорта.
+  В расширенном контракте идентификатор — часть события; `messageId` используется только
+  для исходного формата задания, где другого идентификатора нет (DEC-016).
 
 Rationale:
 Гарантию даёт уникальный индекс PostgreSQL, а не порядок операций в коде. Конкурирующие
@@ -282,7 +293,9 @@ Consequences:
 
 ## DEC-007: Limited retry and DLQ
 
-Status: Accepted
+Status: Accepted; пересмотрено 10.12.2026 — недоступность PostgreSQL и сбой публикации
+копии больше не расходуют попытки (DEC-037), копия публикуется с routing key типа события
+(DEC-038), события из DLQ возвращаются командой (DEC-041)
 
 Context:
 Временные ошибки нужно повторять ограниченно, постоянные — не повторять, без горячего
@@ -302,20 +315,21 @@ bet.events (topic) ── bet.settled ─▶ bet.settled.queue ─┐
       nack(requeue=false) ─▶ bet.events.dlx (fanout) ─▶ bet.events.dlq
 ```
 
-Consumer публикует копию в retry exchange с заголовками `x-retry-attempt` и
-`x-last-error-code`, ждёт publisher confirm и только после этого подтверждает оригинал.
-Если копию опубликовать не удалось, оригинал возвращается в очередь через 1 секунду —
-сообщение не теряется. Попыток не больше `RABBITMQ_MAX_RETRIES` (по умолчанию 5
-с задержкой 10 с).
+Consumer публикует копию в retry exchange с routing key типа события и заголовками
+`x-retry-attempt` и `x-last-error-code`, ждёт publisher confirm и только после этого
+подтверждает оригинал. Если копию опубликовать не удалось, consumers встают на паузу до
+восстановления публикации, а оригинал возвращается в очередь — сообщение не теряется
+(DEC-037). Попыток не больше `RABBITMQ_MAX_RETRIES` (по умолчанию 5 с задержкой 10 с).
 
 Категории ошибок:
 
-| Категория       | Коды                                                                                                                                                                        | Действие          |
-| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------- |
-| Временная       | `BET_NOT_FOUND`, `DATABASE_UNAVAILABLE`, `DATABASE_TRANSACTION_FAILED`, `UNEXPECTED_ERROR`                                                                                  | retry, затем DLQ  |
-| Постоянная      | `MALFORMED_MESSAGE`, `VALIDATION_FAILED`, `EVENT_TYPE_MISMATCH`, `UNSUPPORTED_CURRENCY`, `SCORE_OUT_OF_RANGE`, `SCORE_INVARIANT_VIOLATION`, `DATABASE_CONSTRAINT_VIOLATION` | сразу DLQ         |
-| Бизнес-конфликт | `INVALID_STATE_TRANSITION`, `PLAYER_MISMATCH`, `STALE_EVENT_VERSION`                                                                                                        | запись в лог, DLQ |
-| Дубликат        | —                                                                                                                                                                           | ACK без эффекта   |
+| Категория       | Коды                                                                                                                                                                        | Действие                                                           |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
+| Временная       | `BET_NOT_FOUND`, `DATABASE_TIMEOUT`, `DATABASE_TRANSACTION_FAILED`, `UNEXPECTED_ERROR`                                                                                      | retry, затем DLQ                                                   |
+| Зависимость     | `DATABASE_UNAVAILABLE`                                                                                                                                                      | пауза consumers, сообщение в очередь без расхода попытки (DEC-037) |
+| Постоянная      | `MALFORMED_MESSAGE`, `VALIDATION_FAILED`, `EVENT_TYPE_MISMATCH`, `UNSUPPORTED_CURRENCY`, `SCORE_OUT_OF_RANGE`, `SCORE_INVARIANT_VIOLATION`, `DATABASE_CONSTRAINT_VIOLATION` | сразу DLQ                                                          |
+| Бизнес-конфликт | `INVALID_STATE_TRANSITION`, `PLAYER_MISMATCH`, `STALE_EVENT_VERSION`, `EVENT_ID_CONFLICT`                                                                                   | запись в лог, DLQ                                                  |
+| Дубликат        | —                                                                                                                                                                           | ACK без эффекта                                                    |
 
 Alternatives:
 
@@ -333,9 +347,12 @@ Rationale:
 Consequences:
 Сообщение в DLQ сохраняет `x-retry-attempt`, `x-last-error-code` и `x-death`; причина
 видна в логе (`errorCode`, `reason`) и в метриках (`bet_event_dlq_total{error_code}`),
-а алерт `DLQMessagesDetected` сообщает о появлении сообщений. `UNEXPECTED_ERROR`
+а алерт `DLQMessagesDetected` сообщает о новых сообщениях. `UNEXPECTED_ERROR`
 считается временной: неизвестная ошибка, например сетевой сбой драйвера, не должна
 отправлять событие в DLQ с первой попытки, а число повторов всё равно ограничено.
+Первая версия считала временной и недоступность PostgreSQL: отказ базы дольше
+`RABBITMQ_MAX_RETRIES × RABBITMQ_RETRY_DELAY_MS` (около 50 с) отправлял в DLQ все события,
+пришедшие за это время. Теперь это пауза consumers (DEC-037).
 
 ## DEC-008: Tie-break by player UUID
 
@@ -558,35 +575,59 @@ Consequences:
 
 ## DEC-016: Extended event contract
 
-Status: Accepted (допущение по вопросу 5 §20)
+Status: Accepted (допущение по вопросу 5 §20); пересмотрено 10.12.2026 — принимается и
+исходный формат задания
 
 Context:
 Исходный формат `bet.settled` не содержит идентификатора события, а `betId` им считать
-нельзя: у одной ставки несколько событий (§5.1).
+нельзя: у одной ставки несколько событий (§5.1). Первая версия сервиса принимала только
+расширенный контракт: событие в формате из текста задания уходило в DLQ, то есть сервис
+не обрабатывал события, которые описывает само задание.
 
 Decision:
-Используется расширенный контракт §5.1–5.2: `eventId` (UUID), `eventType`
-(`bet.settled`/`bet.rollback`, должен совпадать с очередью), `eventVersion`
-(целое от 1 до 2^31−1), `occurredAt` (ISO 8601 с часовым поясом). `bet.rollback` несёт только
-`eventId`, `eventType`, `eventVersion`, `occurredAt`, `betId`, `playerId`; остальные поля
-payload отбрасываются и не перезаписывают данные рассчитанной ставки. Producer также
-выставляет `messageId = eventId`, `correlationId` (по умолчанию `eventId`), `traceparent`,
-`contentType`, persistent-доставку.
+Принимаются оба формата.
+
+- Расширенный контракт §5.1–5.2: `eventId` (UUID), `eventType` (`bet.settled`/`bet.rollback`,
+  должен совпадать с очередью), `eventVersion` (целое от 1 до 2^31−1), `occurredAt`
+  (ISO 8601 с часовым поясом).
+- Исходный формат задания — payload без этих четырёх полей. Недостающее берётся из сообщения
+  AMQP: `eventId` — свойство `messageId` (обязательно, UUID), `eventType` — очередь,
+  `eventVersion` — место события в жизненном цикле ставки (settlement — 1, rollback — 2),
+  `occurredAt` — свойство `timestamp`, а без него — время получения.
+- Формат определяется по payload: есть хотя бы одно из четырёх полей — расширенный, и тогда
+  обязательны все четыре. Значения по умолчанию в расширенный формат не подставляются:
+  частично заполненный конверт — ошибка источника, а не исходный формат.
+
+`bet.rollback` несёт только `betId` и `playerId` (и поля конверта); остальные поля payload
+отбрасываются и не перезаписывают данные рассчитанной ставки. Producer выставляет
+`messageId = eventId`, `timestamp` = `occurredAt`, `correlationId` (по умолчанию `eventId`),
+`traceparent`, `contentType`, persistent-доставку; с `--format original` публикует событие
+в исходном формате.
 
 Alternatives:
 
-- Исходный формат и AMQP `messageId` как идентификатор: идемпотентность зависела бы от
-  транспорта и от каждого producer'а (§5.1 предлагает обсудить это с работодателем).
+- Только расширенный контракт (первая версия): события в формате задания не обрабатывались.
+- `betId` как `eventId` исходного формата: settlement и rollback одной ставки стали бы одним
+  событием.
 - `eventId` как хеш payload: два разных события с одинаковым содержимым слились бы в одно.
+- Подставлять недостающие поля и в расширенном формате: опечатка в имени поля молча
+  превращала бы событие в событие другой версии.
 
 Rationale:
-Идемпотентность (DEC-001) и порядок (DEC-009) требуют идентификатора и версии события
-в самих данных.
+Идемпотентность (DEC-001) требует идентификатора события, не зависящего от содержимого;
+`messageId` — штатное свойство AMQP, которое задаёт producer. Версии по месту в жизненном
+цикле совпадают с версиями, которые Producer ставит по умолчанию в расширенном формате,
+поэтому события одной ставки в разных форматах согласованы (DEC-009).
 
 Consequences:
-Сообщение в исходном формате без `eventType` отклоняется как `EVENT_TYPE_MISMATCH`,
-без других полей — как `VALIDATION_FAILED` и попадает в DLQ. Если работодатель требует
-строго исходный формат, нужно согласовать источник `eventId` (§5.1).
+
+- Событие исходного формата без `messageId` или с `messageId` не в формате UUID уходит
+  в DLQ как `VALIDATION_FAILED` (`violations: ["messageId:isUuid"]`).
+- Идемпотентность исходного формата зависит от producer'а: при повторной отправке он должен
+  ставить тот же `messageId`.
+- Версию выше 2 (например, повторный расчёт после отмены) исходный формат выразить не может:
+  для этого нужен расширенный.
+- Формат виден в логе обработки (поле `contract`: `extended` или `original`).
 
 ## DEC-017: Rollback before settlement
 
@@ -620,7 +661,8 @@ Rationale:
 
 Consequences:
 Окно ожидания ограничено (~50 с по умолчанию). Если settlement задерживается дольше, отмена
-окажется в DLQ: после появления ставки достаточно повторно опубликовать сообщение из DLQ.
+окажется в DLQ: после появления ставки её возвращает команда
+`npm run dlq:redrive -- --error-code BET_NOT_FOUND` (DEC-041).
 Проверено E2E: rollback неизвестной ставки ждёт settlement и применяется; если ставка так
 и не появилась, сообщение в DLQ с `x-retry-attempt` = максимуму попыток и кодом `BET_NOT_FOUND`.
 
@@ -720,6 +762,8 @@ Consequences:
 Пока брокер недоступен, readiness возвращает 503, CLI-скрипты ждут соединения до 10 с.
 После восстановления подписки возвращаются без рестарта: проверено E2E-тестом
 с TCP-прокси и вручную на Docker Compose (readiness снова 200 через 7 с после старта RabbitMQ).
+Переподключение не покрывает отмену подписки самим брокером при живом соединении (очередь
+удалена) и молча потерянную публикацию без маршрута — это закрывают DEC-038 и DEC-039.
 
 ## DEC-021: Prisma 7 with raw SQL for critical statements
 
@@ -800,9 +844,12 @@ Decision:
 Consumer проверяет сообщение до начала транзакции:
 
 1. Тело — JSON-объект, иначе `MALFORMED_MESSAGE`.
-2. `eventType` совпадает с типом очереди, иначе `EVENT_TYPE_MISMATCH`.
+2. Формат события (DEC-016): в исходном формате задания `eventId`, `eventType`,
+   `eventVersion` и `occurredAt` берутся из свойств AMQP и очереди. В расширенном формате
+   `eventType` совпадает с типом очереди, иначе `EVENT_TYPE_MISMATCH`.
 3. DTO (class-validator, лишние поля отбрасываются), иначе `VALIDATION_FAILED`:
-   - `eventId`, `betId`, `playerId` — UUID любой версии RFC 9562;
+   - `eventId`, `betId`, `playerId` — UUID любой версии RFC 9562 в любом регистре; до
+     проверки они приводятся к нижнему (DEC-040);
    - `eventVersion` — целое от 1 до 2147483647 (тип `INTEGER`);
    - `occurredAt`, `settledAt` — ISO 8601 с временем и часовым поясом, календарно корректные
      (`2026-12-10T10:00:00.000Z`);
@@ -846,6 +893,7 @@ Decision:
 | `playerId` события не совпадает со ставкой                                                    | `PLAYER_MISMATCH`          |
 | Версия события не новее применённой (повторный settlement v1, rollback после rollback)        | `STALE_EVENT_VERSION`      |
 | Версия новее, но переход недопустим (settlement v2 для `SETTLED`, rollback для `ROLLED_BACK`) | `INVALID_STATE_TRANSITION` |
+| `eventId` уже зарегистрирован с другим типом или содержимым (DEC-040)                         | `EVENT_ID_CONFLICT`        |
 
 Отдельная parking queue не заводится: DLQ и код ошибки в логе и метриках достаточны для
 разбора.
@@ -924,8 +972,15 @@ Context:
 Decision:
 
 - Единый формат ошибки: `{statusCode, error, message, requestId}`. 400 — заголовок
-  `X-Player-Id` отсутствует или не UUID; 503 — PostgreSQL недоступен; 500 — прочие ошибки,
-  без внутренних деталей (детали — только в логе).
+  `X-Player-Id` отсутствует или не UUID; 503 — PostgreSQL недоступен или запрос не уложился
+  в таймаут базы (DEC-036); 500 — прочие ошибки, без внутренних деталей (детали — только
+  в логе).
+- Ошибки разбора тела запроса (body-parser: слишком большое тело, неподдерживаемые
+  кодировка или charset) — ошибки клиента: ответ с их статусом 4xx (413, 415, 400) и коротким
+  сообщением, без записи в лог как ошибки сервиса и без `app_unhandled_errors_total`.
+  Отличаются по полям пакета http-errors: статус 4xx и `expose: true`. Некорректный JSON
+  Nest сам превращает в 400. (Добавлено 10.12.2026: до этого такие ошибки отвечали 500,
+  писались в лог как «Unhandled HTTP error» и увеличивали `app_unhandled_errors_total`.)
 - `X-Request-Id`: принимается входящий, если он соответствует `^[\w.:-]{1,128}$`, иначе
   генерируется UUID. Значение возвращается в заголовке ответа и в теле ошибки и пишется
   в лог как `requestId` и `correlationId`.
@@ -955,6 +1010,9 @@ Decision:
 - `GET /health/live` — 200, внешние зависимости не проверяются.
 - `GET /health/ready` — 200 только если PostgreSQL отвечает на `SELECT 1` за 2 с, есть
   соединение с RabbitMQ, все consumers подписаны и остановка не началась; иначе 503.
+  Проверка базы идёт через пул API (DEC-036). Пауза consumers из-за недоступной базы —
+  не отказ RabbitMQ (`checks.database: down`, `checks.rabbitmq: up`); пауза из-за сбоя
+  публикации — отказ RabbitMQ (DEC-037).
   Ответ — только статусы `{status, checks: {database, rabbitmq, shutdown}}`, без адресов
   и текстов ошибок. Пути вне префикса `/api`, не версионируются и не пишутся в лог запросов.
   Docker healthcheck приложения использует `/health/ready`.
@@ -995,17 +1053,18 @@ Pino через nestjs-pino, JSON в stdout. Поля:
   `durationMs`;
 - обработка события: `eventId`, `eventType`, `betId`, `playerId`, `correlationId` (AMQP
   `correlationId`, иначе `messageId`, иначе `eventId`), `traceId` (из `traceparent`),
-  `retryAttempt`, `redelivered`, `durationMs`;
+  `retryAttempt`, `redelivered`, `durationMs`, `contract` (`extended` или `original`,
+  DEC-016);
 - ошибки: `errorCode`, `action` (`retry`/`dead_letter`), `reason`, `errorName`, `errorMessage`.
 
 Уровни:
 
-| Ситуация                                                                                    | Уровень |
-| ------------------------------------------------------------------------------------------- | ------- |
-| Обработанное событие, дубликат                                                              | `info`  |
-| Ожидание settlement (`BET_NOT_FOUND`), конфликт состояния, повтор транзакции, разрыв версий | `warn`  |
-| Ошибка инфраструктуры или постоянная ошибка сообщения (с `action: retry` или `dead_letter`) | `error` |
-| Процесс не может продолжать работу                                                          | `fatal` |
+| Ситуация                                                                                                                                                   | Уровень |
+| ---------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- |
+| Обработанное событие, дубликат                                                                                                                             | `info`  |
+| Ожидание settlement (`BET_NOT_FOUND`), конфликт состояния, повтор транзакции, разрыв версий, пауза consumers и отмена подписки брокером (DEC-037, DEC-039) | `warn`  |
+| Ошибка инфраструктуры или постоянная ошибка сообщения (с `action: retry` или `dead_letter`)                                                                | `error` |
+| Процесс не может продолжать работу                                                                                                                         | `fatal` |
 
 Идентификаторы события попадают в контекст лога сразу после разбора JSON, до валидации,
 и только если это корректные UUID: так и отклонённое событие находится по `eventId`.
@@ -1044,12 +1103,13 @@ Decision:
 пути `/metrics` нет. Свой Prometheus registry на экземпляр приложения (тесты поднимают
 несколько приложений в одном процессе). Метрики — §22.3 и дополнительно:
 `http_requests_in_flight`, `app_unhandled_errors_total{source}`, `app_shutdown_in_progress`,
-`app_ready`, `app_dependency_up{dependency}`, `database_pool_connections{state}`,
-`database_pool_max_connections`, `database_connection_errors_total`,
-`rabbitmq_errors_total{kind}` и стандартные метрики Node.js (CPU, память, heap, event loop
-lag). Labels только с ограниченным набором значений: тип события, код ошибки, исход,
-HTTP-статус. Серии с известными значениями labels создаются с нулём при старте: `rate()`
-и алерты видят их до первого события. Бизнес-счётчики очков увеличиваются только после COMMIT.
+`app_ready`, `app_dependency_up{dependency}`, `app_consumers_paused{reason}` (DEC-037),
+`database_pool_connections{pool,state}`, `database_pool_max_connections{pool}` (DEC-036),
+`database_connection_errors_total`, `rabbitmq_errors_total{kind}` и стандартные метрики
+Node.js (CPU, память, heap, event loop lag). Labels только с ограниченным набором значений:
+тип события, код ошибки, исход, HTTP-статус, причина паузы, имя пула. Серии с известными
+значениями labels создаются с нулём при старте: `rate()` и алерты видят их до первого
+события. Бизнес-счётчики очков увеличиваются только после COMMIT.
 
 Alternatives:
 
@@ -1077,17 +1137,31 @@ Decision:
   каждой очереди). PostgreSQL — postgres_exporter под отдельной ролью `postgres_exporter`
   с правами `pg_monitor`; ожидания блокировок считает дополнительный запрос
   (`--extend.query-path`), потому что встроенные коллекторы считают только взятые блокировки.
-- 18 правил в `docker/prometheus/alerts.yml`, покрытых `promtool test rules`. Решения
+- 20 правил в `docker/prometheus/alerts.yml`, покрытых `promtool test rules`. Решения
   в правилах:
   - `PostgresDown` и `RabbitMQDown` срабатывают и по экспортеру/брокеру, и по
     `app_dependency_up` — недоступность с точки зрения приложения видна, даже если экспортер
-    исправен;
+    исправен. `PostgresDown` по экспортеру — только `pg_up == 0`, то есть экспортер отвечает
+    и сообщает, что база недоступна. Отказ самого экспортера (`up{job="postgres"} == 0`) —
+    отдельный `PostgresExporterDown` уровня warning: мониторинг базы не работает, но сама
+    база может быть исправна (пересмотрено 10.12.2026: раньше это давало critical
+    `PostgresDown` при работающей базе);
+  - `DLQMessagesDetected` — о новых событиях в DLQ: `increase(bet_event_dlq_total[5m]) > 0`
+    с метками `event_type` и `error_code`, без `for`. Алерт гаснет, когда новых сообщений нет
+    5 минут, и снова срабатывает на следующие — даже если DLQ ещё не разобрана. Неразобранную
+    DLQ показывает `DLQNotEmpty` уровня info (сообщения лежат дольше часа). (Пересмотрено
+    10.12.2026: прежнее условие «в DLQ есть сообщения» горело, пока DLQ не очищена, и
+    новые события в уже непустой DLQ не давали нового уведомления.) Счётчики с кодом ошибки
+    инициализируются нулём, иначе `increase()` не увидел бы первое сообщение после старта;
+  - `ConsumerUnavailable` срабатывает и когда очереди нет вовсе (`absent()`); при
+    `PostgresDown` он подавляется: consumers на это время сами встают на паузу (DEC-037);
   - `BET_NOT_FOUND` исключён из `EventProcessingErrorsHigh`: это штатное ожидание
     settlement, а не ошибка; если ставка не появится, сработает `DLQMessagesDetected`;
   - `DiskSpaceLow` считается по `rabbitmq_disk_space_available_bytes` относительно
     `disk_free_limit` брокера (1 ГБ): в окружении нет node_exporter, а тома PostgreSQL
     и RabbitMQ лежат на одном Docker-хосте;
-  - `DatabasePoolExhausted` — есть ожидающие клиенты и пул заполнен до максимума дольше минуты.
+  - `DatabasePoolExhausted` — есть ожидающие клиенты и пул заполнен до максимума дольше минуты;
+    считается отдельно для пулов `events` и `api` (DEC-036).
 - Alertmanager: маршруты по severity — `critical` (`group_wait` 10 с, повтор раз в час),
   `warning` (30 с, повтор раз в 4 часа), `info` — только в интерфейсе, без уведомлений;
   группировка по `alertname`, `severity`, `service`; inhibit rules подавляют вторичные
@@ -1111,7 +1185,10 @@ Consequences:
 Пороги демонстрационные и требуют подбора под нагрузку. Проверено вручную на Docker Compose:
 остановка PostgreSQL и RabbitMQ даёт `PostgresDown`/`RabbitMQDown` → маршрут
 `critical-notifications` → уведомление в `alert-receiver`, после восстановления — resolved;
-сообщения в DLQ дают `DLQMessagesDetected` → `warning-notifications`.
+сообщения в DLQ дают `DLQMessagesDetected` → `warning-notifications`. После пересмотра
+10.12.2026 проверено вручную: остановка PostgreSQL на 2 минуты — `PostgresDown` активен,
+`ConsumerUnavailable` подавлен; остановка postgres_exporter — только `PostgresExporterDown`
+(warning); конфликт `eventId` — `DLQMessagesDetected` с `error_code="EVENT_ID_CONFLICT"`.
 
 ## DEC-031: Observability scope limits
 
@@ -1227,7 +1304,13 @@ Rationale:
 Consequences:
 Перед integration- и E2E-тестами нужно поднять тестовую инфраструктуру (README, «Running
 Tests»). Тесты проверены мутациями: при отключении блокировки строки, регистрации события,
-проверки баланса при `DEBIT` или атомарного upsert соответствующие тесты падают.
+проверки баланса при `DEBIT` или атомарного upsert соответствующие тесты падают. Так же
+проверены тесты исправлений 10.12.2026: без сравнения отпечатков (DEC-040), с routing key
+входящего сообщения у копии для повтора (DEC-038), с чтением рейтинга в пуле событий
+(DEC-036), с подтверждением в DLQ до publisher confirm копии (DEC-041) и без обработки
+ошибок разбора тела запроса (DEC-026) соответствующие тесты падают. Отказы брокера
+(удалённая очередь, публикация в обход `bet.events`) E2E-тесты создают через отдельное
+служебное соединение (`test/support/broker.ts`).
 
 ## DEC-034: Producer CLI and seed script
 
@@ -1242,7 +1325,8 @@ UUID, версией и текущим временем), публикует в 
 `messageId = eventId`, `traceparent`. Payload не валидирует: так можно отправить заведомо
 некорректное событие и проверить DLQ. CLI-скрипты используют тот же Producer:
 `publish:settled` (валюта, суммы, игрок, ставка, версия, `--count`, `--repeat` для
-повторной доставки, `--payload` для произвольного JSON), `publish:rollback`,
+повторной доставки, `--payload` для произвольного JSON, `--format original` для исходного
+формата задания, DEC-016), `publish:rollback` (тоже с `--format`),
 `seed` (`rabbitmq` — события полным путём через брокер; `database` — массовая вставка
 согласованных данных для проверки планов запросов). Опубликованные события печатаются
 в stdout как JSON, логи CLI идут в stderr и по умолчанию — только `warn` и выше, поэтому
@@ -1264,6 +1348,7 @@ Rationale:
 
 Consequences:
 Producer входит в приложение, но публичного API для публикации нет — только CLI и тесты.
+Возврат событий из DLQ — отдельная команда `dlq:redrive` (DEC-041).
 
 ## DEC-035: Continuous Integration
 
@@ -1294,3 +1379,357 @@ Rationale:
 
 Consequences:
 Workflow рассчитан на репозиторий, корнем которого является этот проект.
+
+## DEC-036: Separate connection pools and database timeouts
+
+Status: Accepted (10.12.2026)
+
+Context:
+Первая версия работала с одним пулом на 10 соединений без таймаутов на стороне PostgreSQL.
+Транзакция, ждущая чужую блокировку строки (например, её держит зависшая сессия или ручной
+запрос в `psql`), ждала бесконечно и занимала соединение. Когда обработка событий занимала
+весь пул, HTTP API ждал соединения вместе с ней и лидерборд отвечал 503 при работающей базе.
+Соединение, оборванное без закрытия (сеть, NAT), обнаруживалось только системным TCP
+keepalive — через два часа.
+
+Decision:
+
+- Два пула node-postgres под одним `PrismaService`: `events` — транзакции обработки событий
+  (`DATABASE_POOL_MAX`, по умолчанию 20), `api` — чтение рейтинга и проверка readiness
+  (`DATABASE_API_POOL_MAX`, по умолчанию 10). `TransactionRunner.readSnapshot` выполняется
+  в пуле `api`; проверка базы во время паузы consumers (DEC-037) — в пуле `events`.
+- `DATABASE_POOL_MAX` не меньше 2 × `RABBITMQ_PREFETCH`: каждое неподтверждённое сообщение
+  двух consumers обрабатывается в своей транзакции. Меньшее значение отклоняется при старте.
+- Каждое соединение открывается с параметрами сессии: `lock_timeout`
+  (`DATABASE_LOCK_TIMEOUT_MS`, 5 с), `statement_timeout` (`DATABASE_STATEMENT_TIMEOUT_MS`,
+  10 с), `idle_in_transaction_session_timeout` 30 с, `application_name` вида
+  `tournament-betting:events`; TCP keepalive через 10 с простоя. Значение 0 — параметр не
+  передаётся, действует настройка сервера.
+- Сработавший таймаут (SQLSTATE `55P03`, `57014`, `25P03`; Prisma `P1008` и истёкшая
+  транзакция `P2028`) — `DATABASE_TIMEOUT`: временная ошибка с ограниченным retry, а не
+  недоступность базы — база отвечает. HTTP API отвечает 503.
+- Метрики пулов и алерт `DatabasePoolExhausted` — с label `pool`.
+
+Alternatives:
+
+- Один пул большего размера: обработка событий всё равно может занять его целиком.
+- `SET LOCAL lock_timeout` в каждой транзакции: лишний запрос на транзакцию, и чтение
+  рейтинга тоже пришлось бы ограничивать отдельно.
+- Считать таймаут недоступностью базы и ставить consumers на паузу: база отвечает, а
+  блокировка, вероятнее всего, держится на одной строке — пауза остановила бы обработку всех
+  событий из-за одной ставки.
+
+Rationale:
+Таймаут ограничивает время, на которое одна транзакция занимает соединение, а раздельные
+пулы гарантируют, что лидерборд отвечает, пока обработка событий упирается в блокировки.
+`application_name` показывает в `pg_stat_activity`, какой пул держит соединение или
+блокировку.
+
+Consequences:
+
+- Событие, которое ждёт блокировку дольше 5 с, уходит на retry, после исчерпания попыток —
+  в DLQ, откуда его возвращает команда `dlq:redrive` (DEC-041).
+- Запрос рейтинга дольше 10 с прерывается с ответом 503: при росте данных порог
+  пересматривается вместе с планами запросов (DEC-025).
+- Процесс открывает до `DATABASE_POOL_MAX + DATABASE_API_POOL_MAX` соединений (30 по
+  умолчанию; `max_connections` PostgreSQL по умолчанию — 100).
+- Проверено integration-тестами: параметры сессии обоих пулов, `55P03` при удержанной
+  блокировке строки (ничего не применено, повтор после снятия блокировки проходит), `57014`
+  в обоих пулах, лидерборд отвечает при занятом пуле событий; E2E — таймаут блокировки
+  ведёт к retry без паузы consumers, событие обработано. Вручную на Docker Compose: оба пула
+  видны в `pg_stat_activity` под своими именами.
+
+## DEC-037: Consumer pause while a dependency is unavailable
+
+Status: Accepted (10.12.2026)
+
+Context:
+Первая версия считала недоступность PostgreSQL временной ошибкой события: повтор через
+retry-очередь, после `RABBITMQ_MAX_RETRIES` попыток — DLQ. Отказ базы дольше ~50 с
+отправлял в DLQ все события, пришедшие за это время, а средства вернуть их не было. Если не
+удавалось опубликовать копию для повтора, оригинал возвращался в очередь с задержкой 1 с без
+ограничения числа возвратов: при долгом сбое публикации — бесконечный цикл без метрики
+и алерта.
+
+Decision:
+
+- `DATABASE_UNAVAILABLE` (соединение не получено или оборвано) — не ошибка события. Consumer
+  ставит на паузу все consumers процесса с причиной `database` (basic.cancel: брокер
+  перестаёт присылать сообщения) и возвращает сообщение в очередь (`nack` с requeue через
+  1 с) без изменения `x-retry-attempt`. Уже полученные процессом сообщения (в пределах
+  prefetch) проходят тот же путь.
+- `ConsumptionGuard` проверяет базу запросом `SELECT 1` через пул `events` с задержкой 1, 2,
+  4, затем каждые 5 с (таймаут проверки 3 с) и снимает паузу, когда проверка проходит. Если
+  пауза с той же причиной началась меньше чем через минуту после снятия предыдущей, задержка
+  начинается с большего значения: проверка проходит, а обработка снова падает — без этого
+  consumers включались бы и выключались с минимальным интервалом.
+- Копию для повтора опубликовать не удалось (нет подтверждения, канал закрыт, сообщение
+  не маршрутизировано — DEC-038) — пауза с причиной `publisher`, оригинал возвращается
+  в очередь. Пауза снимается, когда канал публикации подключён, брокер не блокирует
+  соединение и топология объявлена заново (удалённая очередь или привязка восстановлены);
+  задержка проверки — 1–30 с.
+- Consumers снова подписываются, когда сняты все причины паузы. Метрика
+  `app_consumers_paused{reason}`; в логе — `Consumers paused`, раз в минуту
+  `Consumers are still paused`, затем `Database is available again` или
+  `RabbitMQ publishing is available again` и `Consumers resumed`.
+- Readiness: пауза из-за базы — `checks.database: down` при `checks.rabbitmq: up`, из-за
+  публикации — `checks.rabbitmq: down`. Алерт `ConsumerUnavailable` подавляется при
+  `PostgresDown`: consumers сняты намеренно.
+
+Alternatives:
+
+- Больше попыток или длиннее задержка retry: отказ дольше окна всё равно уходит в DLQ,
+  а каждое событие проходит лишние круги через retry-очередь.
+- Не подтверждать сообщение, пока база недоступна: consumer продолжает получать сообщения
+  до prefetch, состояние не видно в метриках и readiness, обрыв канала всё равно возвращает
+  их в очередь.
+- Уменьшить prefetch до 0: в RabbitMQ `basic.qos` с prefetch 0 означает «без ограничения»,
+  а не «не присылать».
+- Завершить процесс и положиться на перезапуск: перезапуск не чинит базу и превращается
+  в цикл рестартов, вместе с процессом пропадает HTTP API.
+- Отдельная parking-очередь для событий, не обработанных из-за базы: ещё одна очередь
+  и процедура возврата, а события всё равно ждут базу.
+
+Rationale:
+Недоступность зависимости — состояние процесса, а не свойство события: правильная реакция —
+перестать брать работу, а не расходовать попытки. basic.cancel — штатный способ остановить
+доставку; сообщения остаются в durable-очереди. `SELECT 1` дёшев и проверяет именно тот пул,
+соединения которого нужны consumers.
+
+Consequences:
+
+- Отказ PostgreSQL любой длительности не отправляет события в DLQ и не расходует попытки.
+  Проверено E2E-тестом (сообщение остаётся в очереди, consumers сняты, DLQ и retry не
+  меняются, после восстановления событие обработано) и вручную на Docker Compose: база
+  остановлена на ~2,5 минуты, три опубликованных события ждали в очереди и обработаны через
+  несколько секунд после её запуска, DLQ не изменилась, `ConsumerUnavailable` подавлен.
+- Событие, которое само рвёт соединение с базой (например, его запрос роняет серверный
+  процесс PostgreSQL), после каждой паузы возвращается в очередь, а не в DLQ: пауза попытки
+  не считает (Known Limitations README).
+- Во время паузы события копятся в очередях: это видно на панелях очередей и в
+  `QueueBacklogHigh`.
+- Пауза действует внутри процесса: при нескольких экземплярах каждый снимает свои consumers
+  сам.
+
+## DEC-038: Mandatory publishing and the canonical retry routing key
+
+Status: Accepted (10.12.2026)
+
+Context:
+Publisher confirm означает, что брокер принял сообщение, а не что оно попало хотя бы в одну
+очередь: публикация без подходящей привязки (удалённая очередь, опечатка в routing key)
+подтверждается и теряется. Первая версия публиковала без флага `mandatory`. Кроме того,
+копия для повтора публиковалась с routing key входящего сообщения: событие, опубликованное
+прямо в очередь через default exchange (routing key — имя очереди), не находило привязки
+в `bet.events.retry`. Копия терялась, а оригинал подтверждался — событие пропадало без следа.
+
+Decision:
+
+- Каждая публикация (события Producer'а, копии для повтора, возврат из DLQ) идёт с флагом
+  `mandatory` и новым заголовком `x-publish-id`. Если ни одна очередь не приняла сообщение,
+  брокер возвращает его (basic.return) раньше подтверждения той же публикации; сервис
+  находит возврат по `x-publish-id` и завершает публикацию ошибкой `UnroutableMessageError`
+  (метрика `rabbitmq_errors_total{kind="publish_unroutable"}`).
+- Копия для повтора публикуется с каноническим routing key типа события (`bet.settled` или
+  `bet.rollback`), а не с ключом входящего сообщения: после TTL она возвращается в очередь
+  своего типа, каким бы путём ни пришёл оригинал.
+- `x-publish-id` и заголовки dead-lettering брокера (`x-death`, `x-first-death-*`,
+  `x-last-death-*`) в повторную публикацию не копируются.
+- Неудачная публикация копии ставит consumers на паузу, оригинал возвращается в очередь
+  (DEC-037).
+
+Alternatives:
+
+- Alternate exchange для немаршрутизируемых сообщений: сообщение не теряется, но
+  публикующий не узнаёт об ошибке, а у alternate exchange появляется своя очередь, которую
+  нужно разбирать.
+- Оставить routing key входящего сообщения и запретить публикацию в обход `bet.events`:
+  контракт задания такой публикации не запрещает, а нарушение по-прежнему вело бы к тихой
+  потере.
+- Находить возврат по `messageId`: у копии и оригинала он одинаковый, как и у повторных
+  публикаций одного события; идентификатор публикации однозначен.
+
+Rationale:
+Гарантия at-least-once требует, чтобы подтверждённая публикация означала «сообщение
+в очереди». RabbitMQ отправляет basic.return раньше basic.ack той же публикации, поэтому к
+моменту подтверждения возврат уже известен.
+
+Consequences:
+
+- Немаршрутизируемая публикация — ошибка у публикующего: CLI печатает `Error: …`, consumer
+  встаёт на паузу. Проверено E2E: публикация с неизвестным routing key завершается
+  `UnroutableMessageError` и метрикой; событие, опубликованное через default exchange прямо
+  в `bet.rollback.queue`, проходит повтор и применяется (с прежним ключом копии этот тест
+  падает); удалённая retry-очередь даёт паузу `publisher`, восстановление топологии
+  и обработку события. Вручную на Docker Compose: rollback с UUID в верхнем регистре,
+  опубликованный через default exchange, дождался settlement через retry и применён.
+- `mandatory` не защищает сообщения, уже лежащие в очереди, которую потом удалили: это
+  область durable-очередей и мониторинга.
+
+## DEC-039: Resubscribe after the broker cancels a consumer
+
+Status: Accepted (10.12.2026)
+
+Context:
+RabbitMQ сам отменяет подписку (basic.cancel от брокера), если очередь удалена или стала
+недоступна. Соединение и канал при этом живы, поэтому amqp-connection-manager подписку не
+восстанавливает. Первая версия такую отмену не обрабатывала: процесс считал себя
+подписанным, readiness оставалась 200, а сообщения этой очереди не обрабатывались до
+перезапуска.
+
+Decision:
+
+- amqplib сообщает об отмене брокером вызовом обработчика сообщений с `null`. Consumer
+  помечается неподписанным (readiness 503; если подписка не восстановится за 2 минуты,
+  сработает `ConsumerUnavailable`), растёт `rabbitmq_errors_total{kind="consumer_cancelled"}`,
+  в логе — `Consumer cancelled by the broker, resubscribing`.
+- Через 1 с, с удвоением до 30 с, сервис объявляет топологию заново на канале consumer'а
+  (удалённая очередь создаётся с прежними аргументами) и подписывается снова. Отмена старой
+  подписки, уже заменённой новой, распознаётся по consumer tag и игнорируется. Во время паузы
+  (DEC-037) и остановки повторная подписка не выполняется.
+
+Alternatives:
+
+- Закрыть канал и положиться на переоткрытие каналов amqp-connection-manager: восстановление
+  идёт через обработку ошибки канала, без задержки — при устойчивой причине канал
+  переоткрывался бы непрерывно.
+- Завершить процесс: удалённую очередь восстановил бы только новый старт, а HTTP API простаивал
+  бы вместе с ним.
+
+Rationale:
+Подписка — такое же состояние, как соединение, и должна восстанавливаться сама; объявление
+топологии идемпотентно и возвращает удалённую очередь.
+
+Consequences:
+
+- Сообщения, лежавшие в удалённой очереди, удалены вместе с ней: это не восстанавливается.
+  Публикации до восстановления очереди завершаются ошибкой (DEC-038), а не теряются.
+- Проверено E2E-тестом (удалена `bet.settled.queue` — подписка восстановлена, событие
+  обработано) и вручную на Docker Compose (удалена `bet.rollback.queue` — очередь создана
+  заново с теми же аргументами, consumer подписан, rollback обработан).
+
+## DEC-040: Event identity: content fingerprint and UUID case
+
+Status: Accepted (10.12.2026)
+
+Context:
+Inbox (DEC-001) различал события только по `eventId`. Если источник по ошибке повторно
+использовал `eventId` для другого события (другая ставка, другая сумма, rollback вместо
+settlement), первая версия считала его дубликатом: подтверждала без эффекта и писала `info` —
+событие терялось молча. Кроме того, UUID в верхнем регистре проходил валидацию, PostgreSQL
+возвращает `uuid` в нижнем регистре, а переходы состояния сравнивают `playerId` ставки
+и события как строки: rollback своей же ставки с `playerId` в верхнем регистре получал
+`PLAYER_MISMATCH`.
+
+Decision:
+
+- `processed_events.payload_hash CHAR(64)` (миграция
+  `20261210120000_processed_events_payload_hash`, `CHECK` на 64 hex-символа) — SHA-256
+  бизнес-полей события в каноническом виде: для settlement — тип, версия, `betId`,
+  `playerId`, валюта, `stake`, `winAmount`, `settledAt`; для rollback — тип, версия,
+  `betId`, `playerId`. Суммы — десятичная строка без незначащих нулей, время — UTC
+  с дробной частью без хвостовых нулей. `occurredAt` не входит: это время публикации,
+  при повторной отправке того же события оно может измениться.
+- Отпечаток вставляется вместе с `eventId`. Если строка не вставлена, транзакция читает
+  зарегистрированную: другой тип или другой отпечаток — `EVENT_ID_CONFLICT` (бизнес-конфликт:
+  ничего не применяется, DLQ, `warn`), тот же — дубликат, как раньше. У строк, записанных до
+  появления колонки, отпечатка нет (`NULL`): их повтор считается дубликатом.
+- UUID (`eventId`, `betId`, `playerId`, `messageId` исходного формата, заголовок
+  `X-Player-Id`) принимаются в любом регистре и приводятся к нижнему до проверки
+  и обработки.
+
+Alternatives:
+
+- Хранить payload целиком и сравнивать: больше места, а сравнение зависит от записи значений
+  (`50.00` и `50`).
+- Сравнивать только тип события: не находит повторное использование `eventId` для другой
+  ставки или другой суммы.
+- Отклонять UUID в верхнем регистре: RFC 9562 требует принимать шестнадцатеричные цифры
+  в любом регистре.
+- Сравнивать идентификаторы без учёта регистра в переходах: нормализация на границе убирает
+  различие сразу во всём коде, в SQL и в логах.
+
+Rationale:
+Повторно использованный идентификатор — ошибка источника, которую нужно показать, а не
+скрыть. Отпечаток хранится в той же строке inbox и читается только при конфликте вставки:
+обычная обработка не получает лишнего запроса. Транзакции событий — READ COMMITTED: вставка
+того же `eventId` ждёт COMMIT первой транзакции, и следующий за ней `SELECT` видит
+зафиксированную строку.
+
+Consequences:
+
+- Повтор того же события, записанного иначе (`50.00` вместо `50`, другой часовой пояс,
+  другой `occurredAt`), — дубликат; изменение любого бизнес-поля — `EVENT_ID_CONFLICT`
+  в DLQ.
+- Отпечаток не защищает события, обработанные до миграции (Known Limitations README).
+- Проверено integration-тестами: конфликт по содержимому, rollback с `eventId` settlement,
+  rollback другой ставки с тем же `eventId`, то же событие в другой записи — дубликат,
+  `NULL` — дубликат, параллельный повтор ждёт незафиксированный оригинал (без сравнения
+  отпечатков три теста падают); E2E — конфликт уходит в DLQ, rollback в верхнем регистре
+  и его копия в нижнем регистре — дубликат, `X-Player-Id` в верхнем регистре. Вручную на
+  Docker Compose: повтор `eventId` с другой суммой — `EVENT_ID_CONFLICT` в DLQ
+  и `DLQMessagesDetected` с `error_code="EVENT_ID_CONFLICT"`.
+
+## DEC-041: Returning events from the DLQ
+
+Status: Accepted (10.12.2026)
+
+Context:
+DLQ — конечная точка для событий, которые сервис не смог обработать (DEC-007, DEC-024).
+Часть причин устраняется без изменения самого события: settlement пришёл позже окна
+ожидания rollback (DEC-017), добавлен курс валюты, исправлена ошибка программы. Первая
+версия не давала способа вернуть такие события, кроме ручной переопубликации каждого
+сообщения через management UI.
+
+Decision:
+
+- Команда `npm run dlq:redrive` (в контейнере — `node dist/scripts/redrive-dlq.js`) читает
+  `bet.events.dlq` (`basic.get` с ручным подтверждением) в отдельном канале и определяет
+  исходную очередь сообщения по `x-death` — самая свежая запись с причиной `rejected`,
+  затем `x-last-death-queue` и `x-first-death-queue`. Событие публикуется в `bet.events`
+  с routing key этой очереди (mandatory, publisher confirm), и только после подтверждения
+  брокером сообщение подтверждается в DLQ, то есть удаляется из неё.
+- В копии сбрасываются `x-retry-attempt` и `x-last-error-code` — событие снова получает все
+  попытки, — а `x-redrive-count` увеличивается. Свойства AMQP (`messageId`, `timestamp`,
+  `correlationId` и другие) переносятся: событие исходного формата сохраняет свой `eventId`.
+- Фильтры `--queue settled|rollback` и `--error-code CODE` (по `x-last-error-code`),
+  ограничения `--limit` (100) и `--scan` (10 000), режим `--dry-run`. Сообщения, не
+  подошедшие под фильтры, с неизвестной исходной очередью или не возвращённые в dry-run,
+  остаются в DLQ: до конца команды они не подтверждаются, поэтому `basic.get` не выдаёт их
+  повторно, а в конце возвращаются на место (`nack` с requeue). Отчёт — JSON в stdout,
+  по строке на сообщение, без payload.
+- Канал — отдельный канал amqplib, а не `ChannelWrapper` amqp-connection-manager: delivery
+  tag действителен только в канале, где сообщение получено, а обёртка после переподключения
+  подменила бы канал. Если канал закрылся, брокер сам возвращает неподтверждённые сообщения
+  в DLQ.
+
+Alternatives:
+
+- Shovel или «Move messages» в management UI: переносят все сообщения в одну очередь,
+  хотя DLQ общая для обоих типов событий, не фильтруют по коду ошибки и не сбрасывают
+  счётчик повторов — событие с исчерпанными попытками сразу вернулось бы в DLQ.
+- Автоматический возврат по расписанию: событие с постоянной ошибкой ходило бы по кругу;
+  возвращать имеет смысл после устранения причины, о которой знает оператор.
+- Возврат через retry exchange: событие ждало бы TTL без необходимости.
+
+Rationale:
+Возврат безопасен благодаря идемпотентности: уже применённое событие станет дубликатом
+(DEC-001), а другое событие под тем же `eventId` — конфликтом (DEC-040). Подтверждение в DLQ
+только после publisher confirm копии исключает потерю: при сбое между ними событие окажется
+и в очереди, и в DLQ, и повторный возврат даст дубликат.
+
+Consequences:
+
+- Событие, отклонённое с первой попытки (постоянная ошибка или конфликт), не имеет
+  `x-last-error-code` и под фильтр `--error-code` не попадает (Known Limitations README);
+  его можно вернуть фильтром по очереди.
+- Пока команда работает, просмотренные сообщения остаются неподтверждёнными; `--scan`
+  ограничивает их число.
+- Проверено unit-тестами (подтверждение после publisher confirm, сброс заголовков,
+  определение исходной очереди, фильтры и ограничения, dry-run, сбой публикации и закрытый
+  канал; мутации порядка подтверждения, сброса заголовков, возврата оставленных сообщений
+  и разбора `x-death` ловятся),
+  E2E (событие с неизвестной валютой: DLQ → курс добавлен → dry-run ничего не меняет →
+  возврат → очки начислены; фильтр по коду ошибки на настоящих заголовках `x-death`)
+  и вручную на Docker Compose: три события, ушедшие в DLQ при отказе базы до исправления
+  DEC-037, возвращены командой и обработаны.

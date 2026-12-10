@@ -14,7 +14,14 @@ export interface AppConfig {
   shutdownTimeoutMs: number;
   database: {
     url: string;
+    /** Пул обработки событий. */
     poolMax: number;
+    /** Пул HTTP API и health checks. */
+    apiPoolMax: number;
+    /** lock_timeout PostgreSQL, мс; 0 — без ограничения. */
+    lockTimeoutMs: number;
+    /** statement_timeout PostgreSQL, мс; 0 — без ограничения. */
+    statementTimeoutMs: number;
     transactionMaxRetries: number;
   };
   rabbitmq: {
@@ -48,6 +55,9 @@ export function loadAppConfig(env: NodeJS.ProcessEnv): AppConfig {
     database: {
       url: validated.DATABASE_URL,
       poolMax: validated.DATABASE_POOL_MAX,
+      apiPoolMax: validated.DATABASE_API_POOL_MAX,
+      lockTimeoutMs: validated.DATABASE_LOCK_TIMEOUT_MS,
+      statementTimeoutMs: validated.DATABASE_STATEMENT_TIMEOUT_MS,
       transactionMaxRetries: validated.DATABASE_TRANSACTION_MAX_RETRIES,
     },
     rabbitmq: {

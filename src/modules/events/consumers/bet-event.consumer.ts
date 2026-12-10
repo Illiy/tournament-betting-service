@@ -24,8 +24,13 @@ import type {
   MessageControls,
   RabbitMQService,
 } from '../../../infrastructure/rabbitmq/rabbitmq.service';
-import type { BetEvent } from '../interfaces/bet-event.interface';
-import type { BetEventHandler } from '../interfaces/event-handler.interface';
+import type { ConsumptionGuard } from '../consumption-guard.service';
+import {
+  type BetEvent,
+  ENVELOPE_FIELDS,
+  LIFECYCLE_EVENT_VERSION,
+} from '../interfaces/bet-event.interface';
+import type { BetEventHandler, HandlerResult } from '../interfaces/event-handler.interface';
 
 interface FailureClassification {
   errorCode: ErrorCode;
@@ -33,18 +38,39 @@ interface FailureClassification {
 }
 
 /**
+ * Формат события (DEC-016): расширенный (§5.1–5.2) или исходный из задания — без eventId,
+ * eventType, eventVersion и occurredAt.
+ */
+export type EventContract = 'extended' | 'original';
+
+/** Метаданные, которые consumer дописывает событию исходного формата. */
+interface OriginalEnvelope {
+  eventId: string;
+  eventType: BetEvent['eventType'];
+  eventVersion: number;
+  occurredAt: string;
+}
+
+/** Самый поздний AMQP timestamp, который даёт корректную строку ISO 8601: 9999-12-31T23:59:59Z. */
+const MAX_AMQP_TIMESTAMP_SECONDS = 253_402_300_799;
+
+/**
  * Общий конвейер consumer'а (§8.3, §21.10):
  *
  * 1. получить сообщение и разобрать JSON;
- * 2. проверить структуру и семантику события;
+ * 2. определить формат события и проверить структуру и семантику;
  * 3. передать событие бизнес-обработчику (транзакция PostgreSQL);
  * 4. после успешного COMMIT — ACK; дубликат — ACK без бизнес-эффекта;
- * 5. временная ошибка — ограниченный retry; постоянная или конфликт — reject в DLQ.
+ * 5. временная ошибка — ограниченный retry; постоянная или конфликт — reject в DLQ;
+ * 6. PostgreSQL или публикация недоступны — пауза consumers, сообщение возвращается
+ *    в очередь без расхода попытки (DEC-037).
  *
  * Бизнес-правил здесь нет: они в обработчиках и BetsService.
  */
 export abstract class BetEventConsumer<TEvent extends BetEvent> implements OnApplicationBootstrap {
   protected abstract readonly queue: string;
+  /** Routing key очереди типа события: по нему публикуется копия для retry (DEC-038). */
+  protected abstract readonly routingKey: string;
   protected abstract readonly eventType: TEvent['eventType'];
   protected abstract readonly dto: ClassConstructor<TEvent>;
   protected abstract readonly successMessage: string;
@@ -55,6 +81,7 @@ export abstract class BetEventConsumer<TEvent extends BetEvent> implements OnApp
     private readonly config: ConfigType<typeof appConfig>,
     protected readonly logger: PinoLogger,
     private readonly handler: BetEventHandler<TEvent>,
+    private readonly guard: ConsumptionGuard,
   ) {}
 
   async onApplicationBootstrap(): Promise<void> {
@@ -76,21 +103,17 @@ export abstract class BetEventConsumer<TEvent extends BetEvent> implements OnApp
       async () => {
         let outcome: ProcessingOutcome = 'dead_lettered';
         try {
-          const payload = decode(message);
-          // Идентификаторы попадают в контекст лога до проверки события: так в логе
-          // видно, какое именно событие отклонено (§22.2). Только корректные UUID —
-          // остальные значения payload в лог не пишутся.
-          const ids = identifiersOf(payload);
-          this.logger.assign({
-            ...ids,
-            ...(amqpCorrelationId || !ids.eventId ? {} : { correlationId: ids.eventId }),
-          });
+          let result: HandlerResult;
+          try {
+            const event = this.validate(decode(message), message, amqpCorrelationId);
+            result = await this.handler.handle(event);
+          } catch (error) {
+            outcome = await this.onFailure(message, controls, error, retryAttempt, startedAt);
+            return;
+          }
 
-          const event = this.validate(payload);
-          const result = await this.handler.handle(event);
           controls.ack();
           outcome = result.outcome;
-
           if (result.outcome === 'duplicate') {
             this.metrics.betEventsDuplicate.inc({ event_type: this.eventType });
             this.logger.info('Duplicate event ignored');
@@ -99,7 +122,8 @@ export abstract class BetEventConsumer<TEvent extends BetEvent> implements OnApp
             this.logger.info({ durationMs: elapsedMs(startedAt) }, this.successMessage);
           }
         } catch (error) {
-          outcome = await this.onFailure(message, controls, error, retryAttempt, startedAt);
+          // Сбой самой обработки ошибки: сообщение не должно остаться без решения.
+          outcome = this.deadLetterUnexpected(controls, error, startedAt);
         } finally {
           this.metrics.betEventProcessingDuration.observe(
             { event_type: this.eventType, outcome },
@@ -131,23 +155,38 @@ export abstract class BetEventConsumer<TEvent extends BetEvent> implements OnApp
     const durationMs = elapsedMs(startedAt);
     this.metrics.betEventsFailed.inc({ event_type: this.eventType, error_code: errorCode });
 
+    if (errorCode === ErrorCode.DATABASE_UNAVAILABLE) {
+      // Недоступность PostgreSQL — не свойство события: попытка не расходуется, событие ждёт
+      // в очереди, пока consumers на паузе (DEC-037).
+      await this.guard.pauseUntilDatabaseAvailable();
+      controls.requeue();
+      this.logger.warn(
+        { errorCode, action: 'requeue', durationMs, ...describeError(error) },
+        'Database unavailable, event returned to the queue',
+      );
+      return 'requeued';
+    }
+
     const maxRetries = this.config.rabbitmq.maxRetries;
     if (category === 'retryable' && retryAttempt < maxRetries) {
       const nextAttempt = retryAttempt + 1;
       const retryDelayMs = this.config.rabbitmq.retryDelayMs;
       try {
         await this.rabbitmq.publishRetry(message, {
+          routingKey: this.routingKey,
           attempt: nextAttempt,
           delayMs: retryDelayMs,
           errorCode,
         });
       } catch (publishError) {
-        // Без подтверждённой копии в retry-очереди ACK отправлять нельзя.
-        this.logger.error(
-          { errorCode, durationMs, ...describeError(publishError) },
-          'Failed to schedule retry, returning message to the queue',
-        );
+        // Без подтверждённой копии в retry-очереди ACK отправлять нельзя. Сообщение
+        // возвращается в очередь, consumers ждут, пока публикация снова заработает.
+        await this.guard.pauseUntilPublisherRecovers();
         controls.requeue();
+        this.logger.error(
+          { errorCode, action: 'requeue', durationMs, ...describeError(publishError) },
+          'Failed to schedule retry, event returned to the queue',
+        );
         return 'requeued';
       }
       controls.ack();
@@ -188,10 +227,52 @@ export abstract class BetEventConsumer<TEvent extends BetEvent> implements OnApp
     return 'dead_lettered';
   }
 
-  /** Тип события, структура и семантика (§5.3). */
-  private validate(payload: Record<string, unknown>): TEvent {
+  /** Обработка ошибки сама завершилась ошибкой: сообщение уходит в DLQ и учитывается в метриках. */
+  private deadLetterUnexpected(
+    controls: MessageControls,
+    error: unknown,
+    startedAt: bigint,
+  ): ProcessingOutcome {
+    controls.reject();
+    this.metrics.betEventDeadLettered.inc({
+      event_type: this.eventType,
+      error_code: ErrorCode.UNEXPECTED_ERROR,
+    });
+    this.logger.error(
+      {
+        errorCode: ErrorCode.UNEXPECTED_ERROR,
+        action: 'dead_letter',
+        reason: 'failure_handling_failed',
+        durationMs: elapsedMs(startedAt),
+        ...describeError(error),
+      },
+      'Failed to handle a bet event failure, event sent to DLQ',
+    );
+    return 'dead_lettered';
+  }
+
+  /** Формат, тип события, структура и семантика (§5.1–5.3, DEC-016). */
+  private validate(
+    payload: Record<string, unknown>,
+    message: ConsumeMessage,
+    amqpCorrelationId: string | undefined,
+  ): TEvent {
+    // Идентификаторы попадают в контекст лога до проверки события: так в логе видно,
+    // какое именно событие отклонено (§22.2). Только корректные UUID — остальные
+    // значения payload в лог не пишутся.
+    const ids = identifiersOf(payload);
+    const contract = contractOf(payload);
+    this.logger.assign({ ...ids, contract });
+
+    const envelope = contract === 'original' ? this.originalEnvelope(message) : undefined;
+    const eventId = envelope?.eventId ?? ids.eventId;
+    this.logger.assign({
+      ...(envelope ? { eventId: envelope.eventId } : {}),
+      ...(amqpCorrelationId || !eventId ? {} : { correlationId: eventId }),
+    });
+
     const eventType = payload.eventType;
-    if (eventType !== this.eventType) {
+    if (contract === 'extended' && eventType !== undefined && eventType !== this.eventType) {
       throw new InvalidEventError(
         ErrorCode.EVENT_TYPE_MISMATCH,
         `Queue ${this.queue} accepts only ${this.eventType}`,
@@ -202,7 +283,7 @@ export abstract class BetEventConsumer<TEvent extends BetEvent> implements OnApp
       );
     }
 
-    const event = plainToInstance(this.dto, payload);
+    const event = plainToInstance(this.dto, { ...payload, ...envelope });
     const errors = validateSync(event, { whitelist: true, forbidUnknownValues: true });
     if (errors.length > 0) {
       throw new InvalidEventError(ErrorCode.VALIDATION_FAILED, 'Event failed validation', {
@@ -213,6 +294,34 @@ export abstract class BetEventConsumer<TEvent extends BetEvent> implements OnApp
     this.validateSemantics(event);
     return event;
   }
+
+  /**
+   * Метаданные события в исходном формате задания (§5.1, DEC-016). eventId — AMQP messageId:
+   * betId не может быть идентификатором события, у одной ставки их несколько. Тип — по очереди,
+   * версия — место события в жизненном цикле ставки, occurredAt — AMQP timestamp или время
+   * получения.
+   */
+  private originalEnvelope(message: ConsumeMessage): OriginalEnvelope {
+    const messageId: unknown = (message.properties as { messageId?: unknown }).messageId;
+    if (!isAnyUuid(messageId)) {
+      throw new InvalidEventError(
+        ErrorCode.VALIDATION_FAILED,
+        'Event without eventId must have a UUID messageId in the AMQP properties',
+        { violations: ['messageId:isUuid'] },
+      );
+    }
+    return {
+      eventId: messageId.toLowerCase(),
+      eventType: this.eventType,
+      eventVersion: LIFECYCLE_EVENT_VERSION[this.eventType],
+      occurredAt: occurredAtOf(message),
+    };
+  }
+}
+
+/** Расширенный формат — если в payload есть хотя бы одно поле расширения; иначе исходный. */
+export function contractOf(payload: Record<string, unknown>): EventContract {
+  return ENVELOPE_FIELDS.some((field) => payload[field] !== undefined) ? 'extended' : 'original';
 }
 
 /** Тело сообщения — JSON-объект; иначе сообщение некорректно (§8.4). */
@@ -231,16 +340,30 @@ function decode(message: ConsumeMessage): Record<string, unknown> {
 
 type EventIdentifiers = Partial<Record<'eventId' | 'betId' | 'playerId', string>>;
 
-/** eventId, betId и playerId из payload — только если это корректные UUID. */
+/** eventId, betId и playerId из payload — только корректные UUID, в нижнем регистре. */
 function identifiersOf(payload: Record<string, unknown>): EventIdentifiers {
   const ids: EventIdentifiers = {};
   for (const field of ['eventId', 'betId', 'playerId'] as const) {
     const value = payload[field];
     if (isAnyUuid(value)) {
-      ids[field] = value;
+      ids[field] = value.toLowerCase();
     }
   }
   return ids;
+}
+
+/** Время события исходного формата: AMQP timestamp (секунды Unix), иначе время получения. */
+function occurredAtOf(message: ConsumeMessage): string {
+  const timestamp: unknown = (message.properties as { timestamp?: unknown }).timestamp;
+  if (
+    typeof timestamp === 'number' &&
+    Number.isSafeInteger(timestamp) &&
+    timestamp > 0 &&
+    timestamp <= MAX_AMQP_TIMESTAMP_SECONDS
+  ) {
+    return new Date(timestamp * 1000).toISOString();
+  }
+  return new Date().toISOString();
 }
 
 /** Классификация ошибки для политики ACK/retry/DLQ (§8.4). */
@@ -253,7 +376,11 @@ export function classifyFailure(error: unknown): FailureClassification {
       // TransactionRunner уже повторил транзакцию ограниченное число раз.
       return { errorCode: ErrorCode.DATABASE_TRANSACTION_FAILED, category: 'retryable' };
     case 'unavailable':
+      // Попытка не расходуется: consumers встают на паузу до восстановления (DEC-037).
       return { errorCode: ErrorCode.DATABASE_UNAVAILABLE, category: 'retryable' };
+    case 'timeout':
+      // lock_timeout или statement_timeout: ограниченный retry (DEC-036).
+      return { errorCode: ErrorCode.DATABASE_TIMEOUT, category: 'retryable' };
     case 'constraint':
       return { errorCode: ErrorCode.DATABASE_CONSTRAINT_VIOLATION, category: 'permanent' };
     default:

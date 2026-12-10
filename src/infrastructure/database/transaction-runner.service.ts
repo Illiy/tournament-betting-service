@@ -78,6 +78,8 @@ export class TransactionRunner {
    * Несколько запросов чтения в одной read-only транзакции REPEATABLE READ:
    * все они видят один снимок данных (§10.5, §21.7). Читающая транзакция
    * не получает serialization failure, поэтому повтор не нужен.
+   *
+   * Выполняется в пуле `api`: транзакции обработки событий не занимают его соединения (DEC-036).
    */
   async readSnapshot<T>(
     operation: string,
@@ -85,7 +87,7 @@ export class TransactionRunner {
   ): Promise<T> {
     const stopTimer = this.metrics.databaseTransactionDuration.startTimer({ operation });
     try {
-      const result = await this.prisma.$transaction(
+      const result = await this.prisma.api.$transaction(
         async (tx) => {
           await tx.$executeRawUnsafe('SET TRANSACTION READ ONLY');
           return work(tx);
@@ -118,6 +120,8 @@ function errorCodeOf(error: unknown, kind: ReturnType<typeof classifyDatabaseErr
       return ErrorCode.DATABASE_TRANSACTION_FAILED;
     case 'unavailable':
       return ErrorCode.DATABASE_UNAVAILABLE;
+    case 'timeout':
+      return ErrorCode.DATABASE_TIMEOUT;
     case 'constraint':
       return ErrorCode.DATABASE_CONSTRAINT_VIOLATION;
     default:

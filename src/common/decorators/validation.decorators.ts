@@ -1,3 +1,4 @@
+import { Transform } from 'class-transformer';
 import { isISO8601, isUUID, ValidateBy, type ValidationOptions } from 'class-validator';
 
 import { MONEY_AMOUNT_PATTERN } from '../utils/decimal.util';
@@ -67,6 +68,17 @@ export function IsPositiveMoneyAmount(options?: ValidationOptions): PropertyDeco
       },
     },
     options,
+  );
+}
+
+/**
+ * UUID приводится к нижнему регистру до проверки. PostgreSQL отдаёт uuid в нижнем регистре,
+ * а переходы состояния ставки сравнивают идентификаторы как строки: без нормализации
+ * rollback с `playerId` в верхнем регистре не совпал бы с собственной ставкой.
+ */
+export function NormalizeUuid(): PropertyDecorator {
+  return Transform(({ value }: { value: unknown }) =>
+    typeof value === 'string' ? value.toLowerCase() : value,
   );
 }
 

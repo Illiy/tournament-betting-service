@@ -470,6 +470,18 @@
           "range": true,
           "instant": false,
           "editorMode": "code"
+        },
+        {
+          "refId": "I",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max(app_consumers_paused{job=\"tournament-betting\", reason=\"database\"}) + 2 * max(app_consumers_paused{job=\"tournament-betting\", reason=\"publisher\"})",
+          "legendFormat": "Consumer pause",
+          "range": true,
+          "instant": false,
+          "editorMode": "code"
         }
       ],
       "fieldConfig": {
@@ -564,6 +576,44 @@
                         "text": "SHUTTING DOWN",
                         "color": "#fbb315",
                         "index": 1
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Consumer pause"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "0": {
+                        "text": "CONSUMING",
+                        "color": "#0aac23",
+                        "index": 0
+                      },
+                      "1": {
+                        "text": "PAUSED: DATABASE",
+                        "color": "#fbb315",
+                        "index": 1
+                      },
+                      "2": {
+                        "text": "PAUSED: PUBLISHER",
+                        "color": "#fbb315",
+                        "index": 2
+                      },
+                      "3": {
+                        "text": "PAUSED: DATABASE, PUBLISHER",
+                        "color": "#fbb315",
+                        "index": 3
                       }
                     }
                   }
@@ -2720,7 +2770,7 @@
       "id": 27,
       "type": "bargauge",
       "title": "Pool utilization",
-      "description": "Busy connections of the application pool relative to DATABASE_POOL_MAX (DatabasePoolExhausted when full and requests wait).",
+      "description": "Busy connections of each pool relative to its size: events (DATABASE_POOL_MAX) and api (DATABASE_API_POOL_MAX). DatabasePoolExhausted fires when a pool is full and requests wait.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -2738,8 +2788,8 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "(sum(database_pool_connections{job=\"tournament-betting\", state=\"total\"}) - sum(database_pool_connections{job=\"tournament-betting\", state=\"idle\"})) / sum(database_pool_max_connections{job=\"tournament-betting\"})",
-          "legendFormat": "Busy",
+          "expr": "(sum by (pool) (database_pool_connections{job=\"tournament-betting\", state=\"total\"}) - sum by (pool) (database_pool_connections{job=\"tournament-betting\", state=\"idle\"})) / sum by (pool) (database_pool_max_connections{job=\"tournament-betting\"})",
+          "legendFormat": "{{pool}}",
           "range": false,
           "instant": true,
           "editorMode": "code"
@@ -2999,8 +3049,8 @@
     {
       "id": 31,
       "type": "timeseries",
-      "title": "Application pool",
-      "description": "Connections of the application pool: open, idle, and requests waiting for a free connection.",
+      "title": "Connection pools",
+      "description": "Connections of the events pool (bet event processing) and the api pool (leaderboard, readiness): open, idle, and requests waiting for a free connection. The api pool is dashed.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -3018,8 +3068,8 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(database_pool_connections{job=\"tournament-betting\", state=\"total\"})",
-          "legendFormat": "Open",
+          "expr": "sum by (pool) (database_pool_connections{job=\"tournament-betting\", state=\"total\"})",
+          "legendFormat": "{{pool}} open",
           "range": true,
           "instant": false,
           "editorMode": "code"
@@ -3030,8 +3080,8 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(database_pool_connections{job=\"tournament-betting\", state=\"idle\"})",
-          "legendFormat": "Idle",
+          "expr": "sum by (pool) (database_pool_connections{job=\"tournament-betting\", state=\"idle\"})",
+          "legendFormat": "{{pool}} idle",
           "range": true,
           "instant": false,
           "editorMode": "code"
@@ -3042,8 +3092,8 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(database_pool_connections{job=\"tournament-betting\", state=\"waiting\"})",
-          "legendFormat": "Waiting",
+          "expr": "sum by (pool) (database_pool_connections{job=\"tournament-betting\", state=\"waiting\"})",
+          "legendFormat": "{{pool}} waiting",
           "range": true,
           "instant": false,
           "editorMode": "code"
@@ -3103,8 +3153,8 @@
         "overrides": [
           {
             "matcher": {
-              "id": "byName",
-              "options": "Open"
+              "id": "byRegexp",
+              "options": "/ open$/"
             },
             "properties": [
               {
@@ -3118,8 +3168,8 @@
           },
           {
             "matcher": {
-              "id": "byName",
-              "options": "Idle"
+              "id": "byRegexp",
+              "options": "/ idle$/"
             },
             "properties": [
               {
@@ -3133,8 +3183,8 @@
           },
           {
             "matcher": {
-              "id": "byName",
-              "options": "Waiting"
+              "id": "byRegexp",
+              "options": "/ waiting$/"
             },
             "properties": [
               {
@@ -3142,6 +3192,21 @@
                 "value": {
                   "mode": "fixed",
                   "fixedColor": "#00a888"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^api /"
+            },
+            "properties": [
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [10, 10]
                 }
               }
             ]

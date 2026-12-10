@@ -6,6 +6,9 @@ export const LOG_LEVELS = ['trace', 'debug', 'info', 'warn', 'error', 'fatal', '
 
 export type LogLevel = (typeof LOG_LEVELS)[number];
 
+/** Consumers процесса: bet.settled.queue и bet.rollback.queue. */
+const CONSUMER_COUNT = 2;
+
 /** Переменные окружения после проверки и приведения типов. */
 export interface EnvironmentVariables {
   NODE_ENV: 'development' | 'production' | 'test';
@@ -16,6 +19,9 @@ export interface EnvironmentVariables {
   SHUTDOWN_TIMEOUT_MS: number;
   DATABASE_URL: string;
   DATABASE_POOL_MAX: number;
+  DATABASE_API_POOL_MAX: number;
+  DATABASE_LOCK_TIMEOUT_MS: number;
+  DATABASE_STATEMENT_TIMEOUT_MS: number;
   DATABASE_TRANSACTION_MAX_RETRIES: number;
   RABBITMQ_URL: string;
   RABBITMQ_PREFETCH: number;
@@ -41,7 +47,13 @@ export const validationSchema = Joi.object<EnvironmentVariables>({
   DATABASE_URL: Joi.string()
     .uri({ scheme: ['postgresql', 'postgres'] })
     .required(),
-  DATABASE_POOL_MAX: Joi.number().integer().min(1).max(200).default(10),
+  // Пул обработки событий: на каждое сообщение в обработке — одно соединение (DEC-036).
+  DATABASE_POOL_MAX: Joi.number().integer().min(1).max(200).default(20),
+  // Отдельный пул HTTP API и health checks: обработка событий не может его занять.
+  DATABASE_API_POOL_MAX: Joi.number().integer().min(1).max(200).default(10),
+  // Таймауты на стороне PostgreSQL; 0 — без ограничения.
+  DATABASE_LOCK_TIMEOUT_MS: Joi.number().integer().min(0).max(3_600_000).default(5000),
+  DATABASE_STATEMENT_TIMEOUT_MS: Joi.number().integer().min(0).max(3_600_000).default(10000),
   DATABASE_TRANSACTION_MAX_RETRIES: Joi.number().integer().min(0).max(10).default(3),
 
   RABBITMQ_URL: Joi.string()
@@ -57,4 +69,15 @@ export const validationSchema = Joi.object<EnvironmentVariables>({
       parseCurrencyRates(value);
       return value;
     }, 'currency rates'),
-});
+})
+  // Каждое неподтверждённое сообщение обрабатывается в своей транзакции: два consumer'а держат
+  // до 2 × RABBITMQ_PREFETCH транзакций. Меньший пул заставил бы сообщения ждать соединения.
+  .custom((env: EnvironmentVariables, helpers) => {
+    const required = CONSUMER_COUNT * env.RABBITMQ_PREFETCH;
+    if (env.DATABASE_POOL_MAX < required) {
+      return helpers.message({
+        custom: `"DATABASE_POOL_MAX" must be at least ${CONSUMER_COUNT} × RABBITMQ_PREFETCH (${required}): every message in flight needs its own connection`,
+      });
+    }
+    return env;
+  }, 'pool size for consumers');

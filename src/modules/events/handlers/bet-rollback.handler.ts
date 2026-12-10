@@ -6,6 +6,7 @@ import { MetricsService } from '../../../infrastructure/metrics/metrics.service'
 import { BetsService, type RollbackResult } from '../../bets/bets.service';
 import type { BetRollbackEvent } from '../interfaces/bet-event.interface';
 import type { BetEventHandler, HandlerResult } from '../interfaces/event-handler.interface';
+import { eventFingerprint } from '../event-fingerprint';
 import { ProcessedEventsRepository } from '../processed-events.repository';
 
 /**
@@ -26,7 +27,11 @@ export class BetRollbackHandler implements BetEventHandler<BetRollbackEvent> {
     const result = await this.transactions.run<RollbackResult | null>(
       'bet.rollback',
       async (tx) => {
-        const claimed = await this.processedEvents.claim(tx, event.eventId, 'bet.rollback');
+        const claimed = await this.processedEvents.claim(tx, {
+          eventId: event.eventId,
+          eventType: 'bet.rollback',
+          fingerprint: eventFingerprint(event),
+        });
         if (!claimed) {
           return null;
         }

@@ -17,6 +17,7 @@ import {
 } from '../../../src/infrastructure/rabbitmq/rabbitmq.service';
 import { BetRollbackConsumer } from '../../../src/modules/events/consumers/bet-rollback.consumer';
 import { BetSettledConsumer } from '../../../src/modules/events/consumers/bet-settled.consumer';
+import { ConsumptionGuard } from '../../../src/modules/events/consumption-guard.service';
 import { BetSettledEventDto } from '../../../src/modules/events/dto/bet-settled-event.dto';
 import { BetRollbackHandler } from '../../../src/modules/events/handlers/bet-rollback.handler';
 import { BetSettledHandler } from '../../../src/modules/events/handlers/bet-settled.handler';
@@ -49,9 +50,23 @@ const rollback = {
 
 const TRACE_ID = '4bf92f3577b34da6a3ce929d0e0e4736';
 
+/** Исходный формат задания (§5.1): без eventId, eventType, eventVersion и occurredAt. */
+const originalSettled = {
+  betId: settled.betId,
+  playerId: settled.playerId,
+  currency: settled.currency,
+  stake: settled.stake,
+  winAmount: settled.winAmount,
+  settledAt: settled.settledAt,
+};
+const MESSAGE_ID = '3f2b8c1e-5a6d-4e7f-8a9b-0c1d2e3f4a5b';
+/** 2026-12-10T10:00:01Z в секундах Unix: AMQP timestamp. */
+const AMQP_TIMESTAMP = 1_796_896_801;
+
 interface MessageOptions {
   headers?: Record<string, unknown>;
   properties?: Record<string, unknown>;
+  fields?: Record<string, unknown>;
   raw?: string;
 }
 
@@ -64,6 +79,7 @@ function message(payload: unknown, options: MessageOptions = {}): ConsumeMessage
       exchange: 'bet.events',
       routingKey: 'bet.settled',
       consumerTag: 'unit-test',
+      ...options.fields,
     },
     properties: { headers: options.headers ?? {}, ...options.properties },
   } as unknown as ConsumeMessage;
@@ -85,12 +101,17 @@ describe('BetEventConsumer', () => {
   };
   let settledHandler: { handle: jest.Mock };
   let rollbackHandler: { handle: jest.Mock };
+  let guard: { pauseUntilDatabaseAvailable: jest.Mock; pauseUntilPublisherRecovers: jest.Mock };
 
   beforeEach(async () => {
     logs.clear();
     rabbitmq = {
       consume: jest.fn<Promise<void>, [string, MessageHandler]>(),
       publishRetry: jest.fn().mockResolvedValue(undefined),
+    };
+    guard = {
+      pauseUntilDatabaseAvailable: jest.fn().mockResolvedValue(undefined),
+      pauseUntilPublisherRecovers: jest.fn().mockResolvedValue(undefined),
     };
     settledHandler = { handle: jest.fn().mockResolvedValue({ outcome: 'processed' }) };
     rollbackHandler = { handle: jest.fn().mockResolvedValue({ outcome: 'processed' }) };
@@ -103,6 +124,7 @@ describe('BetEventConsumer', () => {
         MetricsService,
         CurrencyConverterService,
         { provide: RabbitMQService, useValue: rabbitmq },
+        { provide: ConsumptionGuard, useValue: guard },
         { provide: BetSettledHandler, useValue: settledHandler },
         { provide: BetRollbackHandler, useValue: rollbackHandler },
       ],
@@ -184,6 +206,7 @@ describe('BetEventConsumer', () => {
           playerId: settled.playerId,
           // Продюсер не передал correlationId: цепочку связывает eventId.
           correlationId: settled.eventId,
+          contract: 'extended',
           traceId: TRACE_ID,
           retryAttempt: 0,
           redelivered: false,
@@ -212,6 +235,152 @@ describe('BetEventConsumer', () => {
       expect(await metric('bet_events_duplicate_total', { event_type: 'bet.settled' })).toBe(1);
       expect(await metric('bet_events_processed_total', { event_type: 'bet.settled' })).toBe(0);
       expect(logs.withMessage('Duplicate event ignored')).toHaveLength(1);
+    });
+
+    // UUID сравниваются в PostgreSQL как текст: в верхнем регистре это был бы другой ключ.
+    it('normalizes UUIDs to lowercase before the handler and the log see them', async () => {
+      await deliver(
+        QUEUES.settled,
+        message({
+          ...settled,
+          eventId: settled.eventId.toUpperCase(),
+          betId: settled.betId.toUpperCase(),
+          playerId: settled.playerId.toUpperCase(),
+        }),
+      );
+
+      expect(settledHandler.handle).toHaveBeenCalledWith(
+        expect.objectContaining({
+          eventId: settled.eventId,
+          betId: settled.betId,
+          playerId: settled.playerId,
+        }),
+      );
+      expect(logs.withMessage('Bet settlement processed')).toEqual([
+        expect.objectContaining({
+          eventId: settled.eventId,
+          betId: settled.betId,
+          playerId: settled.playerId,
+        }),
+      ]);
+    });
+  });
+
+  // DEC-016: формат из задания принимается наравне с расширенным.
+  describe('original event format', () => {
+    it('takes eventId from the AMQP messageId and the time from the AMQP timestamp', async () => {
+      const controls = await deliver(
+        QUEUES.settled,
+        message(originalSettled, {
+          properties: { messageId: MESSAGE_ID.toUpperCase(), timestamp: AMQP_TIMESTAMP },
+        }),
+      );
+
+      expectOnly(controls, 'ack');
+      expect(settledHandler.handle).toHaveBeenCalledWith({
+        ...originalSettled,
+        eventId: MESSAGE_ID,
+        eventType: 'bet.settled',
+        eventVersion: 1,
+        occurredAt: '2026-12-10T10:00:01.000Z',
+      });
+      expect(logs.withMessage('Bet settlement processed')).toEqual([
+        expect.objectContaining({
+          contract: 'original',
+          eventId: MESSAGE_ID,
+          betId: settled.betId,
+        }),
+      ]);
+    });
+
+    it('gives a rollback the next version after settlement', async () => {
+      await deliver(
+        QUEUES.rollback,
+        message(
+          { betId: rollback.betId, playerId: rollback.playerId },
+          {
+            properties: { messageId: MESSAGE_ID, timestamp: AMQP_TIMESTAMP },
+          },
+        ),
+      );
+
+      expect(rollbackHandler.handle).toHaveBeenCalledWith({
+        eventId: MESSAGE_ID,
+        eventType: 'bet.rollback',
+        eventVersion: 2,
+        occurredAt: '2026-12-10T10:00:01.000Z',
+        betId: rollback.betId,
+        playerId: rollback.playerId,
+      });
+    });
+
+    it('uses the receive time when the message has no AMQP timestamp', async () => {
+      const before = Date.now();
+      await deliver(
+        QUEUES.settled,
+        message(originalSettled, { properties: { messageId: MESSAGE_ID } }),
+      );
+
+      const [event] = settledHandler.handle.mock.calls[0] as [{ occurredAt: string }];
+      expect(Date.parse(event.occurredAt)).toBeGreaterThanOrEqual(before - 1);
+      expect(Date.parse(event.occurredAt)).toBeLessThanOrEqual(Date.now());
+    });
+
+    it.each([
+      ['no messageId', {}],
+      ['a messageId that is not a UUID', { messageId: 'message-1' }],
+    ])('rejects an event with %s: betId cannot identify the event', async (_case, properties) => {
+      const controls = await deliver(QUEUES.settled, message(originalSettled, { properties }));
+
+      expectOnly(controls, 'reject');
+      expect(settledHandler.handle).not.toHaveBeenCalled();
+      expect(logs.withMessage('Failed to process bet event')).toEqual([
+        expect.objectContaining({
+          errorCode: ErrorCode.VALIDATION_FAILED,
+          errorMessage: 'Event without eventId must have a UUID messageId in the AMQP properties',
+          violations: ['messageId:isUuid'],
+          contract: 'original',
+          betId: settled.betId,
+        }),
+      ]);
+    });
+
+    it('validates the payload of the original format like the extended one', async () => {
+      await deliver(
+        QUEUES.settled,
+        message({ ...originalSettled, winAmount: '-1' }, { properties: { messageId: MESSAGE_ID } }),
+      );
+
+      expect(logs.withMessage('Failed to process bet event')).toEqual([
+        expect.objectContaining({
+          errorCode: ErrorCode.VALIDATION_FAILED,
+          violations: ['winAmount:isMoneyAmount'],
+        }),
+      ]);
+    });
+
+    // Хотя бы одно поле расширения — это расширенный формат, и тогда нужны все четыре.
+    it('does not fill in a partial envelope of the extended format', async () => {
+      await deliver(
+        QUEUES.settled,
+        message(
+          { ...originalSettled, eventId: settled.eventId },
+          { properties: { messageId: MESSAGE_ID } },
+        ),
+      );
+
+      expect(settledHandler.handle).not.toHaveBeenCalled();
+      expect(logs.withMessage('Failed to process bet event')).toEqual([
+        expect.objectContaining({
+          errorCode: ErrorCode.VALIDATION_FAILED,
+          contract: 'extended',
+          violations: expect.arrayContaining([
+            'eventType:equals',
+            'eventVersion:isInt',
+            'occurredAt:isIsoTimestamp',
+          ]),
+        }),
+      ]);
     });
   });
 
@@ -326,6 +495,7 @@ describe('BetEventConsumer', () => {
       const controls = await deliver(QUEUES.rollback, msg);
 
       expect(rabbitmq.publishRetry).toHaveBeenCalledWith(msg, {
+        routingKey: 'bet.rollback',
         attempt: 1,
         delayMs: 500,
         errorCode: ErrorCode.BET_NOT_FOUND,
@@ -387,11 +557,36 @@ describe('BetEventConsumer', () => {
       ]);
     });
 
+    // DEC-038: копия для retry уходит по routing key своего типа, а не по ключу доставки.
+    it('publishes the retry copy with the routing key of the event type', async () => {
+      settledHandler.handle.mockRejectedValue(new TypeError('boom'));
+
+      await deliver(
+        QUEUES.settled,
+        message(settled, { fields: { exchange: '', routingKey: QUEUES.settled } }),
+      );
+
+      expect(rabbitmq.publishRetry).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ routingKey: 'bet.settled' }),
+      );
+    });
+
     it.each([
       [
-        'database unavailable',
-        () => new Prisma.PrismaClientInitializationError("Can't reach database server", '7.10.1'),
-        ErrorCode.DATABASE_UNAVAILABLE,
+        'a lock timeout',
+        () =>
+          new Prisma.PrismaClientKnownRequestError('Raw query failed', {
+            code: 'P2010',
+            clientVersion: '7.10.1',
+            meta: {
+              driverAdapterError: {
+                name: 'DriverAdapterError',
+                cause: { originalCode: '55P03', kind: 'postgres', code: '55P03' },
+              },
+            },
+          }),
+        ErrorCode.DATABASE_TIMEOUT,
       ],
       [
         'repeated deadlocks',
@@ -432,22 +627,101 @@ describe('BetEventConsumer', () => {
       ]);
     });
 
-    it('returns the message to the queue if the retry copy could not be published', async () => {
+    it('pauses consumers and returns the message if the retry copy could not be published', async () => {
       settledHandler.handle.mockRejectedValue(new TypeError('boom'));
       rabbitmq.publishRetry.mockRejectedValue(new Error('channel closed'));
 
       const controls = await deliver(QUEUES.settled, message(settled));
 
       expectOnly(controls, 'requeue');
+      expect(guard.pauseUntilPublisherRecovers).toHaveBeenCalledTimes(1);
+      expect(guard.pauseUntilPublisherRecovers.mock.invocationCallOrder[0]).toBeLessThan(
+        controls.requeue.mock.invocationCallOrder[0] ?? 0,
+      );
       expect(
         await metric('bet_event_processing_duration_seconds_count', {
           event_type: 'bet.settled',
           outcome: 'requeued',
         }),
       ).toBe(1);
+      expect(logs.withMessage('Failed to schedule retry, event returned to the queue')).toEqual([
+        expect.objectContaining({
+          level: 'error',
+          action: 'requeue',
+          errorMessage: 'channel closed',
+        }),
+      ]);
+    });
+  });
+
+  // DEC-037: недоступная база — не свойство события, попытка не расходуется.
+  describe('database unavailable', () => {
+    it.each([
+      [
+        'a client that cannot connect',
+        () => new Prisma.PrismaClientInitializationError("Can't reach database server", '7.10.1'),
+      ],
+      ['an exhausted pool', () => new Error('timeout exceeded when trying to connect')],
+      [
+        'a refused connection',
+        () =>
+          Object.assign(new Error('connect ECONNREFUSED 10.0.0.5:5432'), { code: 'ECONNREFUSED' }),
+      ],
+    ])('pauses consumers and returns the message on %s', async (_case, error) => {
+      settledHandler.handle.mockRejectedValue(error());
+
+      const controls = await deliver(
+        QUEUES.settled,
+        message(settled, { headers: { [HEADERS.retryAttempt]: 3 } }),
+      );
+
+      expectOnly(controls, 'requeue');
+      expect(guard.pauseUntilDatabaseAvailable).toHaveBeenCalledTimes(1);
+      expect(guard.pauseUntilDatabaseAvailable.mock.invocationCallOrder[0]).toBeLessThan(
+        controls.requeue.mock.invocationCallOrder[0] ?? 0,
+      );
+      // Последняя попытка не ушла в DLQ: недоступность базы попыток не тратит.
+      expect(rabbitmq.publishRetry).not.toHaveBeenCalled();
       expect(
-        logs.withMessage('Failed to schedule retry, returning message to the queue'),
-      ).toHaveLength(1);
+        await metric('bet_event_dlq_total', {
+          event_type: 'bet.settled',
+          error_code: ErrorCode.DATABASE_UNAVAILABLE,
+        }),
+      ).toBe(0);
+      expect(
+        await metric('bet_events_failed_total', {
+          event_type: 'bet.settled',
+          error_code: ErrorCode.DATABASE_UNAVAILABLE,
+        }),
+      ).toBe(1);
+      expect(logs.withMessage('Database unavailable, event returned to the queue')).toEqual([
+        expect.objectContaining({
+          level: 'warn',
+          errorCode: ErrorCode.DATABASE_UNAVAILABLE,
+          action: 'requeue',
+          retryAttempt: 3,
+        }),
+      ]);
+    });
+
+    it('sends the message to the DLQ if handling the failure itself fails', async () => {
+      settledHandler.handle.mockRejectedValue(
+        new Prisma.PrismaClientInitializationError("Can't reach database server", '7.10.1'),
+      );
+      guard.pauseUntilDatabaseAvailable.mockRejectedValue(new Error('pause failed'));
+
+      const controls = await deliver(QUEUES.settled, message(settled));
+
+      expectOnly(controls, 'reject');
+      expect(
+        await metric('bet_event_dlq_total', {
+          event_type: 'bet.settled',
+          error_code: ErrorCode.UNEXPECTED_ERROR,
+        }),
+      ).toBe(1);
+      expect(logs.withMessage('Failed to handle a bet event failure, event sent to DLQ')).toEqual([
+        expect.objectContaining({ level: 'error', errorMessage: 'pause failed' }),
+      ]);
     });
   });
 

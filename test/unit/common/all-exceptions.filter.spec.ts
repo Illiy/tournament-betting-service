@@ -107,4 +107,85 @@ describe('AllExceptionsFilter', () => {
       'Unhandled HTTP error',
     );
   });
+
+  /** Ошибка body-parser в форме пакета http-errors (express.json). */
+  function bodyParserError(status: number, type: string, expose = status < 500): Error {
+    return Object.assign(new Error(`body-parser ${type}`), {
+      status,
+      statusCode: status,
+      expose,
+      type,
+    });
+  }
+
+  it.each([
+    [413, 'entity.too.large', 'Request body is too large'],
+    [400, 'entity.parse.failed', 'Request body is malformed'],
+    [415, 'charset.unsupported', 'Unsupported charset'],
+    [415, 'encoding.unsupported', 'Unsupported content encoding'],
+  ])('answers %i for a body-parser %s error without counting it', async (status, type, message) => {
+    const { argumentsHost, response } = host({ id: 'req-4' });
+
+    filter.catch(bodyParserError(status, type), argumentsHost);
+
+    expect(response.status).toHaveBeenCalledWith(status);
+    expect(response.json).toHaveBeenCalledWith(
+      expect.objectContaining({ statusCode: status, message, requestId: 'req-4' }),
+    );
+    expect(logger.error).not.toHaveBeenCalled();
+    expect(
+      metricValue(await metrics.render(), 'app_unhandled_errors_total', { source: 'http' }),
+    ).toBe(0);
+  });
+
+  it('uses the standard reason phrase for an unknown client error type', () => {
+    const { argumentsHost, response } = host({});
+
+    filter.catch(bodyParserError(431, 'headers.too.large'), argumentsHost);
+
+    expect(response.json).toHaveBeenCalledWith({
+      statusCode: 431,
+      error: 'Request Header Fields Too Large',
+      message: 'Request Header Fields Too Large',
+    });
+  });
+
+  it('keeps 500 for an error that is not exposed to the client', async () => {
+    const { argumentsHost, response } = host({});
+
+    filter.catch(bodyParserError(400, 'stream.encoding.set', false), argumentsHost);
+    filter.catch(bodyParserError(500, 'stream.not.readable'), argumentsHost);
+
+    expect(response.status).toHaveBeenNthCalledWith(1, 500);
+    expect(response.status).toHaveBeenNthCalledWith(2, 500);
+    expect(
+      metricValue(await metrics.render(), 'app_unhandled_errors_total', { source: 'http' }),
+    ).toBe(2);
+  });
+
+  it('answers 503 when a query hits the lock or statement timeout', () => {
+    const { argumentsHost, response } = host({ id: 'req-5' });
+    const error = new Prisma.PrismaClientKnownRequestError(
+      'canceling statement due to lock timeout',
+      {
+        code: 'P2010',
+        clientVersion: '7.10.1',
+        meta: { driverAdapterError: { cause: { originalCode: '55P03', kind: 'postgres' } } },
+      },
+    );
+
+    filter.catch(error, argumentsHost);
+
+    expect(response.status).toHaveBeenCalledWith(503);
+    expect(response.json).toHaveBeenCalledWith({
+      statusCode: 503,
+      error: 'Service Unavailable',
+      message: 'Service temporarily unavailable',
+      requestId: 'req-5',
+    });
+    expect(logger.error).toHaveBeenCalledWith(
+      expect.objectContaining({ errorCode: 'DATABASE_TIMEOUT' }),
+      'Database query timed out',
+    );
+  });
 });

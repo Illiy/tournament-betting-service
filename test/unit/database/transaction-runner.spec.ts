@@ -28,11 +28,16 @@ const deadlock = () =>
 describe('TransactionRunner', () => {
   let metrics: MetricsService;
   let logger: { warn: jest.Mock };
+  /** Транзакции пула events (обработка событий) и пула api (чтение рейтинга), DEC-036. */
   let transaction: jest.Mock;
+  let apiTransaction: jest.Mock;
   const tx = { $executeRawUnsafe: jest.fn() } as unknown as TransactionClient;
 
   function runner(maxRetries = '3'): TransactionRunner {
-    const prisma = { $transaction: transaction } as unknown as PrismaService;
+    const prisma = {
+      $transaction: transaction,
+      api: { $transaction: apiTransaction },
+    } as unknown as PrismaService;
     return new TransactionRunner(
       prisma,
       metrics,
@@ -54,6 +59,9 @@ describe('TransactionRunner', () => {
     transaction = jest.fn(async (work: (client: TransactionClient) => Promise<unknown>) =>
       work(tx),
     );
+    apiTransaction = jest.fn(async (work: (client: TransactionClient) => Promise<unknown>) =>
+      work(tx),
+    );
   });
 
   it('runs the work in one READ COMMITTED transaction with bounded waits', async () => {
@@ -64,6 +72,7 @@ describe('TransactionRunner', () => {
       maxWait: 5_000,
       timeout: 15_000,
     });
+    expect(apiTransaction).not.toHaveBeenCalled();
   });
 
   it('retries the whole transaction after a deadlock and succeeds', async () => {
@@ -149,20 +158,25 @@ describe('TransactionRunner', () => {
   });
 
   describe('readSnapshot', () => {
-    it('reads in one read-only REPEATABLE READ transaction', async () => {
+    it('reads in one read-only REPEATABLE READ transaction of the api pool', async () => {
       await expect(
         runner().readSnapshot('leaderboard', () => Promise.resolve('snapshot')),
       ).resolves.toBe('snapshot');
 
-      expect(transaction).toHaveBeenCalledWith(expect.any(Function), {
+      expect(apiTransaction).toHaveBeenCalledWith(expect.any(Function), {
         isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead,
         maxWait: 5_000,
         timeout: 15_000,
       });
+      // Пул обработки событий для чтения рейтинга не используется (DEC-036).
+      expect(transaction).not.toHaveBeenCalled();
       expect(tx.$executeRawUnsafe).toHaveBeenCalledWith('SET TRANSACTION READ ONLY');
     });
 
     it('does not retry a failed read', async () => {
+      apiTransaction.mockImplementation(
+        async (work: (client: TransactionClient) => Promise<unknown>) => work(tx),
+      );
       const work = jest.fn(() => Promise.reject(deadlock()));
 
       await expect(runner().readSnapshot('leaderboard', work)).rejects.toThrow('Raw query failed');

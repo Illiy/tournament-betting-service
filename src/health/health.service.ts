@@ -66,18 +66,33 @@ export class HealthService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
+  /** Проверка идёт через пул API: занятый обработкой событий пул не делает сервис «неготовым». */
   private async databaseStatus(): Promise<DependencyStatus> {
     try {
-      await withTimeout(this.prisma.$queryRaw`SELECT 1`, DATABASE_CHECK_TIMEOUT_MS);
+      await withTimeout(this.prisma.api.$queryRaw`SELECT 1`, DATABASE_CHECK_TIMEOUT_MS);
       return 'up';
     } catch {
       return 'down';
     }
   }
 
-  /** Процесс потребляет сообщения, поэтому нужны и соединение, и активные подписки. */
+  /**
+   * Процесс потребляет сообщения, поэтому нужны и соединение, и активные подписки.
+   * Пауза consumers из-за PostgreSQL — не отказ RabbitMQ: её показывает проверка database
+   * и метрика app_consumers_paused. Пауза из-за неудачной публикации — отказ RabbitMQ (DEC-037).
+   */
   private rabbitmqStatus(): DependencyStatus {
-    return this.rabbitmq.isConnected() && this.rabbitmq.isConsuming() ? 'up' : 'down';
+    if (!this.rabbitmq.isConnected()) {
+      return 'down';
+    }
+    switch (this.rabbitmq.consumerState()) {
+      case 'active':
+        return 'up';
+      case 'paused':
+        return this.rabbitmq.pausedFor().includes('publisher') ? 'down' : 'up';
+      default:
+        return 'down';
+    }
   }
 }
 

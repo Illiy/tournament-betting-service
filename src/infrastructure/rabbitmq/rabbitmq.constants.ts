@@ -28,6 +28,15 @@ export const QUEUES = {
   rollbackRetry: 'bet.rollback.retry.queue',
 } as const;
 
+/**
+ * Routing key основной очереди. По нему публикуются копии для retry и возврат из DLQ:
+ * сообщение всегда попадает в очередь своего типа, каким бы путём оно ни пришло (DEC-038).
+ */
+export const ROUTING_KEY_BY_QUEUE: Readonly<Record<string, string>> = {
+  [QUEUES.settled]: ROUTING_KEYS.settled,
+  [QUEUES.rollback]: ROUTING_KEYS.rollback,
+};
+
 /** Заголовки AMQP, которые выставляет и читает приложение. */
 export const HEADERS = {
   /** Номер повторной попытки обработки (0 — первая доставка). */
@@ -36,6 +45,13 @@ export const HEADERS = {
   lastErrorCode: 'x-last-error-code',
   /** W3C Trace Context (§22.8). */
   traceparent: 'traceparent',
+  /**
+   * Уникальный идентификатор публикации: связывает basic.return брокера с публикацией,
+   * которую не удалось маршрутизировать (mandatory, DEC-038). Новый при каждой публикации.
+   */
+  publishId: 'x-publish-id',
+  /** Сколько раз сообщение возвращали из DLQ командой dlq:redrive (DEC-041). */
+  redriveCount: 'x-redrive-count',
 } as const;
 
 /** Заголовки, которые брокер ставит сам при dead-lettering: при повторной публикации не копируются. */
@@ -44,6 +60,9 @@ export const BROKER_DEATH_HEADERS = [
   'x-first-death-exchange',
   'x-first-death-queue',
   'x-first-death-reason',
+  'x-last-death-exchange',
+  'x-last-death-queue',
+  'x-last-death-reason',
 ];
 
 export const PRODUCER_APP_ID = 'tournament-betting';

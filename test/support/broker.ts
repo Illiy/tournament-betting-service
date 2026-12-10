@@ -1,4 +1,4 @@
-import { type Channel, type ChannelModel, connect } from 'amqplib';
+import { type ChannelModel, type ConfirmChannel, connect, type Options } from 'amqplib';
 
 import {
   BET_EVENTS_DEAD_LETTER_QUEUE,
@@ -31,7 +31,7 @@ export const ALL_QUEUES = [
 export class BrokerProbe {
   private constructor(
     private readonly connection: ChannelModel,
-    private readonly channel: Channel,
+    private readonly channel: ConfirmChannel,
   ) {}
 
   static async open(url = process.env.RABBITMQ_URL): Promise<BrokerProbe> {
@@ -39,12 +39,40 @@ export class BrokerProbe {
       throw new Error('RABBITMQ_URL is not set');
     }
     const connection = await connect(url);
-    const channel = await connection.createChannel();
+    const channel = await connection.createConfirmChannel();
     await assertTopology(channel);
     return new BrokerProbe(connection, channel);
   }
 
+  /**
+   * Публикация в обход сервиса — в любой exchange, в том числе default (`''`, routing key —
+   * имя очереди), — с подтверждением брокера. Так публикует сторонний producer.
+   */
+  async publish(
+    exchange: string,
+    routingKey: string,
+    payload: unknown,
+    options: Options.Publish = {},
+  ): Promise<void> {
+    const content = Buffer.isBuffer(payload)
+      ? payload
+      : Buffer.from(JSON.stringify(payload), 'utf8');
+    this.channel.publish(exchange, routingKey, content, {
+      contentType: 'application/json',
+      persistent: true,
+      ...options,
+    });
+    await this.channel.waitForConfirms();
+  }
+
+  /** Удаляет очередь: брокер отменяет подписки на неё (basic.cancel). */
+  async deleteQueue(queue: string): Promise<void> {
+    await this.channel.deleteQueue(queue);
+  }
+
   async purgeAll(): Promise<void> {
+    // Тест мог удалить очередь: топология объявляется заново, чтобы очистка не упала с 404.
+    await assertTopology(this.channel);
     for (const queue of ALL_QUEUES) {
       await this.channel.purgeQueue(queue);
     }

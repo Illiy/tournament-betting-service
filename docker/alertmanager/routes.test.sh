@@ -23,13 +23,15 @@ route critical-notifications alertname=QueueBacklogHigh severity=critical servic
 
 # Warning — рабочий канал.
 route warning-notifications alertname=QueueBacklogHigh severity=warning service=tournament-betting queue=bet.settled.queue
-route warning-notifications alertname=DLQMessagesDetected severity=warning service=tournament-betting
+route warning-notifications alertname=DLQMessagesDetected severity=warning service=tournament-betting event_type=bet.settled error_code=VALIDATION_FAILED
+route warning-notifications alertname=PostgresExporterDown severity=warning service=tournament-betting
 route warning-notifications alertname=EventProcessingLatencyHigh severity=warning service=tournament-betting
 route warning-notifications alertname=DatabaseDeadlocksDetected severity=warning service=tournament-betting
 route warning-notifications alertname=HighApiLatency severity=warning service=tournament-betting
 
-# Info — только мониторинг, без push. В alerts.yml сейчас нет info-алертов: маршрут проверяется
-# синтетическим набором labels, чтобы новый info-алерт не начал слать уведомления.
+# Info — только мониторинг, без push. Синтетический набор labels проверяет, что любой новый
+# info-алерт тоже не начнёт слать уведомления.
+route dashboard-only alertname=DLQNotEmpty severity=info service=tournament-betting
 route dashboard-only alertname=InfoOnly severity=info service=tournament-betting
 
 # Алерт без severity не теряется: уходит в канал по умолчанию.

@@ -54,9 +54,10 @@ inhibit_rules:
     equal: ["service"]
 
   # PostgreSQL недоступен: ошибки и задержки обработки, API и пула соединений вторичны.
+  # Consumers на это время сами встают на паузу (DEC-037) — ConsumerUnavailable тоже следствие.
   - source_matchers: ['alertname="PostgresDown"']
     target_matchers:
-      - alertname=~"QueueBacklogHigh|EventProcessingErrorsHigh|EventProcessingLatencyHigh|DatabasePoolExhausted|DatabaseDeadlocksDetected|HighApiErrorRate|HighApiLatency"
+      - alertname=~"ConsumerUnavailable|QueueBacklogHigh|EventProcessingErrorsHigh|EventProcessingLatencyHigh|DatabasePoolExhausted|DatabaseDeadlocksDetected|HighApiErrorRate|HighApiLatency"
     equal: ["service"]
 
   # RabbitMQ недоступен: отсутствие consumers и проблемы обработки вторичны.

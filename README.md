@@ -102,7 +102,7 @@ curl -H 'X-Player-Id: <playerId из вывода команды>' http://localh
 │ Producer (BetEventProducer)    │
 │ CLI-скрипты и тесты            │
 └───────────────┬────────────────┘
-                │ publish: persistent, publisher confirm,
+                │ publish: persistent, publisher confirm, mandatory,
                 │ messageId = eventId, traceparent
                 ▼
 ┌────────────────────────────────────────────────────────────┐
@@ -123,8 +123,9 @@ curl -H 'X-Player-Id: <playerId из вывода команды>' http://localh
 │                ↓ TransactionRunner: одна транзакция        │
 │ bets         processed_events → bets (FOR UPDATE)          │
 │              → scoring → score_ledger → player_scores      │
+│              пул events; БД недоступна → пауза consumers   │
 │                                                            │
-│ leaderboard  GET /api/v1/leaderboard                       │
+│ leaderboard  GET /api/v1/leaderboard (пул api)             │
 │ health       GET /health/live, /health/ready               │
 │ metrics      GET /metrics (внутренний порт 9464)           │
 └───────────────┬────────────────────────────────────────────┘
@@ -146,19 +147,19 @@ postgres_exporter :9187 ───────────┘        │
 
 ### Модули
 
-| Модуль                    | Каталог                       | Ответственность                                                                                                             |
-| ------------------------- | ----------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| `bets`                    | `src/modules/bets`            | Состояние ставок и правила переходов, `BetsService` (settle, rollback), репозитории `bets`, `score_ledger`, `player_scores` |
-| `scoring`                 | `src/modules/scoring`         | `CurrencyConverterService` (курсы), `ScoringService` (расчёт и округление очков)                                            |
-| `events`                  | `src/modules/events`          | DTO событий, Producer, Consumers, Handlers (транзакции), inbox `processed_events`                                           |
-| `leaderboard`             | `src/modules/leaderboard`     | REST API и SQL-запросы рейтинга                                                                                             |
-| `infrastructure/database` | `src/infrastructure/database` | Prisma, пул соединений, `TransactionRunner`, классификация ошибок, миграции                                                 |
-| `infrastructure/rabbitmq` | `src/infrastructure/rabbitmq` | Подключение, топология, публикация с confirms, consumers, retry                                                             |
-| `infrastructure/logger`   | `src/infrastructure/logger`   | Pino: формат логов, request ID                                                                                              |
-| `infrastructure/metrics`  | `src/infrastructure/metrics`  | Метрики Prometheus и сервер `/metrics`                                                                                      |
-| `health`                  | `src/health`                  | Liveness и readiness                                                                                                        |
-| `config`                  | `src/config`                  | Загрузка и проверка конфигурации, курсы валют                                                                               |
-| `common`                  | `src/common`                  | Коды ошибок и исключения, фильтр ошибок HTTP, pipes, interceptors, утилиты                                                  |
+| Модуль                    | Каталог                       | Ответственность                                                                                                                                                                               |
+| ------------------------- | ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `bets`                    | `src/modules/bets`            | Состояние ставок и правила переходов, `BetsService` (settle, rollback), репозитории `bets`, `score_ledger`, `player_scores`                                                                   |
+| `scoring`                 | `src/modules/scoring`         | `CurrencyConverterService` (курсы), `ScoringService` (расчёт и округление очков)                                                                                                              |
+| `events`                  | `src/modules/events`          | DTO событий, Producer, Consumers, Handlers (транзакции), inbox `processed_events` с отпечатком содержимого, пауза consumers (`ConsumptionGuard`), возврат из DLQ (`DeadLetterRedriveService`) |
+| `leaderboard`             | `src/modules/leaderboard`     | REST API и SQL-запросы рейтинга                                                                                                                                                               |
+| `infrastructure/database` | `src/infrastructure/database` | Prisma, пулы соединений `events` и `api` с таймаутами, `TransactionRunner`, классификация ошибок, миграции                                                                                    |
+| `infrastructure/rabbitmq` | `src/infrastructure/rabbitmq` | Подключение, топология, публикация с confirms и `mandatory`, consumers, пауза и повторная подписка, retry                                                                                     |
+| `infrastructure/logger`   | `src/infrastructure/logger`   | Pino: формат логов, request ID                                                                                                                                                                |
+| `infrastructure/metrics`  | `src/infrastructure/metrics`  | Метрики Prometheus и сервер `/metrics`                                                                                                                                                        |
+| `health`                  | `src/health`                  | Liveness и readiness                                                                                                                                                                          |
+| `config`                  | `src/config`                  | Загрузка и проверка конфигурации, курсы валют                                                                                                                                                 |
+| `common`                  | `src/common`                  | Коды ошибок и исключения, фильтр ошибок HTTP, pipes, interceptors, утилиты                                                                                                                    |
 
 Бизнес-правил в consumers нет: consumer разбирает и проверяет сообщение, передаёт его
 обработчику и по результату решает судьбу сообщения (ACK, retry, DLQ).
@@ -194,12 +195,13 @@ postgres_exporter :9187 ───────────┘        │
 
 ### Что происходит при сбое
 
-| Момент сбоя          | PostgreSQL          | RabbitMQ                                             | Итог                      |
-| -------------------- | ------------------- | ---------------------------------------------------- | ------------------------- |
-| До начала транзакции | Изменений нет       | Сообщение не подтверждено, будет доставлено повторно | Эффект не потерян         |
-| Внутри транзакции    | Всё откатывается    | Retry или DLQ по типу ошибки                         | Нет частичного начисления |
-| После COMMIT, до ACK | Изменения сохранены | Повторная доставка                                   | Inbox распознаёт дубликат |
-| После ACK            | Изменения сохранены | Сообщение подтверждено                               | Обработано                |
+| Момент сбоя           | PostgreSQL          | RabbitMQ                                             | Итог                               |
+| --------------------- | ------------------- | ---------------------------------------------------- | ---------------------------------- |
+| До начала транзакции  | Изменений нет       | Сообщение не подтверждено, будет доставлено повторно | Эффект не потерян                  |
+| Внутри транзакции     | Всё откатывается    | Retry или DLQ по типу ошибки                         | Нет частичного начисления          |
+| PostgreSQL недоступен | Изменений нет       | Consumers на паузе, сообщение ждёт в своей очереди   | Попытки не тратятся, DLQ не растёт |
+| После COMMIT, до ACK  | Изменения сохранены | Повторная доставка                                   | Inbox распознаёт дубликат          |
+| После ACK             | Изменения сохранены | Сообщение подтверждено                               | Обработано                         |
 
 ### Наблюдаемость
 
@@ -210,13 +212,14 @@ postgres_exporter :9187 ───────────┘        │
   хост): события, retry, DLQ, длительность обработки, HTTP API, транзакции, пул соединений,
   доступность зависимостей, метрики Node.js.
 - **Prometheus** собирает приложение, RabbitMQ (`rabbitmq_prometheus`) и PostgreSQL
-  (postgres_exporter); 18 правил алертов (`docker/prometheus/alerts.yml`).
+  (postgres_exporter); 20 правил алертов (`docker/prometheus/alerts.yml`).
 - **Alertmanager** маршрутизирует по severity: `critical` и `warning` — в webhook
   (демонстрационный получатель `alert-receiver`), `info` — только в интерфейсе.
 - **Grafana**: дашборд «Tournament Betting Service» с разделами Application health, RabbitMQ,
   Event processing, PostgreSQL, Leaderboard API, Business overview и Alerts.
 
-Решения и их обоснование — в [DECISIONS.md](DECISIONS.md) (DEC-028 — DEC-031).
+Решения и их обоснование — в [DECISIONS.md](DECISIONS.md) (DEC-028 — DEC-031; отказы и
+восстановление — DEC-036 — DEC-041).
 
 ### Структура каталогов
 
@@ -234,11 +237,11 @@ tournament-betting/
 │   ├── modules/
 │   │   ├── bets/                # BetsService, репозитории, entities (переходы), enums
 │   │   ├── scoring/             # ScoringService, CurrencyConverterService
-│   │   ├── events/              # consumers, handlers, producers, dto, interfaces
+│   │   ├── events/              # consumers, handlers, producers, dto, interfaces, пауза, DLQ
 │   │   └── leaderboard/         # controller, service, repository, dto
 │   └── health/
 ├── prisma/schema.prisma
-├── scripts/                     # publish-settled.ts, publish-rollback.ts, seed.ts
+├── scripts/                     # publish-settled.ts, publish-rollback.ts, redrive-dlq.ts, seed.ts
 ├── test/
 │   ├── unit/                    # без внешней инфраструктуры
 │   ├── integration/             # реальный PostgreSQL
@@ -323,6 +326,7 @@ score = winAmount × exchangeRateUsd
 | Ситуация                                             | Результат                                                           |
 | ---------------------------------------------------- | ------------------------------------------------------------------- |
 | Повтор события с тем же `eventId`                    | Дубликат: ACK без изменений                                         |
+| Тот же `eventId` с другим содержимым                 | `EVENT_ID_CONFLICT`, ничего не применяется, в DLQ (DEC-040)         |
 | Settlement уже рассчитанной ставки с новым `eventId` | Бизнес-конфликт, без повторного начисления, в DLQ                   |
 | Rollback рассчитанной ставки                         | `DEBIT` сохранённых очков, статус `ROLLED_BACK`                     |
 | Rollback с новым `eventId` для уже отменённой ставки | Бизнес-конфликт, без повторного списания, в DLQ                     |
@@ -344,8 +348,10 @@ score = winAmount × exchangeRateUsd
 
 ## 5. Event Contracts
 
-Используется расширенный контракт технической документации (§5.1–5.2, DEC-016). Денежные
-значения — строки, не числа.
+Сервис принимает событие в двух форматах (DEC-016): расширенном контракте технической
+документации (§5.1–5.2) и исходном формате из текста задания — без полей `eventId`,
+`eventType`, `eventVersion` и `occurredAt`. Денежные значения — строки, не числа. UUID
+принимаются в любом регистре и приводятся к нижнему (DEC-040).
 
 ### `bet.settled`
 
@@ -366,7 +372,7 @@ score = winAmount × exchangeRateUsd
 
 | Поле           | Тип     | Правило                                                          |
 | -------------- | ------- | ---------------------------------------------------------------- |
-| `eventId`      | string  | UUID (любой версии); идентификатор события, ключ идемпотентности |
+| `eventId`      | string  | UUID любой версии; идентификатор события, ключ идемпотентности   |
 | `eventType`    | string  | Ровно `bet.settled` (и совпадает с очередью)                     |
 | `eventVersion` | integer | 1 … 2147483647; версия события в рамках ставки                   |
 | `occurredAt`   | string  | ISO 8601 с временем и часовым поясом                             |
@@ -403,6 +409,38 @@ score = winAmount × exchangeRateUsd
 при settlement. Схемы обоих событий есть в Swagger (`BetSettledEventDto`,
 `BetRollbackEventDto`).
 
+### Исходный формат задания
+
+Payload — только бизнес-поля, как в тексте задания:
+
+```json
+{
+  "betId": "8c8f1e6a-93f5-4b13-9bb0-0e9d7e2a1b01",
+  "playerId": "550e8400-e29b-41d4-a716-446655440000",
+  "currency": "EUR",
+  "stake": "50.00",
+  "winAmount": "120.50",
+  "settledAt": "2026-12-10T10:00:00.000Z"
+}
+```
+
+Недостающие поля сервис берёт из сообщения AMQP:
+
+| Поле           | Откуда                                                                                                  |
+| -------------- | ------------------------------------------------------------------------------------------------------- |
+| `eventId`      | Свойство `message_id`; обязательно и должно быть UUID, иначе событие уходит в DLQ (`VALIDATION_FAILED`) |
+| `eventType`    | Очередь, из которой получено событие                                                                    |
+| `eventVersion` | Место события в жизненном цикле ставки: `bet.settled` — 1, `bet.rollback` — 2                           |
+| `occurredAt`   | Свойство `timestamp` (секунды Unix); если его нет — время получения                                     |
+
+`betId` не может быть идентификатором события: у одной ставки их несколько (settlement и
+rollback), а повтор rollback с тем же `betId` был бы неотличим от дубликата.
+
+Формат определяется по payload: есть хотя бы одно из четырёх полей расширения — это
+расширенный формат, и тогда обязательны все четыре; значения по умолчанию не подставляются.
+Без них — исходный формат. В логе обработки формат виден в поле `contract`
+(`extended` или `original`).
+
 ### Сообщение AMQP
 
 | Свойство                | Значение                                                                |
@@ -411,11 +449,18 @@ score = winAmount × exchangeRateUsd
 | `content_type`          | `application/json`                                                      |
 | `delivery_mode`         | 2 (persistent)                                                          |
 | `message_id`            | `eventId`                                                               |
+| `timestamp`             | `occurredAt` в секундах Unix                                            |
 | `correlation_id`        | идентификатор цепочки обработки; Producer по умолчанию ставит `eventId` |
 | заголовок `traceparent` | W3C Trace Context; `traceId` из него попадает в логи consumer'а         |
 
-Заголовки, которые сервис добавляет при повторе: `x-retry-attempt` (номер попытки) и
-`x-last-error-code` (код ошибки, из-за которой сообщение ушло на повтор).
+Заголовки, которые ставит сервис:
+
+| Заголовок           | Когда                                                                                  |
+| ------------------- | -------------------------------------------------------------------------------------- |
+| `x-retry-attempt`   | При повторе: номер попытки                                                             |
+| `x-last-error-code` | При повторе: код ошибки, из-за которой сообщение ушло на повтор                        |
+| `x-publish-id`      | При каждой публикации: новый UUID, связывает возврат брокера с публикацией (DEC-038)   |
+| `x-redrive-count`   | При возврате из DLQ командой `dlq:redrive`: сколько раз сообщение возвращали (DEC-041) |
 
 ## 6. Database Schema
 
@@ -469,13 +514,18 @@ score = winAmount × exchangeRateUsd
 
 ### `processed_events` — inbox
 
-| Колонка        | Тип           | Описание                                                   |
-| -------------- | ------------- | ---------------------------------------------------------- |
-| `event_id`     | `UUID` PK     | Идентификатор события, бизнес-эффект которого зафиксирован |
-| `event_type`   | `VARCHAR(50)` | `bet.settled` или `bet.rollback`                           |
-| `processed_at` | `TIMESTAMPTZ` | Время обработки                                            |
+| Колонка        | Тип           | Описание                                                                                                                    |
+| -------------- | ------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `event_id`     | `UUID` PK     | Идентификатор события, бизнес-эффект которого зафиксирован                                                                  |
+| `event_type`   | `VARCHAR(50)` | `bet.settled` или `bet.rollback`                                                                                            |
+| `payload_hash` | `CHAR(64)`    | SHA-256 бизнес-полей события (DEC-040), `CHECK` на 64 hex-символа; `NULL` у событий, обработанных до появления этой колонки |
+| `processed_at` | `TIMESTAMPTZ` | Время обработки                                                                                                             |
 
 Строка появляется в той же транзакции, что и бизнес-изменения; при откате транзакции её нет.
+Повтор `eventId` с тем же типом и тем же отпечатком содержимого — дубликат; с другим типом
+или отпечатком — `EVENT_ID_CONFLICT` (DEC-040). Отпечаток считается по бизнес-полям в
+каноническом виде: `50.00` и `50`, `13:00+03:00` и `10:00Z` дают один отпечаток; `occurredAt`
+в него не входит — это время публикации.
 
 ## 7. RabbitMQ Topology
 
@@ -499,8 +549,11 @@ bet.events (topic)
   └── bet.rollback → bet.rollback.queue
 
 временная ошибка
-  → копия в bet.events.retry с TTL = RABBITMQ_RETRY_DELAY_MS → bet.<type>.retry.queue
-  → по истечении TTL → bet.events → исходная очередь
+  → копия в bet.events.retry с routing key типа события и TTL = RABBITMQ_RETRY_DELAY_MS
+  → bet.<type>.retry.queue → по истечении TTL → bet.events → очередь своего типа
+
+PostgreSQL или публикация недоступны
+  → consumers встают на паузу, сообщение возвращается в свою очередь без расхода попытки
 
 постоянная ошибка, бизнес-конфликт или исчерпанные попытки
   → reject без requeue → bet.events.dlx → bet.events.dlq
@@ -509,11 +562,22 @@ bet.events (topic)
 Надёжность доставки:
 
 - durable exchanges и очереди, persistent-сообщения, publisher confirms;
+- каждая публикация — с флагом `mandatory`: если ни одна очередь её не приняла, брокер
+  возвращает сообщение, и публикация завершается ошибкой, а не теряется молча (DEC-038);
 - manual ACK после COMMIT; prefetch `RABBITMQ_PREFETCH` (10) на consumer;
-- повтор: копия публикуется в retry exchange и подтверждается брокером, только потом
-  подтверждается оригинал; если копия не опубликована, оригинал возвращается в очередь
-  через 1 с;
+- повтор: копия публикуется в retry exchange с routing key типа события (`bet.settled` или
+  `bet.rollback`) — не с тем ключом, с которым пришло сообщение: так в очередь своего типа
+  возвращается и событие, опубликованное в обход `bet.events`, например через default
+  exchange прямо в очередь (DEC-038). Оригинал подтверждается только после подтверждения
+  копии брокером;
 - не больше `RABBITMQ_MAX_RETRIES` повторов (по умолчанию 5 с задержкой 10 с), затем DLQ;
+- PostgreSQL недоступен — попытка не расходуется: consumers встают на паузу (basic.cancel),
+  сообщение возвращается в свою очередь, сервис проверяет базу (`SELECT 1` каждые 1–5 с) и
+  снимает паузу, когда она отвечает. Так же при сбое публикации копии для повтора: пауза до
+  восстановления публикации и топологии (DEC-037). Причина паузы — в метрике
+  `app_consumers_paused{reason}`;
+- брокер отменил подписку (очередь удалена или стала недоступна) — сервис объявляет
+  топологию заново и подписывается снова с задержкой 1–30 с (DEC-039);
 - переподключение каждые 2 с с восстановлением топологии и подписок;
 - при остановке consumers отменяются, начатая обработка завершается, неподтверждённые
   сообщения брокер доставит повторно.
@@ -530,7 +594,7 @@ Swagger UI: http://localhost:3000/api/docs, OpenAPI JSON: http://localhost:3000/
 | Заголовок `X-Request-Id` | Необязателен; принимается, если соответствует `^[\w.:-]{1,128}$`, иначе генерируется. Возвращается в ответе |
 | 200                      | `{ top, currentPlayer }`                                                                                    |
 | 400                      | `X-Player-Id` отсутствует или не UUID                                                                       |
-| 503                      | PostgreSQL недоступен                                                                                       |
+| 503                      | PostgreSQL недоступен или запрос не уложился в таймаут базы                                                 |
 | 500                      | Внутренняя ошибка (без подробностей)                                                                        |
 
 Ответ 200:
@@ -562,11 +626,11 @@ Swagger UI: http://localhost:3000/api/docs, OpenAPI JSON: http://localhost:3000/
 
 ### Служебные endpoints
 
-| Endpoint            | Порт | Назначение                                                                                                                                                             |
-| ------------------- | ---- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /health/live`  | 3000 | Процесс жив: `{"status":"ok"}`; зависимости не проверяются                                                                                                             |
-| `GET /health/ready` | 3000 | 200, если PostgreSQL отвечает, RabbitMQ подключён, consumers подписаны и остановка не идёт; иначе 503. Ответ: `{"status","checks":{"database","rabbitmq","shutdown"}}` |
-| `GET /metrics`      | 9464 | Метрики Prometheus. В Docker Compose порт не публикуется на хост: его читает только Prometheus во внутренней сети. На порту API `/metrics` нет                         |
+| Endpoint            | Порт | Назначение                                                                                                                                                                                                                                                                                                                           |
+| ------------------- | ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `GET /health/live`  | 3000 | Процесс жив: `{"status":"ok"}`; зависимости не проверяются                                                                                                                                                                                                                                                                           |
+| `GET /health/ready` | 3000 | 200, если PostgreSQL отвечает, RabbitMQ подключён, consumers подписаны и остановка не идёт; иначе 503. Пауза consumers из-за недоступной базы — не отказ RabbitMQ: её показывает `checks.database`; пауза из-за сбоя публикации — `checks.rabbitmq: down` (DEC-037). Ответ: `{"status","checks":{"database","rabbitmq","shutdown"}}` |
+| `GET /metrics`      | 9464 | Метрики Prometheus. В Docker Compose порт не публикуется на хост: его читает только Prometheus во внутренней сети. На порту API `/metrics` нет                                                                                                                                                                                       |
 
 Аутентификации у API нет: `X-Player-Id` — идентификатор игрока, а не авторизация (DEC-026).
 
@@ -587,7 +651,10 @@ Swagger UI: http://localhost:3000/api/docs, OpenAPI JSON: http://localhost:3000/
 | `LOG_LEVEL`                        | `info`               | `trace`, `debug`, `info`, `warn`, `error`, `fatal`, `silent`                                                                                      |
 | `SHUTDOWN_TIMEOUT_MS`              | `15000`              | Сколько ждать завершения начатой обработки при остановке, мс                                                                                      |
 | `DATABASE_URL`                     | — (обязательна)      | `postgresql://user:password@host:5432/db?schema=public`                                                                                           |
-| `DATABASE_POOL_MAX`                | `10`                 | Размер пула соединений (1–200)                                                                                                                    |
+| `DATABASE_POOL_MAX`                | `20`                 | Пул соединений обработки событий (1–200); не меньше 2 × `RABBITMQ_PREFETCH`: у каждого сообщения в обработке своё соединение (DEC-036)            |
+| `DATABASE_API_POOL_MAX`            | `10`                 | Отдельный пул HTTP API и readiness (1–200): обработка событий не занимает его соединения                                                          |
+| `DATABASE_LOCK_TIMEOUT_MS`         | `5000`               | `lock_timeout` соединений: сколько запрос ждёт чужую блокировку строки, мс; 0 — без ограничения                                                   |
+| `DATABASE_STATEMENT_TIMEOUT_MS`    | `10000`              | `statement_timeout` соединений: максимальная длительность одного запроса, мс; 0 — без ограничения                                                 |
 | `DATABASE_TRANSACTION_MAX_RETRIES` | `3`                  | Повторы всей транзакции при deadlock и serialization failure (0–10)                                                                               |
 | `RABBITMQ_URL`                     | — (обязательна)      | `amqp://user:password@host:5672`                                                                                                                  |
 | `RABBITMQ_PREFETCH`                | `10`                 | Сообщений в обработке на consumer (1–1000)                                                                                                        |
@@ -708,9 +775,13 @@ npm test
 npm run test:cov   # с отчётом покрытия в coverage/unit
 ```
 
-Расчёт очков, конвертация и округление, конфигурация курсов, валидация событий, переходы
-состояний ставки, сумма компенсации, политика ACK/retry/DLQ consumer'а, классификация ошибок
-БД, повтор транзакций, Producer, фильтр ошибок HTTP, метрики, очистка секретов.
+Расчёт очков, конвертация и округление, конфигурация курсов, валидация событий обоих
+форматов, переходы состояний ставки, сумма компенсации, политика ACK/retry/DLQ consumer'а,
+пауза consumers и проверка зависимостей, отпечаток события, классификация ошибок БД
+(в том числе таймауты), повтор транзакций, RabbitMQService (подтверждение каждого сообщения
+ровно один раз, возврат немаршрутизируемой публикации, отмена подписки брокером) на
+заглушке amqp-connection-manager, возврат из DLQ, readiness, Producer, фильтр ошибок HTTP,
+метрики, очистка секретов.
 
 ### Integration и E2E
 
@@ -735,13 +806,19 @@ npm run test:all   # unit, integration и E2E подряд
 Настройки — в `.env.test` (короткие задержки retry: 3 повтора по 500 мс).
 
 - **Integration** (реальный PostgreSQL): settlement и rollback, журнал, агрегат счёта,
-  повторная доставка, уникальность `eventId` и `betId`, параллельная обработка одной ставки
-  и одного игрока, повтор транзакции при настоящем deadlock, атомарность при сбоях на
-  промежуточных шагах (failpoints в тестовых репозиториях), запросы рейтинга.
+  повторная доставка, уникальность `eventId` и `betId`, повторно использованный `eventId`
+  с другим содержимым (в том числе одновременно с незафиксированным оригиналом),
+  параллельная обработка одной ставки и одного игрока, повтор транзакции при настоящем
+  deadlock, `lock_timeout` и `statement_timeout`, рейтинг при занятом пуле обработки
+  событий, атомарность при сбоях на промежуточных шагах (failpoints в тестовых
+  репозиториях), запросы рейтинга.
 - **E2E** (Producer → RabbitMQ → Consumer → PostgreSQL → Leaderboard API): полный поток
-  обоих событий, retry и DLQ, API и Swagger, изменение курса между settlement и rollback
-  (перезапуск приложения с новым курсом), observability: логи, метрики, отказ и
-  восстановление PostgreSQL и RabbitMQ через TCP-прокси.
+  обоих событий в обоих форматах, retry и DLQ, UUID в верхнем регистре, событие,
+  опубликованное прямо в очередь, немаршрутизируемая публикация, удалённая очередь и
+  удалённая retry-очередь, повтор после `lock_timeout`, возврат из DLQ, ошибки клиента в
+  API, Swagger, изменение курса между settlement и rollback (перезапуск приложения с новым
+  курсом), observability: логи, метрики, отказ и восстановление PostgreSQL (пауза consumers
+  без расхода попыток) и RabbitMQ через TCP-прокси.
 
 Обязательные сценарии §12.4 и где они проверены:
 
@@ -761,6 +838,21 @@ npm run test:all   # unit, integration и E2E подряд
 
 Тесты атомарности §21.11 (пункты 1–10) — `test/integration/atomicity.spec.ts`, проверки
 observability §22.11 — `test/e2e/observability.e2e-spec.ts`.
+
+Сценарии отказов и восстановления:
+
+| Сценарий                                                  | Тест                                                                                    |
+| --------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| Событие в исходном формате задания                        | `test/e2e/event-delivery.e2e-spec.ts`, `test/unit/events/bet-event.consumer.spec.ts`    |
+| UUID в верхнем регистре                                   | `test/e2e/event-delivery.e2e-spec.ts`, `test/unit/events/event-validation.spec.ts`      |
+| Тот же `eventId` с другим содержимым                      | `test/integration/event-identity.spec.ts`, `test/e2e/event-delivery.e2e-spec.ts`        |
+| PostgreSQL недоступен дольше всех повторов                | `test/e2e/observability.e2e-spec.ts`, `test/unit/events/consumption-guard.spec.ts`      |
+| `lock_timeout`, `statement_timeout`, отдельный пул API    | `test/integration/database-limits.spec.ts`, `test/e2e/recovery.e2e-spec.ts`             |
+| Событие, опубликованное прямо в очередь, уходит на повтор | `test/e2e/event-delivery.e2e-spec.ts`                                                   |
+| Немаршрутизируемая публикация, удалённая retry-очередь    | `test/e2e/event-delivery.e2e-spec.ts`, `test/unit/rabbitmq/rabbitmq.service.spec.ts`    |
+| Брокер отменил подписку (очередь удалена)                 | `test/e2e/event-delivery.e2e-spec.ts`, `test/unit/rabbitmq/rabbitmq.service.spec.ts`    |
+| Возврат событий из DLQ                                    | `test/e2e/recovery.e2e-spec.ts`, `test/unit/events/dead-letter-redrive.spec.ts`         |
+| Слишком большое тело запроса, неподдерживаемая кодировка  | `test/e2e/event-delivery.e2e-spec.ts`, `test/unit/common/all-exceptions.filter.spec.ts` |
 
 ### Конфигурация мониторинга
 
@@ -801,21 +893,23 @@ docker compose exec app node dist/scripts/publish-rollback.js --bet <betId> --pl
 
 Параметры `publish:settled`:
 
-| Параметр                          | По умолчанию  | Описание                                                     |
-| --------------------------------- | ------------- | ------------------------------------------------------------ |
-| `--currency`                      | `USD`         | Валюта                                                       |
-| `--stake`                         | `10.00`       | Ставка                                                       |
-| `--win`                           | `25.50`       | Выигрыш                                                      |
-| `--player`, `--bet`, `--event-id` | новые UUID    | Игрок, ставка, событие                                       |
-| `--version`                       | `1`           | `eventVersion`                                               |
-| `--occurred-at`, `--settled-at`   | текущее время | Временные метки                                              |
-| `--count N`                       | `1`           | N разных ставок с теми же параметрами                        |
-| `--repeat N`                      | `1`           | Опубликовать одно и то же событие N раз (повторная доставка) |
-| `--payload '<json>'`              | —             | Произвольный payload без проверки (для DLQ)                  |
+| Параметр                          | По умолчанию  | Описание                                                                          |
+| --------------------------------- | ------------- | --------------------------------------------------------------------------------- |
+| `--currency`                      | `USD`         | Валюта                                                                            |
+| `--stake`                         | `10.00`       | Ставка                                                                            |
+| `--win`                           | `25.50`       | Выигрыш                                                                           |
+| `--player`, `--bet`, `--event-id` | новые UUID    | Игрок, ставка, событие                                                            |
+| `--version`                       | `1`           | `eventVersion`                                                                    |
+| `--occurred-at`, `--settled-at`   | текущее время | Временные метки                                                                   |
+| `--count N`                       | `1`           | N разных ставок с теми же параметрами                                             |
+| `--repeat N`                      | `1`           | Опубликовать одно и то же событие N раз (повторная доставка)                      |
+| `--format original`               | `extended`    | Исходный формат задания: payload без полей расширения, `eventId` — в `message_id` |
+| `--payload '<json>'`              | —             | Произвольный payload без проверки (для DLQ)                                       |
 
 Параметры `publish:rollback`: `--bet` и `--player` (обязательны, из вывода
 `publish:settled`), `--event-id`, `--version` (по умолчанию `2`), `--occurred-at`, `--repeat`,
-`--payload`.
+`--format`, `--payload`. С `--format original` скрипты печатают `{ messageId, payload }` —
+то, что ушло в брокер.
 
 Сценарии:
 
@@ -828,12 +922,21 @@ BET=$(node -p 'crypto.randomUUID()'); PLAYER=$(node -p 'crypto.randomUUID()')
 npm run publish:rollback -- --bet "$BET" --player "$PLAYER"
 npm run publish:settled -- --bet "$BET" --player "$PLAYER" --win 50.00
 
+# Исходный формат задания: payload без eventId, eventType, eventVersion и occurredAt
+npm run publish:settled -- --format original --currency EUR --win 100.00
+
+# Тот же eventId с другим содержимым — EVENT_ID_CONFLICT, в DLQ
+EVENT=$(node -p 'crypto.randomUUID()')
+npm run publish:settled -- --event-id "$EVENT" --win 10.00
+npm run publish:settled -- --event-id "$EVENT" --win 999.00
+
 # Неизвестная валюта и некорректное событие — в DLQ
 npm run publish:settled -- --currency GBP
 npm run publish:settled -- --payload '{"eventType":"bet.settled","winAmount":-1}'
 ```
 
-Сообщения DLQ видны в management UI: Queues → `bet.events.dlq` → Get messages.
+Сообщения DLQ видны в management UI: Queues → `bet.events.dlq` → Get messages. Как вернуть
+их в обработку — в разделе [15](#как-вернуть-события-из-dlq).
 
 ### Seed
 
@@ -1029,51 +1132,97 @@ curl http://localhost:3000/health/ready
 Каждая ошибка имеет стабильный код (`errorCode` в логе, label `error_code` в метриках).
 Категория определяет судьбу сообщения.
 
-| Код                             | Категория       | Что происходит                                                                  | Уровень лога                         |
-| ------------------------------- | --------------- | ------------------------------------------------------------------------------- | ------------------------------------ |
-| — (дубликат `eventId`)          | Дубликат        | ACK без бизнес-эффекта, `bet_events_duplicate_total`                            | `info`                               |
-| `MALFORMED_MESSAGE`             | Постоянная      | Тело не JSON-объект → DLQ                                                       | `error`                              |
-| `EVENT_TYPE_MISMATCH`           | Постоянная      | `eventType` не совпадает с очередью → DLQ                                       | `error`                              |
-| `VALIDATION_FAILED`             | Постоянная      | Нарушены формат или обязательность полей → DLQ                                  | `error`                              |
-| `UNSUPPORTED_CURRENCY`          | Постоянная      | Валюты нет в `CURRENCY_RATES_USD` → DLQ                                         | `error`                              |
-| `SCORE_OUT_OF_RANGE`            | Постоянная      | Очки не помещаются в `NUMERIC(20,6)` → DLQ                                      | `error`                              |
-| `SCORE_INVARIANT_VIOLATION`     | Постоянная      | Счёт игрока меньше списания: транзакция откатывается → DLQ                      | `error`                              |
-| `DATABASE_CONSTRAINT_VIOLATION` | Постоянная      | Нарушено ограничение БД → DLQ                                                   | `error`                              |
-| `INVALID_STATE_TRANSITION`      | Бизнес-конфликт | Переход состояния недопустим → DLQ                                              | `warn`                               |
-| `PLAYER_MISMATCH`               | Бизнес-конфликт | `playerId` не совпадает со ставкой → DLQ                                        | `warn`                               |
-| `STALE_EVENT_VERSION`           | Бизнес-конфликт | Версия события не новее применённой → DLQ                                       | `warn`                               |
-| `BET_NOT_FOUND`                 | Временная       | Rollback раньше settlement → retry, затем DLQ                                   | `warn`, при отправке в DLQ — `error` |
-| `DATABASE_UNAVAILABLE`          | Временная       | PostgreSQL недоступен или таймаут → retry, затем DLQ                            | `error`                              |
-| `DATABASE_TRANSACTION_FAILED`   | Временная       | Deadlock или serialization failure после повторов транзакции → retry, затем DLQ | `error`                              |
-| `UNEXPECTED_ERROR`              | Временная       | Неизвестная ошибка → retry, затем DLQ                                           | `error`                              |
+| Код                             | Категория       | Что происходит                                                                                                                       | Уровень лога                         |
+| ------------------------------- | --------------- | ------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------ |
+| — (дубликат `eventId`)          | Дубликат        | ACK без бизнес-эффекта, `bet_events_duplicate_total`                                                                                 | `info`                               |
+| `MALFORMED_MESSAGE`             | Постоянная      | Тело не JSON-объект → DLQ                                                                                                            | `error`                              |
+| `EVENT_TYPE_MISMATCH`           | Постоянная      | `eventType` не совпадает с очередью → DLQ                                                                                            | `error`                              |
+| `VALIDATION_FAILED`             | Постоянная      | Нарушены формат или обязательность полей → DLQ                                                                                       | `error`                              |
+| `UNSUPPORTED_CURRENCY`          | Постоянная      | Валюты нет в `CURRENCY_RATES_USD` → DLQ                                                                                              | `error`                              |
+| `SCORE_OUT_OF_RANGE`            | Постоянная      | Очки не помещаются в `NUMERIC(20,6)` → DLQ                                                                                           | `error`                              |
+| `SCORE_INVARIANT_VIOLATION`     | Постоянная      | Счёт игрока меньше списания: транзакция откатывается → DLQ                                                                           | `error`                              |
+| `DATABASE_CONSTRAINT_VIOLATION` | Постоянная      | Нарушено ограничение БД → DLQ                                                                                                        | `error`                              |
+| `INVALID_STATE_TRANSITION`      | Бизнес-конфликт | Переход состояния недопустим → DLQ                                                                                                   | `warn`                               |
+| `PLAYER_MISMATCH`               | Бизнес-конфликт | `playerId` не совпадает со ставкой → DLQ                                                                                             | `warn`                               |
+| `STALE_EVENT_VERSION`           | Бизнес-конфликт | Версия события не новее применённой → DLQ                                                                                            | `warn`                               |
+| `EVENT_ID_CONFLICT`             | Бизнес-конфликт | `eventId` уже зарегистрирован с другим типом или содержимым: ничего не применяется → DLQ (DEC-040)                                   | `warn`                               |
+| `BET_NOT_FOUND`                 | Временная       | Rollback раньше settlement → retry, затем DLQ                                                                                        | `warn`, при отправке в DLQ — `error` |
+| `DATABASE_UNAVAILABLE`          | Зависимость     | PostgreSQL недоступен или соединение не получено: consumers на паузе, сообщение возвращается в очередь без расхода попытки (DEC-037) | `warn`                               |
+| `DATABASE_TIMEOUT`              | Временная       | Истёк `lock_timeout`, `statement_timeout` или время транзакции → retry, затем DLQ (DEC-036)                                          | `error`                              |
+| `DATABASE_TRANSACTION_FAILED`   | Временная       | Deadlock или serialization failure после повторов транзакции → retry, затем DLQ                                                      | `error`                              |
+| `UNEXPECTED_ERROR`              | Временная       | Неизвестная ошибка → retry, затем DLQ                                                                                                | `error`                              |
 
 Любая ошибка откатывает транзакцию целиком: частичного начисления не бывает, `eventId` не
 регистрируется, и повтор не считается дубликатом. Deadlock и serialization failure сначала
 повторяются внутри процесса (`DATABASE_TRANSACTION_MAX_RETRIES` раз, вся транзакция), и
 только потом сообщение уходит на retry через очередь.
 
+Недоступность PostgreSQL — свойство окружения, а не события, поэтому попытки на неё не
+тратятся: первый же отказ ставит consumers на паузу (basic.cancel — брокер больше не
+присылает сообщения), полученные сообщения возвращаются в свои очереди, сервис проверяет
+базу через `SELECT 1` (через 1, 2, 4, затем каждые 5 с) и снимает паузу, когда она отвечает.
+Так отказ любой длительности не отправляет события в DLQ. Так же сервис поступает, если не
+удалось опубликовать копию для повтора: пауза снимается, когда канал публикации снова
+работает и топология объявлена заново (DEC-037). Во время паузы в логе раз в минуту —
+`Consumers are still paused`, в метриках — `app_consumers_paused{reason="database"|"publisher"}`.
+
 ### Как разобрать сообщение в DLQ
 
-1. Алерт `DLQMessagesDetected` или панель «DLQ depth» в Grafana показывают, что сообщения
-   появились.
+1. Алерт `DLQMessagesDetected` (с метками `event_type` и `error_code`) сообщает о новых
+   сообщениях в DLQ за последние 5 минут; `DLQNotEmpty` (info) — что DLQ не разобрана больше
+   часа. Глубина DLQ — на панели «DLQ depth» в Grafana.
 2. Причина — в логе приложения по `eventId`: поля `errorCode`, `reason` (`permanent`,
    `conflict`, `retries_exhausted`) и детали (например, статус ставки и версии для
    конфликта).
 3. Само сообщение — в management UI (Queues → `bet.events.dlq` → Get messages). У сообщений
    после повторов есть заголовки `x-retry-attempt` и `x-last-error-code`, у всех —
    `x-death` от брокера.
-4. После устранения причины (например, settlement наконец опубликован) payload можно
-   опубликовать повторно: `npm run publish:rollback -- --payload '<json>'`. Повтор безопасен:
-   уже применённое событие распознается по `eventId`.
+
+### Как вернуть события из DLQ
+
+После устранения причины (например, settlement наконец опубликован или добавлен курс валюты)
+события возвращаются в их исходные очереди командой (DEC-041):
+
+```bash
+npm run dlq:redrive -- --dry-run                     # что было бы возвращено, DLQ не меняется
+npm run dlq:redrive                                  # вернуть до 100 событий
+npm run dlq:redrive -- --error-code BET_NOT_FOUND    # только с этим кодом последней ошибки
+npm run dlq:redrive -- --queue rollback --limit 10   # только из bet.rollback.queue, не больше 10
+```
+
+В контейнере: `docker compose exec app node dist/scripts/redrive-dlq.js [опции]`.
+
+| Параметр       | По умолчанию | Описание                                                                        |
+| -------------- | ------------ | ------------------------------------------------------------------------------- |
+| `--dry-run`    | —            | Только отчёт: сообщения остаются в DLQ                                          |
+| `--limit N`    | `100`        | Сколько событий вернуть, не больше                                              |
+| `--scan N`     | `10000`      | Сколько сообщений DLQ просмотреть, не больше                                    |
+| `--queue`      | все          | `settled` или `rollback` — исходная очередь                                     |
+| `--error-code` | все          | Код из заголовка `x-last-error-code` (есть у событий, которые уходили на retry) |
+
+Команда читает DLQ с ручным подтверждением, публикует каждое подходящее событие в
+`bet.events` с routing key его очереди и только после подтверждения брокером удаляет его из
+DLQ. Счётчик повторов сбрасывается, заголовок `x-redrive-count` увеличивается. Исходная
+очередь определяется по `x-death` (самая свежая запись с причиной `rejected`): у события,
+прошедшего повторы, `x-first-death-queue` указывает на retry-очередь. Неподходящие под
+фильтры события и события с неизвестной очередью остаются в DLQ. Отчёт печатается в stdout в
+виде JSON: сколько просмотрено, возвращено и оставлено, и по строке на каждое сообщение
+(без payload). Повтор безопасен: уже применённое событие распознаётся по `eventId` и
+подтверждается как дубликат.
 
 ### Ошибки HTTP
 
-| Статус | Когда                                 | Тело                                                     |
-| ------ | ------------------------------------- | -------------------------------------------------------- |
-| 400    | `X-Player-Id` отсутствует или не UUID | `{statusCode, error, message, requestId}`                |
-| 404    | Неизвестный путь                      | то же                                                    |
-| 503    | PostgreSQL недоступен                 | `message: "Service temporarily unavailable"`             |
-| 500    | Внутренняя ошибка                     | `message: "Internal server error"`, детали только в логе |
+| Статус | Когда                                                       | Тело                                                                |
+| ------ | ----------------------------------------------------------- | ------------------------------------------------------------------- |
+| 400    | `X-Player-Id` отсутствует или не UUID; тело запроса не JSON | `{statusCode, error, message, requestId}`                           |
+| 404    | Неизвестный путь                                            | то же                                                               |
+| 413    | Тело запроса больше 100 КБ                                  | `message: "Request body is too large"`                              |
+| 415    | Неподдерживаемая кодировка или charset тела                 | `message: "Unsupported content encoding"` / `"Unsupported charset"` |
+| 503    | PostgreSQL недоступен или запрос не уложился в таймаут базы | `message: "Service temporarily unavailable"`                        |
+| 500    | Внутренняя ошибка                                           | `message: "Internal server error"`, детали только в логе            |
+
+Ошибки разбора тела запроса — ошибки клиента: они получают свой статус 4xx и не считаются
+необработанными (`app_unhandled_errors_total`), в лог как ошибки сервиса не пишутся (DEC-026).
 
 `requestId` совпадает с заголовком `X-Request-Id` ответа и полем `requestId` в логе запроса.
 
@@ -1082,26 +1231,30 @@ curl http://localhost:3000/health/ready
 Правила — `docker/prometheus/alerts.yml`, тесты — `docker/prometheus/alerts.test.yml`.
 Пороги стартовые, демонстрационные.
 
-| Алерт                        | Severity           | Условие                                                             |
-| ---------------------------- | ------------------ | ------------------------------------------------------------------- |
-| `ApplicationDown`            | critical           | Prometheus не может собрать метрики приложения 1 мин                |
-| `PostgresDown`               | critical           | PostgreSQL недоступен для экспортера или для приложения 1 мин       |
-| `RabbitMQDown`               | critical           | RabbitMQ недоступен для Prometheus или для приложения 1 мин         |
-| `ConsumerUnavailable`        | critical           | Нет consumers на `bet.settled.queue` или `bet.rollback.queue` 2 мин |
-| `QueueBacklogHigh`           | warning / critical | Больше 1 000 / 10 000 ready-сообщений 5 мин                         |
-| `DLQMessagesDetected`        | warning            | В `bet.events.dlq` есть сообщения 1 мин                             |
-| `EventProcessingErrorsHigh`  | warning / critical | Больше 5% / 25% событий с ошибкой 5 мин (без `BET_NOT_FOUND`)       |
-| `EventProcessingLatencyHigh` | warning            | p95 > 1 с или p99 > 2.5 с 5 мин                                     |
-| `DatabaseDeadlocksDetected`  | warning            | Новые deadlocks за 5 мин                                            |
-| `DatabasePoolExhausted`      | critical           | Пул заполнен и есть ожидающие запросы 1 мин                         |
-| `HighApiErrorRate`           | warning / critical | Больше 1% / 5% ответов 5xx 5 мин                                    |
-| `HighApiLatency`             | warning            | p95 ответа API > 500 мс 5 мин                                       |
-| `DiskSpaceLow`               | warning / critical | Свободного места меньше 3× / 1.5× `disk_free_limit` RabbitMQ        |
+| Алерт                        | Severity           | Условие                                                                                           |
+| ---------------------------- | ------------------ | ------------------------------------------------------------------------------------------------- |
+| `ApplicationDown`            | critical           | Prometheus не может собрать метрики приложения 1 мин                                              |
+| `PostgresDown`               | critical           | PostgreSQL недоступен (экспортер отвечает и сообщает `pg_up = 0`) или недоступен приложению 1 мин |
+| `PostgresExporterDown`       | warning            | postgres_exporter не отвечает 1 мин: метрики PostgreSQL не собираются, но это не отказ базы       |
+| `RabbitMQDown`               | critical           | RabbitMQ недоступен для Prometheus или для приложения 1 мин                                       |
+| `ConsumerUnavailable`        | critical           | Нет consumers на `bet.settled.queue` или `bet.rollback.queue` (или очереди нет) 2 мин             |
+| `QueueBacklogHigh`           | warning / critical | Больше 1 000 / 10 000 ready-сообщений 5 мин                                                       |
+| `DLQMessagesDetected`        | warning            | В DLQ отправлены новые события за 5 мин; метки `event_type`, `error_code`                         |
+| `DLQNotEmpty`                | info               | В `bet.events.dlq` остаются сообщения больше часа                                                 |
+| `EventProcessingErrorsHigh`  | warning / critical | Больше 5% / 25% событий с ошибкой 5 мин (без `BET_NOT_FOUND`)                                     |
+| `EventProcessingLatencyHigh` | warning            | p95 > 1 с или p99 > 2.5 с 5 мин                                                                   |
+| `DatabaseDeadlocksDetected`  | warning            | Новые deadlocks за 5 мин                                                                          |
+| `DatabasePoolExhausted`      | critical           | Пул (`events` или `api`) заполнен и есть ожидающие запросы 1 мин                                  |
+| `HighApiErrorRate`           | warning / critical | Больше 1% / 5% ответов 5xx 5 мин                                                                  |
+| `HighApiLatency`             | warning            | p95 ответа API > 500 мс 5 мин                                                                     |
+| `DiskSpaceLow`               | warning / critical | Свободного места меньше 3× / 1.5× `disk_free_limit` RabbitMQ                                      |
 
 Alertmanager группирует уведомления по `alertname`, `severity`, `service`, подавляет
 вторичные алерты при отказе приложения, PostgreSQL или RabbitMQ и warning при critical того
-же алерта. Демонстрационный получатель пишет уведомления в лог:
-`docker compose logs -f alert-receiver`. Адрес получателя задаётся `ALERT_WEBHOOK_URL`.
+же алерта. При отказе PostgreSQL подавляется и `ConsumerUnavailable`: consumers на это время
+сами встают на паузу. `DLQNotEmpty` (info) показывается только в интерфейсе Alertmanager.
+Демонстрационный получатель пишет уведомления в лог: `docker compose logs -f alert-receiver`.
+Адрес получателя задаётся `ALERT_WEBHOOK_URL`.
 
 ## 16. Known Limitations
 
@@ -1112,8 +1265,20 @@ Alertmanager группирует уведомления по `alertname`, `seve
   сроку нет. Её можно добавить, если источник гарантирует, что старые события не
   доставляются повторно.
 - **Окно ожидания rollback ограничено.** Rollback, пришедший раньше settlement, ждёт
-  `RABBITMQ_MAX_RETRIES × RABBITMQ_RETRY_DELAY_MS` (по умолчанию ~50 с), затем уходит в DLQ
-  и требует повторной публикации вручную. Таблицы ожидающих rollback нет (DEC-017).
+  `RABBITMQ_MAX_RETRIES × RABBITMQ_RETRY_DELAY_MS` (по умолчанию ~50 с), затем уходит в DLQ;
+  вернуть его можно командой `npm run dlq:redrive -- --error-code BET_NOT_FOUND`. Таблицы
+  ожидающих rollback нет (DEC-017).
+- **Код ошибки есть не у всех сообщений DLQ.** Событие, отклонённое с первой попытки
+  (постоянная ошибка или конфликт), RabbitMQ отправляет в DLQ без изменений — без заголовка
+  `x-last-error-code`. Код ошибки есть в логе и в метрике `bet_event_dlq_total`; фильтр
+  `--error-code` команды `dlq:redrive` выбирает только события, которые уходили на повтор.
+- **Пауза не считает попытки.** Если событие само рвёт соединение с PostgreSQL (например,
+  его запрос роняет серверный процесс базы), оно после каждой паузы будет возвращаться в
+  очередь, а не в DLQ. На это укажут повторяющиеся `Consumers paused` в логе и
+  `app_consumers_paused`.
+- **Отпечаток старых событий неизвестен.** У событий, обработанных до появления
+  `payload_hash`, отпечатка нет: повтор их `eventId` с другим содержимым считается
+  дубликатом, а не конфликтом (DEC-040).
 - **Порядок событий.** Защита построена на `eventVersion` для последовательности
   settlement → rollback. Немонотонные версии от источника или settlement после rollback
   той же ставки обрабатываются как конфликт и попадают в DLQ (DEC-009).

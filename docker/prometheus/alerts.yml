@@ -20,10 +20,12 @@ groups:
           summary: "Tournament Betting application is down"
           description: "Prometheus cannot scrape {{ $labels.instance }} for more than 1 minute."
 
+      # Только наблюдения самой базы: pg_up от postgres_exporter и проверка из приложения.
+      # Недоступный exporter — отдельный алерт PostgresExporterDown: сама база при этом может
+      # работать, и ложный critical заглушал бы через inhibit_rules реальные проблемы.
       - alert: PostgresDown
         expr: >-
           pg_up{job="postgres"} == 0
-          or up{job="postgres"} == 0
           or app_dependency_up{job="tournament-betting", dependency="postgres"} == 0
         for: 1m
         labels:
@@ -32,6 +34,16 @@ groups:
         annotations:
           summary: "PostgreSQL is unavailable"
           description: "PostgreSQL is not reachable from {{ $labels.job }} ({{ $labels.instance }}) for more than 1 minute."
+
+      - alert: PostgresExporterDown
+        expr: up{job="postgres"} == 0
+        for: 1m
+        labels:
+          severity: warning
+          service: tournament-betting
+        annotations:
+          summary: "postgres_exporter is down"
+          description: "Prometheus cannot scrape {{ $labels.instance }} for more than 1 minute: database metrics (pg_up, deadlocks) are not collected. PostgreSQL availability is still checked by the application (app_dependency_up)."
 
       - alert: RabbitMQDown
         expr: >-
@@ -45,15 +57,20 @@ groups:
           summary: "RabbitMQ is unavailable"
           description: "RabbitMQ is not reachable from {{ $labels.job }} ({{ $labels.instance }}) for more than 1 minute."
 
+      # Очереди нет вовсе (удалена) — серии тоже нет: это ловит absent(). Consumers на паузе
+      # из-за недоступной зависимости (DEC-037) тоже дают 0 — причину показывает app_consumers_paused.
       - alert: ConsumerUnavailable
-        expr: rabbitmq_queue_consumers{queue=~"bet\\.settled\\.queue|bet\\.rollback\\.queue"} == 0
+        expr: >-
+          rabbitmq_queue_consumers{queue=~"bet\\.settled\\.queue|bet\\.rollback\\.queue"} == 0
+          or absent(rabbitmq_queue_consumers{job="rabbitmq", queue="bet.settled.queue"})
+          or absent(rabbitmq_queue_consumers{job="rabbitmq", queue="bet.rollback.queue"})
         for: 2m
         labels:
           severity: critical
           service: tournament-betting
         annotations:
           summary: "No active consumers on {{ $labels.queue }}"
-          description: "Queue {{ $labels.queue }} has had no consumers for more than 2 minutes; bet events are not processed."
+          description: "Queue {{ $labels.queue }} has had no consumers (or does not exist) for more than 2 minutes; bet events are not processed. If the application paused its consumers, app_consumers_paused shows the reason."
 
   - name: queues
     rules:
@@ -77,15 +94,26 @@ groups:
           summary: "Backlog is critical in {{ $labels.queue }}"
           description: "{{ $labels.queue }} has {{ $value }} ready messages (threshold 10000) for more than 5 minutes."
 
+      # Новые сообщения в DLQ, а не уровень очереди: каждый новый случай даёт уведомление,
+      # алерт сам разрешается через 5 минут без новых. Уровень — DLQNotEmpty (info, без push).
       - alert: DLQMessagesDetected
-        expr: rabbitmq_queue_messages{queue="bet.events.dlq"} > 0
-        for: 1m
+        expr: sum by (event_type, error_code) (increase(bet_event_dlq_total{job="tournament-betting"}[5m])) > 0
         labels:
           severity: warning
           service: tournament-betting
         annotations:
-          summary: "Messages detected in the dead-letter queue"
-          description: "{{ $value }} message(s) in bet.events.dlq need investigation (see errorCode in the application logs)."
+          summary: "Events sent to the dead-letter queue"
+          description: "New {{ $labels.event_type }} events with errorCode {{ $labels.error_code }} were sent to bet.events.dlq in the last 5 minutes. See the application logs; after fixing the cause return them with npm run dlq:redrive."
+
+      - alert: DLQNotEmpty
+        expr: rabbitmq_queue_messages{queue="bet.events.dlq"} > 0
+        for: 1h
+        labels:
+          severity: info
+          service: tournament-betting
+        annotations:
+          summary: "The dead-letter queue is not empty"
+          description: "{{ $value }} message(s) have stayed in bet.events.dlq for more than 1 hour. Investigate them, then return them with npm run dlq:redrive or remove them."
 
   - name: event-processing
     rules:
@@ -154,18 +182,19 @@ groups:
           summary: "Deadlocks detected in database {{ $labels.datname }}"
           description: "New deadlocks in the last 5 minutes. Transactions are retried as a whole, but the lock order should be reviewed."
 
+      # Пулы events (обработка событий) и api (рейтинг, readiness) — отдельно (DEC-036).
       - alert: DatabasePoolExhausted
         expr: >-
           database_pool_connections{state="waiting"} > 0
-          and on (job, instance)
-          database_pool_connections{state="total"} >= on (job, instance) database_pool_max_connections
+          and on (job, instance, pool)
+          database_pool_connections{state="total"} >= on (job, instance, pool) database_pool_max_connections
         for: 1m
         labels:
           severity: critical
           service: tournament-betting
         annotations:
-          summary: "Database connection pool is exhausted"
-          description: "All pool connections of {{ $labels.instance }} are busy and requests are waiting for more than 1 minute."
+          summary: "Database connection pool {{ $labels.pool }} is exhausted"
+          description: "All connections of the {{ $labels.pool }} pool of {{ $labels.instance }} are busy and requests are waiting for more than 1 minute."
 
   - name: leaderboard-api
     rules:

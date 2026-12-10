@@ -90,6 +90,8 @@ describe('MetricsService', () => {
         'le',
         'operation',
         'outcome',
+        'pool',
+        'reason',
         'source',
         'state',
         'status_code',

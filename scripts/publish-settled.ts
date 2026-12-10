@@ -5,7 +5,11 @@
  *   npm run publish:settled -- --player <uuid> --bet <uuid> --stake 10 --win 25.50
  *   npm run publish:settled -- --repeat 3              # одно событие трижды (идемпотентность)
  *   npm run publish:settled -- --count 5               # пять разных ставок
+ *   npm run publish:settled -- --format original       # исходный формат задания (DEC-016)
  *   npm run publish:settled -- --payload '{"eventType":"bet.settled"}'  # некорректное событие → DLQ
+ *
+ * --format original публикует payload без eventId, eventType, eventVersion и occurredAt:
+ * eventId передаётся в AMQP messageId, время события — в AMQP timestamp.
  *
  * В контейнере: docker compose exec app node dist/scripts/publish-settled.js [опции]
  * Опубликованные события печатаются в stdout в виде JSON.
@@ -16,6 +20,7 @@ import { ConfigModule } from '@nestjs/config';
 
 import {
   CliLogModule,
+  parseChoiceOption,
   parseCliArgs,
   parseIntegerOption,
   parseJsonOption,
@@ -27,7 +32,10 @@ import { ROUTING_KEYS } from '../src/infrastructure/rabbitmq/rabbitmq.constants'
 import { RabbitMQModule } from '../src/infrastructure/rabbitmq/rabbitmq.module';
 import { RabbitMQService } from '../src/infrastructure/rabbitmq/rabbitmq.service';
 import type { BetSettledEvent } from '../src/modules/events/interfaces/bet-event.interface';
-import { BetEventProducer } from '../src/modules/events/producers/bet-event.producer';
+import {
+  BetEventProducer,
+  EVENT_FORMATS,
+} from '../src/modules/events/producers/bet-event.producer';
 
 const CONNECTION_TIMEOUT_MS = 10_000;
 
@@ -60,6 +68,7 @@ const { values } = parseCliArgs({
     'settled-at': { type: 'string' },
     count: { type: 'string' },
     repeat: { type: 'string' },
+    format: { type: 'string' },
     payload: { type: 'string' },
   },
   strict: true,
@@ -69,6 +78,7 @@ void runCli(PublishSettledModule, async (app) => {
   await app.get(RabbitMQService).waitForConnection(CONNECTION_TIMEOUT_MS);
   const producer = app.get(BetEventProducer);
   const repeat = parseIntegerOption('repeat', values.repeat, 1);
+  const format = parseChoiceOption('format', values.format, EVENT_FORMATS, 'extended');
 
   if (values.payload !== undefined) {
     const payload = parseJsonOption('payload', values.payload);
@@ -95,12 +105,20 @@ void runCli(PublishSettledModule, async (app) => {
       settledAt: values['settled-at'],
     });
     for (let attempt = 0; attempt < repeat; attempt += 1) {
-      await producer.publish(event);
+      await producer.publish(event, { format });
     }
     events.push(event);
   }
-  print(events.length === 1 ? events[0] : events);
+  const printed = events.map((event) => describePublished(event, format));
+  print(printed.length === 1 ? printed[0] : printed);
 });
+
+/** Исходный формат: payload без полей расширения и messageId, по которому сервис узнает событие. */
+function describePublished(event: BetSettledEvent, format: string): unknown {
+  return format === 'original'
+    ? { messageId: event.eventId, payload: BetEventProducer.original(event) }
+    : event;
+}
 
 function print(value: unknown): void {
   process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);

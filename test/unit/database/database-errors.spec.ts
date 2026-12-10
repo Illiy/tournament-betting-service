@@ -80,8 +80,39 @@ describe('database error classification', () => {
       undefined,
       'unavailable',
     ],
-    ['a transaction timeout', adapterError({}, 'P2028'), undefined, 'unavailable'],
+    // lock_timeout, statement_timeout и idle_in_transaction_session_timeout (DEC-036).
+    [
+      'a lock timeout',
+      adapterError({
+        originalCode: '55P03',
+        originalMessage: 'canceling statement due to lock timeout',
+        kind: 'postgres',
+        code: '55P03',
+      }),
+      '55P03',
+      'timeout',
+    ],
+    [
+      'a statement timeout',
+      adapterError({
+        originalCode: '57014',
+        originalMessage: 'canceling statement due to statement timeout',
+        kind: 'postgres',
+        code: '57014',
+      }),
+      '57014',
+      'timeout',
+    ],
+    [
+      'an idle-in-transaction timeout',
+      adapterError({ originalCode: '25P03', kind: 'postgres', code: '25P03' }),
+      '25P03',
+      'timeout',
+    ],
+    // Истёк таймаут самой интерактивной транзакции: база доступна.
+    ['an expired transaction', adapterError({}, 'P2028'), undefined, 'timeout'],
     ['a pool timeout', adapterError({}, 'P2024'), undefined, 'unavailable'],
+    ['an operations timeout', adapterError({}, 'P1008'), undefined, 'timeout'],
     [
       'a write conflict without SQLSTATE',
       adapterError({}, 'P2034'),
@@ -100,6 +131,25 @@ describe('database error classification', () => {
     expect(isRetryableTransactionError(error)).toBe(kind === 'transaction-conflict');
   });
 
+  // За maxWait не удалось получить соединение для транзакции: пул исчерпан или база недоступна.
+  it('treats a transaction that could not start as unavailable', () => {
+    const error = new Prisma.PrismaClientKnownRequestError(
+      'Transaction API error: Unable to start a transaction in the given time.',
+      { code: 'P2028', clientVersion: '7.10.1' },
+    );
+    expect(classifyDatabaseError(error)).toBe('unavailable');
+  });
+
+  // Ошибки node-postgres без кода: соединение не получено или оборвалось.
+  it.each([
+    'timeout exceeded when trying to connect',
+    'Connection terminated unexpectedly',
+    'Connection terminated due to connection timeout',
+    'Client has encountered a connection error and is not queryable',
+  ])('treats the pg error "%s" as unavailable', (message) => {
+    expect(classifyDatabaseError(new Error(message))).toBe('unavailable');
+  });
+
   it('treats a client that cannot connect as unavailable', () => {
     const error = new Prisma.PrismaClientInitializationError(
       "Can't reach database server",
@@ -110,12 +160,22 @@ describe('database error classification', () => {
 
   it.each([
     [{ code: '40P01' }, 'transaction-conflict'],
-    [{ code: 'ECONNREFUSED' }, 'other'],
     [{ code: '08001' }, 'unavailable'],
     [{ code: '23503' }, 'constraint'],
+    [{ code: '55P03' }, 'timeout'],
   ])('reads the SQLSTATE of a node-postgres error %j', (fields, kind) => {
     expect(classifyDatabaseError(Object.assign(new Error('pg'), fields))).toBe(kind);
   });
+
+  // Сетевые ошибки Node.js — не SQLSTATE, хотя EPIPE тоже пять заглавных букв.
+  it.each(['ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EHOSTUNREACH', 'ENOTFOUND', 'EPIPE'])(
+    'treats the network error %s as unavailable',
+    (code) => {
+      const error = Object.assign(new Error('connect failed'), { code });
+      expect(sqlStateOf(error)).toBeUndefined();
+      expect(classifyDatabaseError(error)).toBe('unavailable');
+    },
+  );
 
   it.each([new Error('boom'), 'text', null, undefined, { code: 42 }])(
     'does not guess on %p',

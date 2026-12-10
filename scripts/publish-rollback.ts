@@ -3,9 +3,11 @@
  *
  *   npm run publish:rollback -- --bet <betId> --player <playerId>
  *   npm run publish:rollback -- --bet <betId> --player <playerId> --repeat 2   # повторная доставка
+ *   npm run publish:rollback -- --bet <betId> --player <playerId> --format original  # исходный формат
  *   npm run publish:rollback -- --payload '{"eventType":"bet.rollback"}'       # некорректное событие → DLQ
  *
  * betId и playerId берутся из вывода publish:settled. По умолчанию eventVersion = 2.
+ * --format original публикует только betId и playerId: eventId передаётся в AMQP messageId (DEC-016).
  * В контейнере: docker compose exec app node dist/scripts/publish-rollback.js [опции]
  */
 
@@ -14,6 +16,7 @@ import { ConfigModule } from '@nestjs/config';
 
 import {
   CliLogModule,
+  parseChoiceOption,
   parseCliArgs,
   parseIntegerOption,
   parseJsonOption,
@@ -24,7 +27,10 @@ import { LoggerModule } from '../src/infrastructure/logger/logger.module';
 import { ROUTING_KEYS } from '../src/infrastructure/rabbitmq/rabbitmq.constants';
 import { RabbitMQModule } from '../src/infrastructure/rabbitmq/rabbitmq.module';
 import { RabbitMQService } from '../src/infrastructure/rabbitmq/rabbitmq.service';
-import { BetEventProducer } from '../src/modules/events/producers/bet-event.producer';
+import {
+  BetEventProducer,
+  EVENT_FORMATS,
+} from '../src/modules/events/producers/bet-event.producer';
 
 const CONNECTION_TIMEOUT_MS = 10_000;
 
@@ -52,6 +58,7 @@ const { values } = parseCliArgs({
     version: { type: 'string' },
     'occurred-at': { type: 'string' },
     repeat: { type: 'string' },
+    format: { type: 'string' },
     payload: { type: 'string' },
   },
   strict: true,
@@ -61,6 +68,7 @@ void runCli(PublishRollbackModule, async (app) => {
   await app.get(RabbitMQService).waitForConnection(CONNECTION_TIMEOUT_MS);
   const producer = app.get(BetEventProducer);
   const repeat = parseIntegerOption('repeat', values.repeat, 1);
+  const format = parseChoiceOption('format', values.format, EVENT_FORMATS, 'extended');
 
   if (values.payload !== undefined) {
     const payload = parseJsonOption('payload', values.payload);
@@ -83,9 +91,14 @@ void runCli(PublishRollbackModule, async (app) => {
     occurredAt: values['occurred-at'],
   });
   for (let attempt = 0; attempt < repeat; attempt += 1) {
-    await producer.publish(event);
+    await producer.publish(event, { format });
   }
-  print(event);
+  // Исходный формат: payload без полей расширения и messageId, по которому сервис узнает событие.
+  print(
+    format === 'original'
+      ? { messageId: event.eventId, payload: BetEventProducer.original(event) }
+      : event,
+  );
 });
 
 function print(value: unknown): void {

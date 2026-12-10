@@ -74,6 +74,22 @@ export function parseIntegerOption(
   return Number(value);
 }
 
+/** Значение из фиксированного набора. */
+export function parseChoiceOption<T extends string>(
+  name: string,
+  value: string | undefined,
+  choices: readonly T[],
+  fallback: T,
+): T {
+  if (value === undefined) {
+    return fallback;
+  }
+  if (!(choices as readonly string[]).includes(value)) {
+    throw new Error(`--${name} must be one of: ${choices.join(', ')}`);
+  }
+  return value as T;
+}
+
 /** JSON из аргумента командной строки (произвольный payload для проверки валидации и DLQ). */
 export function parseJsonOption(name: string, value: string): unknown {
   try {

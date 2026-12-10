@@ -64,6 +64,22 @@ export class BusinessConflictError extends EventProcessingError {
   }
 }
 
+/**
+ * eventId уже зарегистрирован в inbox для события с другим типом или содержимым (DEC-040).
+ * Это не повторная доставка, а ошибка источника: исходный эффект не меняется, событие — в DLQ.
+ */
+export class EventIdConflictError extends EventProcessingError {
+  readonly category = 'conflict' as const;
+
+  constructor(eventId: string, registeredEventType: string) {
+    super(
+      ErrorCode.EVENT_ID_CONFLICT,
+      'eventId is already registered for an event with different content',
+      { eventId, registeredEventType },
+    );
+  }
+}
+
 /** Ставка для rollback не найдена: settlement ещё не обработан (§9.4). */
 export class BetNotFoundError extends EventProcessingError {
   readonly category = 'retryable' as const;

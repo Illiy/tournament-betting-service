@@ -87,6 +87,8 @@ model PlayerScore {
 model ProcessedEvent {
   eventId     String   @id @map("event_id") @db.Uuid
   eventType   String   @map("event_type") @db.VarChar(50)
+  /// SHA-256 бизнес-полей события (DEC-040); NULL у событий, обработанных до появления отпечатка.
+  payloadHash String?  @map("payload_hash") @db.Char(64)
   processedAt DateTime @default(now()) @map("processed_at") @db.Timestamptz(6)
 
   ledgerEntry ScoreLedgerEntry?

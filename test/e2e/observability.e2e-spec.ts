@@ -1,7 +1,10 @@
 import { randomUUID } from 'node:crypto';
 
 import { ErrorCode } from '../../src/common/exceptions/error-codes';
-import { QUEUES } from '../../src/infrastructure/rabbitmq/rabbitmq.constants';
+import {
+  BET_EVENTS_DEAD_LETTER_QUEUE,
+  QUEUES,
+} from '../../src/infrastructure/rabbitmq/rabbitmq.constants';
 import {
   type LeaderboardSnapshot,
   LeaderboardRepository,
@@ -247,7 +250,7 @@ describe('Observability', () => {
     }
   });
 
-  it('reports a PostgreSQL outage in readiness and metrics and recovers after it', async () => {
+  it('pauses the consumers during a PostgreSQL outage and loses no event and no attempt', async () => {
     await waitForReadiness(200, { database: 'up', rabbitmq: 'up' });
     const connectionErrors = await metric('database_connection_errors_total');
     const retryLabels = { event_type: 'bet.settled', error_code: ErrorCode.DATABASE_UNAVAILABLE };
@@ -262,18 +265,36 @@ describe('Observability', () => {
       // Обрыв открытых соединений пула виден в отдельной метрике.
       expect(await metric('database_connection_errors_total')).toBeGreaterThan(connectionErrors);
 
-      // API отвечает 503 без деталей, событие уходит на retry, а не теряется.
+      // API отвечает 503 без деталей.
       const api = await e2e.http.get('/api/v1/leaderboard').set('X-Player-Id', uuid());
       expect(api.status).toBe(503);
       expect(api.body).toMatchObject({ message: 'Service temporarily unavailable' });
+
+      // Событие получено, транзакция не началась: consumers встают на паузу (DEC-037),
+      // событие возвращается в свою очередь без расхода попытки.
       const event = settledEvent({ winAmount: '33.00' });
       await e2e.producer.publish(event);
-      await waitForMetric('bet_event_retry_total', retryLabels, (value) => value >= retries + 1);
+      await waitForMetric('app_consumers_paused', { reason: 'database' }, (value) => value === 1);
+      await eventually(async () => {
+        expect(await broker.consumers(QUEUES.settled)).toBe(0);
+        expect(await broker.depth(QUEUES.settled)).toBe(1);
+      });
+      expect(e2e.logs.withMessage('Consumers paused', { reason: 'database' })).toHaveLength(1);
+
+      // Отказ длиннее всего бюджета повторов (3 × 500 мс): событие не уходит ни в retry, ни в DLQ.
+      await sleep(4_000);
+      expect(await broker.depth(QUEUES.settled)).toBe(1);
+      expect(await broker.depth(BET_EVENTS_DEAD_LETTER_QUEUE)).toBe(0);
+      expect(await metric('bet_event_retry_total', retryLabels)).toBe(retries);
 
       await postgres.restore();
       await waitForReadiness(200, { database: 'up', rabbitmq: 'up' });
       await e2e.waitForScore(event.playerId, '33.000000');
+      expect(await metric('app_consumers_paused', { reason: 'database' })).toBe(0);
       expect(await metric('app_ready')).toBe(1);
+      expect(await broker.consumers(QUEUES.settled)).toBe(1);
+      expect(await metric('bet_event_retry_total', retryLabels)).toBe(retries);
+      expect(e2e.logs.withMessage('Database is available again')).toHaveLength(1);
     } finally {
       await postgres.restore().catch(() => undefined);
     }

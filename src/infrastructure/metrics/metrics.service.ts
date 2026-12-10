@@ -1,6 +1,8 @@
 import { Injectable } from '@nestjs/common';
 import { collectDefaultMetrics, Counter, Gauge, Histogram, Registry } from '@prometheus-io/client';
 
+import { ErrorCode } from '../../common/exceptions/error-codes';
+
 /**
  * Метрики приложения (§22.3, §22.4).
  *
@@ -32,12 +34,20 @@ export const RABBITMQ_ERROR_KINDS = [
   'connect_failed',
   'channel_error',
   'publish_failed',
+  // Брокер вернул публикацию: нет очереди для routing key (mandatory, DEC-038).
+  'publish_unroutable',
   'ack_failed',
+  // Брокер отменил подписку consumer'а: очередь удалена или недоступна (DEC-039).
+  'consumer_cancelled',
 ] as const;
 export type RabbitMQErrorKind = (typeof RABBITMQ_ERROR_KINDS)[number];
 
 /** Источник необработанной ошибки: label source метрики app_unhandled_errors_total. */
 const UNHANDLED_ERROR_SOURCES = ['http', 'consumer', 'process'] as const;
+
+/** Причина паузы consumers: label reason метрики app_consumers_paused (DEC-037). */
+export const CONSUMER_PAUSE_REASONS = ['database', 'publisher'] as const;
+export type ConsumerPauseReason = (typeof CONSUMER_PAUSE_REASONS)[number];
 
 @Injectable()
 export class MetricsService {
@@ -175,6 +185,13 @@ export class MetricsService {
     registers: [this.registry],
   });
 
+  readonly consumersPaused = new Gauge({
+    name: 'app_consumers_paused',
+    help: '1 while consumers are paused for the given reason (database or publisher unavailable)',
+    labelNames: ['reason'] as const,
+    registers: [this.registry],
+  });
+
   readonly ready = new Gauge({
     name: 'app_ready',
     help: '1 when GET /health/ready reports the application as ready',
@@ -190,14 +207,15 @@ export class MetricsService {
 
   readonly databasePoolConnections = new Gauge({
     name: 'database_pool_connections',
-    help: 'PostgreSQL connection pool: total, idle and waiting clients',
-    labelNames: ['state'] as const,
+    help: 'PostgreSQL connection pools (events, api): total, idle and waiting clients',
+    labelNames: ['pool', 'state'] as const,
     registers: [this.registry],
   });
 
   readonly databasePoolMaxConnections = new Gauge({
     name: 'database_pool_max_connections',
-    help: 'Configured size of the PostgreSQL connection pool',
+    help: 'Configured size of each PostgreSQL connection pool (events, api)',
+    labelNames: ['pool'] as const,
     registers: [this.registry],
   });
 
@@ -222,6 +240,19 @@ export class MetricsService {
     }
     for (const source of UNHANDLED_ERROR_SOURCES) {
       this.unhandledErrors.inc({ source }, 0);
+    }
+    for (const reason of CONSUMER_PAUSE_REASONS) {
+      this.consumersPaused.set({ reason }, 0);
+    }
+    // Счётчики с кодом ошибки — тоже с нуля для каждого известного кода: алерт DLQMessagesDetected
+    // считает increase() и иначе не увидел бы первое сообщение после старта (DEC-030).
+    for (const eventType of EVENT_TYPE_LABELS) {
+      for (const errorCode of Object.values(ErrorCode)) {
+        const labels = { event_type: eventType, error_code: errorCode };
+        this.betEventsFailed.inc(labels, 0);
+        this.betEventRetries.inc(labels, 0);
+        this.betEventDeadLettered.inc(labels, 0);
+      }
     }
 
     // Гистограммы тоже: если серия появляется сразу с ненулевыми bucket'ами, rate() по ним

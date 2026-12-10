@@ -26,6 +26,7 @@ import {
   runCli,
 } from '../src/common/utils/cli.util';
 import { configModuleOptions } from '../src/config/configuration';
+import type { Prisma } from '../src/infrastructure/database/generated/prisma/client';
 import { PrismaService } from '../src/infrastructure/database/prisma.service';
 import { LoggerModule } from '../src/infrastructure/logger/logger.module';
 import { RabbitMQModule } from '../src/infrastructure/rabbitmq/rabbitmq.module';
@@ -40,6 +41,8 @@ const CONNECTION_TIMEOUT_MS = 10_000;
 // объявлении модуля. Явно заданный LOG_LEVEL (LOG_LEVEL=info npm run ...) имеет приоритет.
 process.env.LOG_LEVEL ??= 'warn';
 const DATABASE_BATCH_SIZE = 50_000;
+const SEED_TRANSACTION_MAX_WAIT_MS = 10_000;
+const SEED_TRANSACTION_TIMEOUT_MS = 10 * 60_000;
 
 /** Валюты и размеры выигрышей для режима rabbitmq: все валюты должны быть в CURRENCY_RATES_USD. */
 const SAMPLE_WINS: ReadonlyArray<{ currency: string; min: number; max: number; scale: number }> = [
@@ -136,9 +139,22 @@ if (values.mode === 'database') {
 /**
  * Одна транзакция: N игроков по одной рассчитанной ставке в USD (курс 1, очки = выигрыш).
  * Данные согласованы так же, как при обработке событий: сумма ledger = player_scores.
+ *
+ * Пакет вставляется одним запросом, который может идти дольше statement_timeout сервиса
+ * (DATABASE_STATEMENT_TIMEOUT_MS): для этой транзакции ограничение снимается.
  */
 async function seedDatabaseBatch(prisma: PrismaService, size: number): Promise<void> {
-  await prisma.$executeRaw`
+  await prisma.$transaction(
+    async (tx) => {
+      await tx.$executeRawUnsafe('SET LOCAL statement_timeout = 0');
+      await insertBatch(tx, size);
+    },
+    { maxWait: SEED_TRANSACTION_MAX_WAIT_MS, timeout: SEED_TRANSACTION_TIMEOUT_MS },
+  );
+}
+
+async function insertBatch(tx: Prisma.TransactionClient, size: number): Promise<void> {
+  await tx.$executeRaw`
     WITH generated AS MATERIALIZED (
         SELECT
             gen_random_uuid() AS bet_id,

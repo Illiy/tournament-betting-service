@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+
 import {
   Inject,
   Injectable,
@@ -8,13 +10,17 @@ import {
 } from '@nestjs/common';
 import type { ConfigType } from '@nestjs/config';
 import amqp, { type AmqpConnectionManager, type ChannelWrapper } from 'amqp-connection-manager';
-import type { Channel, ConfirmChannel, ConsumeMessage, Options } from 'amqplib';
+import type { Channel, ConfirmChannel, ConsumeMessage, Message, Options } from 'amqplib';
 import { InjectPinoLogger, PinoLogger } from 'nestjs-pino';
 
 import { appConfig } from '../../config/configuration';
 import { describeError, redactCredentials } from '../../common/utils/sanitize.util';
 import { sleep } from '../../common/utils/sleep.util';
-import { MetricsService, type RabbitMQErrorKind } from '../metrics/metrics.service';
+import {
+  type ConsumerPauseReason,
+  MetricsService,
+  type RabbitMQErrorKind,
+} from '../metrics/metrics.service';
 import {
   BET_EVENTS_EXCHANGE,
   BET_EVENTS_RETRY_EXCHANGE,
@@ -23,34 +29,49 @@ import {
 } from './rabbitmq.constants';
 import { assertTopology } from './rabbitmq.topology';
 
-/** Подтверждение сообщения в том канале, из которого оно получено. */
+/** Подтверждение сообщения в том канале, из которого оно получено. Повторный вызов игнорируется. */
 export interface MessageControls {
   /** Успешная обработка (после COMMIT) или дубликат. */
   ack(): void;
   /** Reject без requeue: брокер отправит сообщение в DLX → DLQ. */
   reject(): void;
-  /** Вернуть сообщение в очередь (только при сбое публикации в retry). */
+  /**
+   * Вернуть сообщение в очередь. Только когда consumers уже на паузе (PostgreSQL или
+   * публикация недоступны, DEC-037): без паузы это был бы горячий цикл (§21.10).
+   */
   requeue(): void;
 }
 
 export type MessageHandler = (message: ConsumeMessage, controls: MessageControls) => Promise<void>;
+
+/** Состояние подписок процесса: для readiness (§22.5). */
+export type ConsumerState = 'active' | 'paused' | 'inactive';
 
 interface ConsumerRegistration {
   queue: string;
   handler: MessageHandler;
   wrapper: ChannelWrapper;
   setup: (channel: ConfirmChannel) => Promise<void>;
-  /** Текущий канал и consumer tag; пусто, пока подписка не активна. */
+  /** Текущий канал; пусто, пока канал не открыт. */
+  channel?: ConfirmChannel;
+  /** Активная подписка; пусто, пока подписки нет. */
   active?: { channel: Channel; consumerTag: string };
+  /** Канал, на котором идёт подписка: защита от двойного consume. */
+  subscribingOn?: Channel;
+  /** Повторная подписка после отмены брокером. */
+  resubscribeTimer?: NodeJS.Timeout;
+  resubscribeAttempt: number;
 }
 
 export interface RetryPublication {
+  /** Routing key типа события: копия возвращается в очередь своего типа (DEC-038). */
+  routingKey: string;
   attempt: number;
   delayMs: number;
   errorCode: string;
 }
 
-/** Свойства AMQP-сообщения, которые переносятся в копию для retry (в amqplib они типизированы как any). */
+/** Свойства AMQP-сообщения, которые переносятся в копию (в amqplib они типизированы как any). */
 interface AmqpMessageProperties {
   contentType?: string;
   contentEncoding?: string;
@@ -61,18 +82,35 @@ interface AmqpMessageProperties {
   timestamp?: number;
 }
 
+/** Брокер вернул публикацию с mandatory: нет очереди, привязанной к routing key (DEC-038). */
+export class UnroutableMessageError extends Error {
+  constructor(
+    readonly exchange: string,
+    readonly routingKey: string,
+  ) {
+    super(`Message to exchange "${exchange}" with routing key "${routingKey}" was not routed`);
+    this.name = 'UnroutableMessageError';
+  }
+}
+
 const HEARTBEAT_SECONDS = 15;
 const RECONNECT_SECONDS = 2;
 const PUBLISH_TIMEOUT_MS = 10_000;
 const REQUEUE_DELAY_MS = 1_000;
+const RESUBSCRIBE_BASE_DELAY_MS = 1_000;
+const RESUBSCRIBE_MAX_DELAY_MS = 30_000;
+
+/** Заголовки, которые не переносятся в повторную публикацию: брокер или publish() ставят их сами. */
+const REPUBLISH_DROPPED_HEADERS: readonly string[] = [...BROKER_DEATH_HEADERS, HEADERS.publishId];
 
 /**
- * Подключение к RabbitMQ: каналы, топология, публикация с publisher confirms,
+ * Подключение к RabbitMQ: каналы, топология, публикация с publisher confirms и mandatory,
  * consumers с ручным подтверждением и ограниченным prefetch (§8.2),
- * корректное закрытие при остановке приложения.
+ * пауза consumers по запросу (DEC-037), корректное закрытие при остановке.
  *
  * Соединение восстанавливается автоматически; при каждом переподключении
- * заново объявляется топология и возобновляются подписки.
+ * заново объявляется топология и возобновляются подписки. Подписку, отменённую
+ * брокером (например, очередь удалена), сервис восстанавливает сам (DEC-039).
  */
 @Injectable()
 export class RabbitMQService implements OnModuleInit, OnModuleDestroy, OnApplicationShutdown {
@@ -80,6 +118,10 @@ export class RabbitMQService implements OnModuleInit, OnModuleDestroy, OnApplica
   private publisher?: ChannelWrapper;
   private readonly consumers: ConsumerRegistration[] = [];
   private readonly inFlight = new Set<Promise<void>>();
+  private readonly pauseReasons = new Set<ConsumerPauseReason>();
+  /** publishId публикаций, которые брокер вернул как немаршрутизируемые. */
+  private readonly returned = new Set<string>();
+  private blocked = false;
   private stopping = false;
 
   constructor(
@@ -94,7 +136,10 @@ export class RabbitMQService implements OnModuleInit, OnModuleDestroy, OnApplica
       heartbeatIntervalInSeconds: HEARTBEAT_SECONDS,
       reconnectTimeInSeconds: RECONNECT_SECONDS,
     });
-    connection.on('connect', () => this.logger.info('RabbitMQ connection established'));
+    connection.on('connect', () => {
+      this.blocked = false;
+      this.logger.info('RabbitMQ connection established');
+    });
     connection.on('disconnect', ({ err }) => {
       this.countError('connection_lost');
       this.logger.warn({ ...describeError(err) }, 'RabbitMQ connection lost, reconnecting');
@@ -103,13 +148,17 @@ export class RabbitMQService implements OnModuleInit, OnModuleDestroy, OnApplica
       this.countError('connect_failed');
       this.logger.warn({ ...describeError(err) }, 'RabbitMQ connection attempt failed');
     });
-    connection.on('blocked', ({ reason }) =>
+    connection.on('blocked', ({ reason }) => {
+      this.blocked = true;
       this.logger.warn(
         { reason: redactCredentials(String(reason)) },
         'RabbitMQ connection blocked by broker',
-      ),
-    );
-    connection.on('unblocked', () => this.logger.info('RabbitMQ connection unblocked'));
+      );
+    });
+    connection.on('unblocked', () => {
+      this.blocked = false;
+      this.logger.info('RabbitMQ connection unblocked');
+    });
 
     this.connection = connection;
     this.publisher = connection.createChannel({
@@ -117,7 +166,12 @@ export class RabbitMQService implements OnModuleInit, OnModuleDestroy, OnApplica
       confirm: true,
       json: false,
       publishTimeout: PUBLISH_TIMEOUT_MS,
-      setup: (channel: ConfirmChannel) => assertTopology(channel),
+      setup: async (channel: ConfirmChannel) => {
+        // basic.return приходит раньше подтверждения той же публикации: к моменту
+        // разрешения publish() возврат уже записан (DEC-038).
+        channel.on('return', (message: Message) => this.onReturned(message));
+        await assertTopology(channel);
+      },
     });
     this.publisher.on('error', (error) => {
       this.countError('channel_error');
@@ -137,6 +191,19 @@ export class RabbitMQService implements OnModuleInit, OnModuleDestroy, OnApplica
     );
   }
 
+  /** Подписки активны, на паузе по запросу или (хотя бы одна) потеряны. */
+  consumerState(): ConsumerState {
+    if (this.pauseReasons.size > 0) {
+      return 'paused';
+    }
+    return this.isConsuming() ? 'active' : 'inactive';
+  }
+
+  /** Причины текущей паузы consumers. */
+  pausedFor(): ConsumerPauseReason[] {
+    return [...this.pauseReasons];
+  }
+
   /** Ждёт готовности канала публикации (используют CLI-скрипты). */
   async waitForConnection(timeoutMs: number): Promise<void> {
     const publisher = this.requirePublisher();
@@ -144,8 +211,9 @@ export class RabbitMQService implements OnModuleInit, OnModuleDestroy, OnApplica
   }
 
   /**
-   * Публикует сообщение и ждёт publisher confirm: промис разрешается,
-   * только когда брокер принял сообщение (§8.2).
+   * Публикует сообщение и ждёт publisher confirm: промис разрешается, только когда брокер
+   * принял сообщение (§8.2) и доставил его хотя бы в одну очередь. Немаршрутизируемая
+   * публикация (mandatory) — ошибка UnroutableMessageError, а не тихая потеря (DEC-038).
    */
   async publish(
     exchange: string,
@@ -153,16 +221,27 @@ export class RabbitMQService implements OnModuleInit, OnModuleDestroy, OnApplica
     content: Buffer,
     options: Options.Publish,
   ): Promise<void> {
+    const publishId = randomUUID();
     try {
       await this.requirePublisher().publish(exchange, routingKey, content, {
         ...options,
+        headers: {
+          ...(options.headers as Record<string, unknown>),
+          [HEADERS.publishId]: publishId,
+        },
+        mandatory: true,
         persistent: true,
         timeout: PUBLISH_TIMEOUT_MS,
       });
     } catch (error) {
       // Брокер не подтвердил публикацию (nack, таймаут, канал закрыт): вызывающий решает, что дальше.
+      this.returned.delete(publishId);
       this.countError('publish_failed');
       throw error;
+    }
+    if (this.returned.delete(publishId)) {
+      this.countError('publish_unroutable');
+      throw new UnroutableMessageError(exchange, routingKey);
     }
   }
 
@@ -173,33 +252,74 @@ export class RabbitMQService implements OnModuleInit, OnModuleDestroy, OnApplica
 
   /**
    * Отправляет копию сообщения в очередь отложенного повтора с per-message TTL.
-   * После истечения TTL брокер вернёт её в исходную очередь (§8.1).
+   * После истечения TTL брокер вернёт её в bet.events с тем же routing key (§8.1).
+   * Routing key — канонический для типа события, а не ключ, с которым сообщение пришло:
+   * опубликованное в обход bet.events сообщение иначе не попало бы в retry-очередь (DEC-038).
    */
   async publishRetry(message: ConsumeMessage, retry: RetryPublication): Promise<void> {
-    const headers: Record<string, unknown> = { ...(message.properties.headers ?? {}) };
-    for (const header of BROKER_DEATH_HEADERS) {
-      delete headers[header];
-    }
+    const headers = republishedHeaders(message);
     headers[HEADERS.retryAttempt] = retry.attempt;
     headers[HEADERS.lastErrorCode] = retry.errorCode;
 
-    const properties = message.properties as AmqpMessageProperties;
-    await this.publish(BET_EVENTS_RETRY_EXCHANGE, message.fields.routingKey, message.content, {
-      contentType: properties.contentType,
-      contentEncoding: properties.contentEncoding,
-      messageId: properties.messageId,
-      correlationId: properties.correlationId,
-      type: properties.type,
-      appId: properties.appId,
-      timestamp: properties.timestamp,
+    await this.publish(BET_EVENTS_RETRY_EXCHANGE, retry.routingKey, message.content, {
+      ...republishedProperties(message),
       expiration: String(retry.delayMs),
       headers,
     });
   }
 
   /**
+   * Отдельный канал amqplib для служебных операций (чтение DLQ командой dlq:redrive),
+   * закрывает вызывающий код. Не ChannelWrapper: delivery tag действителен только в канале,
+   * где сообщение получено, а обёртка после обрыва подменила бы канал новым — ack старого
+   * тега закрыл бы его, а без канала ack молча ничего не делает. На закрытом канале операции
+   * завершаются ошибкой, а неподтверждённые сообщения брокер сам возвращает в очередь.
+   */
+  async openChannel(timeoutMs: number): Promise<ConfirmChannel> {
+    await this.waitForConnection(timeoutMs);
+    const connection = this.requireConnection().connection;
+    if (!connection) {
+      throw new Error('RabbitMQ connection is not established');
+    }
+    const channel = await withTimeout(
+      connection.createConfirmChannel(),
+      timeoutMs,
+      'RabbitMQ channel open timeout',
+    );
+    // Без обработчика ошибка канала (например, PRECONDITION_FAILED) завершила бы процесс.
+    channel.on('error', (error: unknown) => {
+      this.countError('channel_error');
+      this.logger.error({ ...describeError(error) }, 'RabbitMQ service channel error');
+    });
+    try {
+      await withTimeout(assertTopology(channel), timeoutMs, 'RabbitMQ topology check timeout');
+    } catch (error) {
+      await channel.close().catch(() => undefined);
+      throw error;
+    }
+    return channel;
+  }
+
+  /**
+   * Публикация снова возможна: соединение и канал открыты, брокер не блокирует
+   * публикацию, топология на месте (заново объявляется: удалённая очередь или привязка
+   * восстанавливаются). Используется перед снятием паузы 'publisher' (DEC-037).
+   */
+  async checkPublisher(timeoutMs: number): Promise<void> {
+    const publisher = this.requirePublisher();
+    await withTimeout(publisher.waitForConnect(), timeoutMs, 'RabbitMQ publisher is not connected');
+    if (this.blocked) {
+      throw new Error('RabbitMQ connection is blocked by the broker');
+    }
+    const channel = this.consumers.find((consumer) => consumer.channel)?.channel;
+    if (channel) {
+      await withTimeout(assertTopology(channel), timeoutMs, 'RabbitMQ topology check timeout');
+    }
+  }
+
+  /**
    * Подписка на очередь с manual acknowledgements и ограниченным prefetch.
-   * Подписка восстанавливается при переподключении.
+   * Подписка восстанавливается при переподключении и после отмены брокером.
    */
   async consume(queue: string, handler: MessageHandler): Promise<void> {
     const connection = this.requireConnection();
@@ -208,27 +328,21 @@ export class RabbitMQService implements OnModuleInit, OnModuleDestroy, OnApplica
       handler,
       wrapper: connection.createChannel({ name: `consumer:${queue}`, confirm: true, json: false }),
       setup: () => Promise.resolve(),
+      resubscribeAttempt: 0,
     };
 
     registration.setup = async (channel: ConfirmChannel) => {
-      await assertTopology(channel);
-      await channel.prefetch(this.config.rabbitmq.prefetch);
-      const { consumerTag } = await channel.consume(
-        queue,
-        (message) => {
-          if (message) {
-            this.dispatch(registration, channel, message);
-          }
-        },
-        { noAck: false },
-      );
-      registration.active = { channel, consumerTag };
+      registration.channel = channel;
+      registration.active = undefined;
       channel.once('close', () => {
-        if (registration.active?.channel === channel) {
+        if (registration.channel === channel) {
+          registration.channel = undefined;
           registration.active = undefined;
         }
       });
-      this.logger.info({ queue, prefetch: this.config.rabbitmq.prefetch }, 'Consumer subscribed');
+      await assertTopology(channel);
+      await channel.prefetch(this.config.rabbitmq.prefetch);
+      await this.subscribe(registration);
     };
 
     registration.wrapper.on('error', (error) => {
@@ -237,6 +351,43 @@ export class RabbitMQService implements OnModuleInit, OnModuleDestroy, OnApplica
     });
     this.consumers.push(registration);
     await registration.wrapper.addSetup(registration.setup);
+  }
+
+  /**
+   * Останавливает приём новых сообщений всеми consumers (basic.cancel). Сообщения, уже
+   * полученные процессом, обрабатываются как обычно. Пауза снимается, когда сняты все причины.
+   */
+  async pauseConsuming(reason: ConsumerPauseReason): Promise<void> {
+    if (this.pauseReasons.has(reason)) {
+      return;
+    }
+    this.pauseReasons.add(reason);
+    this.metrics?.consumersPaused.set({ reason }, 1);
+    this.logger.warn({ reason, reasons: [...this.pauseReasons] }, 'Consumers paused');
+    await Promise.all(this.consumers.map((consumer) => this.unsubscribe(consumer)));
+  }
+
+  /** Снимает причину паузы; когда причин не осталось, consumers снова подписываются. */
+  async resumeConsuming(reason: ConsumerPauseReason): Promise<void> {
+    if (!this.pauseReasons.delete(reason)) {
+      return;
+    }
+    this.metrics?.consumersPaused.set({ reason }, 0);
+    if (this.pauseReasons.size > 0 || this.stopping) {
+      return;
+    }
+    this.logger.info({ reason }, 'Consumers resumed');
+    await Promise.all(
+      this.consumers.map((consumer) =>
+        this.subscribe(consumer).catch((error: unknown) => {
+          this.logger.warn(
+            { queue: consumer.queue, ...describeError(error) },
+            'Failed to resume consumer, retrying',
+          );
+          this.scheduleResubscribe(consumer);
+        }),
+      ),
+    );
   }
 
   /**
@@ -251,19 +402,10 @@ export class RabbitMQService implements OnModuleInit, OnModuleDestroy, OnApplica
     }
     this.logger.info({ inFlight: this.inFlight.size }, 'Graceful shutdown: stopping consumers');
     for (const consumer of this.consumers) {
+      clearTimeout(consumer.resubscribeTimer);
+      consumer.resubscribeTimer = undefined;
       await consumer.wrapper.removeSetup(consumer.setup).catch(() => undefined);
-      const active = consumer.active;
-      if (active) {
-        await active.channel
-          .cancel(active.consumerTag)
-          .catch((error: unknown) =>
-            this.logger.warn(
-              { queue: consumer.queue, ...describeError(error) },
-              'Failed to cancel consumer',
-            ),
-          );
-        consumer.active = undefined;
-      }
+      await this.unsubscribe(consumer);
     }
     await this.drain(this.config.shutdownTimeoutMs);
     this.logger.info('Graceful shutdown: consumers stopped');
@@ -279,6 +421,121 @@ export class RabbitMQService implements OnModuleInit, OnModuleDestroy, OnApplica
     this.logger.info('RabbitMQ connection closed');
   }
 
+  /** Подписывается на текущем канале, если подписки нет, нет паузы и не идёт остановка. */
+  private async subscribe(registration: ConsumerRegistration): Promise<void> {
+    const channel = registration.channel;
+    if (
+      !channel ||
+      this.stopping ||
+      this.pauseReasons.size > 0 ||
+      registration.active?.channel === channel ||
+      registration.subscribingOn === channel
+    ) {
+      return;
+    }
+    registration.subscribingOn = channel;
+    try {
+      const tag: { value?: string } = {};
+      const { consumerTag } = await channel.consume(
+        registration.queue,
+        (message) => {
+          if (message === null) {
+            this.onCancelledByBroker(registration, tag.value);
+            return;
+          }
+          this.dispatch(registration, channel, message);
+        },
+        { noAck: false },
+      );
+      tag.value = consumerTag;
+      registration.active = { channel, consumerTag };
+      registration.resubscribeAttempt = 0;
+      this.logger.info(
+        { queue: registration.queue, prefetch: this.config.rabbitmq.prefetch },
+        'Consumer subscribed',
+      );
+    } finally {
+      if (registration.subscribingOn === channel) {
+        registration.subscribingOn = undefined;
+      }
+    }
+    // Пауза или остановка начались, пока шла подписка: сразу отменяем её.
+    if (this.stopping || this.pauseReasons.size > 0) {
+      await this.unsubscribe(registration);
+    }
+  }
+
+  private async unsubscribe(registration: ConsumerRegistration): Promise<void> {
+    const active = registration.active;
+    if (!active) {
+      return;
+    }
+    registration.active = undefined;
+    await active.channel
+      .cancel(active.consumerTag)
+      .catch((error: unknown) =>
+        this.logger.warn(
+          { queue: registration.queue, ...describeError(error) },
+          'Failed to cancel consumer',
+        ),
+      );
+  }
+
+  /**
+   * Брокер отменил подписку (basic.cancel): очередь удалена или недоступна.
+   * Без этой обработки процесс считал бы себя подписанным и не получал сообщений (DEC-039).
+   */
+  private onCancelledByBroker(registration: ConsumerRegistration, consumerTag?: string): void {
+    if (registration.active && registration.active.consumerTag !== consumerTag) {
+      return; // Отмена старой подписки, уже заменённой новой.
+    }
+    registration.active = undefined;
+    this.countError('consumer_cancelled');
+    this.logger.warn(
+      { queue: registration.queue },
+      'Consumer cancelled by the broker, resubscribing',
+    );
+    this.scheduleResubscribe(registration);
+  }
+
+  /**
+   * Повторная подписка с экспоненциальной задержкой: топология объявляется заново
+   * (удалённая очередь создаётся), затем consumer подписывается. Если канал закрыт,
+   * подписку восстановит setup при переоткрытии канала.
+   */
+  private scheduleResubscribe(registration: ConsumerRegistration): void {
+    if (this.stopping || registration.resubscribeTimer) {
+      return;
+    }
+    const delayMs = Math.min(
+      RESUBSCRIBE_MAX_DELAY_MS,
+      RESUBSCRIBE_BASE_DELAY_MS * 2 ** registration.resubscribeAttempt,
+    );
+    registration.resubscribeAttempt += 1;
+    registration.resubscribeTimer = setTimeout(() => {
+      registration.resubscribeTimer = undefined;
+      void this.resubscribe(registration);
+    }, delayMs);
+    registration.resubscribeTimer.unref();
+  }
+
+  private async resubscribe(registration: ConsumerRegistration): Promise<void> {
+    const channel = registration.channel;
+    if (!channel || this.stopping || this.pauseReasons.size > 0 || registration.active) {
+      return;
+    }
+    try {
+      await assertTopology(channel);
+      await this.subscribe(registration);
+    } catch (error) {
+      this.logger.warn(
+        { queue: registration.queue, ...describeError(error) },
+        'Failed to resubscribe consumer, retrying',
+      );
+      this.scheduleResubscribe(registration);
+    }
+  }
+
   private dispatch(
     registration: ConsumerRegistration,
     channel: Channel,
@@ -290,27 +547,55 @@ export class RabbitMQService implements OnModuleInit, OnModuleDestroy, OnApplica
       return;
     }
 
+    // Каждое сообщение подтверждается ровно один раз: повторный ack/nack того же
+    // delivery tag брокер считает ошибкой протокола и закрывает канал.
+    let settled = false;
+    // Отложенный возврат в очередь: обработка считается завершённой, когда NACK отправлен.
+    let pendingRequeue: Promise<void> | undefined;
+    const once = (action: () => void): void => {
+      if (!settled) {
+        settled = true;
+        action();
+      }
+    };
+    const queue = registration.queue;
     const controls: MessageControls = {
-      ack: () => this.settle(registration.queue, () => channel.ack(message)),
-      reject: () => this.settle(registration.queue, () => channel.nack(message, false, false)),
-      requeue: () => {
-        void sleep(REQUEUE_DELAY_MS).then(() =>
-          this.settle(registration.queue, () => channel.nack(message, false, true)),
-        );
-      },
+      ack: () => once(() => this.settle(queue, () => channel.ack(message))),
+      reject: () => once(() => this.settle(queue, () => channel.nack(message, false, false))),
+      requeue: () =>
+        once(() => {
+          // Задержка — защита от быстрого цикла, если пауза почему-то не остановила доставку.
+          // Во время остановки ждать незачем: новых доставок процесс уже не получит.
+          pendingRequeue = sleep(this.stopping ? 0 : REQUEUE_DELAY_MS).then(() =>
+            this.settle(queue, () => channel.nack(message, false, true)),
+          );
+        }),
     };
 
     const task = registration
       .handler(message, controls)
+      .then(() => {
+        if (!settled) {
+          this.metrics?.unhandledErrors.inc({ source: 'consumer' });
+          this.logger.error(
+            { queue },
+            'Consumer finished without settling the message, sent to DLQ',
+          );
+          controls.reject();
+        }
+      })
       .catch((error: unknown) => {
         // Обработчик сам решает судьбу сообщения; сюда попадают только ошибки программы.
+        // Сообщение уходит в DLQ, а не обратно в очередь: иначе ошибка повторялась бы
+        // бесконечно (§21.10). Из DLQ его можно вернуть командой dlq:redrive (DEC-041).
         this.metrics?.unhandledErrors.inc({ source: 'consumer' });
         this.logger.error(
-          { queue: registration.queue, ...describeError(error) },
-          'Unhandled consumer error',
+          { queue, ...describeError(error) },
+          'Unhandled consumer error, message sent to DLQ',
         );
-        controls.requeue();
+        controls.reject();
       })
+      .then(() => pendingRequeue)
       .finally(() => this.inFlight.delete(task));
     this.inFlight.add(task);
   }
@@ -326,6 +611,21 @@ export class RabbitMQService implements OnModuleInit, OnModuleDestroy, OnApplica
         'Channel closed before acknowledgement, message will be redelivered',
       );
     }
+  }
+
+  private onReturned(message: Message): void {
+    const publishId: unknown = message.properties.headers?.[HEADERS.publishId];
+    if (typeof publishId === 'string') {
+      this.returned.add(publishId);
+    }
+    this.logger.warn(
+      {
+        exchange: message.fields.exchange,
+        routingKey: message.fields.routingKey,
+        replyCode: (message.fields as { replyCode?: number }).replyCode,
+      },
+      'Message returned by the broker: no queue is bound to the routing key',
+    );
   }
 
   private async drain(timeoutMs: number): Promise<void> {
@@ -363,6 +663,29 @@ export class RabbitMQService implements OnModuleInit, OnModuleDestroy, OnApplica
     }
     return this.publisher;
   }
+}
+
+/** Заголовки сообщения для повторной публикации: без служебных заголовков брокера и publish(). */
+export function republishedHeaders(message: Message): Record<string, unknown> {
+  const headers: Record<string, unknown> = { ...(message.properties.headers ?? {}) };
+  for (const header of REPUBLISH_DROPPED_HEADERS) {
+    delete headers[header];
+  }
+  return headers;
+}
+
+/** Свойства сообщения, которые сохраняются при повторной публикации. */
+export function republishedProperties(message: Message): Options.Publish {
+  const properties = message.properties as AmqpMessageProperties;
+  return {
+    contentType: properties.contentType,
+    contentEncoding: properties.contentEncoding,
+    messageId: properties.messageId,
+    correlationId: properties.correlationId,
+    type: properties.type,
+    appId: properties.appId,
+    timestamp: properties.timestamp,
+  };
 }
 
 function safely(action: () => void): void {

@@ -18,7 +18,14 @@ describe('loadAppConfig', () => {
       metricsPort: 9464,
       logLevel: 'info',
       shutdownTimeoutMs: 15000,
-      database: { url: REQUIRED.DATABASE_URL, poolMax: 10, transactionMaxRetries: 3 },
+      database: {
+        url: REQUIRED.DATABASE_URL,
+        poolMax: 20,
+        apiPoolMax: 10,
+        lockTimeoutMs: 5000,
+        statementTimeoutMs: 10000,
+        transactionMaxRetries: 3,
+      },
       rabbitmq: { url: REQUIRED.RABBITMQ_URL, prefetch: 10, maxRetries: 5, retryDelayMs: 10000 },
     });
     expect([...config.currencyRates.keys()]).toEqual(['USD', 'EUR']);
@@ -28,15 +35,34 @@ describe('loadAppConfig', () => {
     const config = loadAppConfig({
       ...REQUIRED,
       PORT: '8080',
-      DATABASE_POOL_MAX: '25',
+      DATABASE_POOL_MAX: '100',
+      DATABASE_API_POOL_MAX: '4',
+      DATABASE_LOCK_TIMEOUT_MS: '0',
+      DATABASE_STATEMENT_TIMEOUT_MS: '30000',
       RABBITMQ_PREFETCH: '50',
       RABBITMQ_RETRY_DELAY_MS: '2500',
     });
 
     expect(config.port).toBe(8080);
-    expect(config.database.poolMax).toBe(25);
+    expect(config.database.poolMax).toBe(100);
+    expect(config.database.apiPoolMax).toBe(4);
+    expect(config.database.lockTimeoutMs).toBe(0);
+    expect(config.database.statementTimeoutMs).toBe(30000);
     expect(config.rabbitmq.prefetch).toBe(50);
     expect(config.rabbitmq.retryDelayMs).toBe(2500);
+  });
+
+  // DEC-036: каждое сообщение в обработке держит соединение, consumers два.
+  it('requires an events pool of at least 2 x RABBITMQ_PREFETCH connections', () => {
+    expect(() =>
+      loadAppConfig({ ...REQUIRED, DATABASE_POOL_MAX: '19', RABBITMQ_PREFETCH: '10' }),
+    ).toThrow(
+      '"DATABASE_POOL_MAX" must be at least 2 × RABBITMQ_PREFETCH (20): every message in flight needs its own connection',
+    );
+    expect(
+      loadAppConfig({ ...REQUIRED, DATABASE_POOL_MAX: '20', RABBITMQ_PREFETCH: '10' }).database
+        .poolMax,
+    ).toBe(20);
   });
 
   it.each([
@@ -50,6 +76,15 @@ describe('loadAppConfig', () => {
     [{ LOG_LEVEL: 'verbose' }, '"LOG_LEVEL" must be one of'],
     [{ NODE_ENV: 'staging' }, '"NODE_ENV" must be one of'],
     [{ DATABASE_POOL_MAX: '0' }, '"DATABASE_POOL_MAX" must be greater than or equal to 1'],
+    [{ DATABASE_API_POOL_MAX: '0' }, '"DATABASE_API_POOL_MAX" must be greater than or equal to 1'],
+    [
+      { DATABASE_LOCK_TIMEOUT_MS: '-1' },
+      '"DATABASE_LOCK_TIMEOUT_MS" must be greater than or equal to 0',
+    ],
+    [
+      { DATABASE_STATEMENT_TIMEOUT_MS: '1.5' },
+      '"DATABASE_STATEMENT_TIMEOUT_MS" must be an integer',
+    ],
     [{ RABBITMQ_MAX_RETRIES: '1.5' }, '"RABBITMQ_MAX_RETRIES" must be an integer'],
   ])('rejects %j', (change, message) => {
     expect(() => loadAppConfig({ ...REQUIRED, ...change })).toThrow(message);

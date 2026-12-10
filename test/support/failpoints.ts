@@ -6,8 +6,10 @@ import {
   type NewLedgerEntry,
   ScoreLedgerRepository,
 } from '../../src/modules/bets/score-ledger.repository';
-import type { BetEventType } from '../../src/modules/events/interfaces/bet-event.interface';
-import { ProcessedEventsRepository } from '../../src/modules/events/processed-events.repository';
+import {
+  type InboxEntry,
+  ProcessedEventsRepository,
+} from '../../src/modules/events/processed-events.repository';
 
 /*
  * Тестовые failpoints (§21.11): подклассы настоящих репозиториев, которые подменяются
@@ -25,12 +27,8 @@ export async function raiseDatabaseError(tx: TransactionClient): Promise<never> 
 
 /** Ошибка сразу после регистрации события в processed_events. */
 export class FailAfterClaimRepository extends ProcessedEventsRepository {
-  override async claim(
-    tx: TransactionClient,
-    eventId: string,
-    eventType: BetEventType,
-  ): Promise<boolean> {
-    const claimed = await super.claim(tx, eventId, eventType);
+  override async claim(tx: TransactionClient, entry: InboxEntry): Promise<boolean> {
+    const claimed = await super.claim(tx, entry);
     if (claimed) {
       await raiseDatabaseError(tx);
     }

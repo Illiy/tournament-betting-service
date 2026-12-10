@@ -14,6 +14,8 @@ export enum ErrorCode {
   INVALID_STATE_TRANSITION = 'INVALID_STATE_TRANSITION',
   PLAYER_MISMATCH = 'PLAYER_MISMATCH',
   STALE_EVENT_VERSION = 'STALE_EVENT_VERSION',
+  // Тот же eventId пришёл с другим содержимым (DEC-040).
+  EVENT_ID_CONFLICT = 'EVENT_ID_CONFLICT',
 
   // Нарушение инварианта баланса при DEBIT (§21.5).
   SCORE_INVARIANT_VIOLATION = 'SCORE_INVARIANT_VIOLATION',
@@ -22,7 +24,10 @@ export enum ErrorCode {
   BET_NOT_FOUND = 'BET_NOT_FOUND',
 
   // Ошибки инфраструктуры.
+  // PostgreSQL недоступен: consumers ждут базу, попытка не расходуется (DEC-037).
   DATABASE_UNAVAILABLE = 'DATABASE_UNAVAILABLE',
+  // Истёк lock_timeout, statement_timeout или таймаут транзакции (DEC-036).
+  DATABASE_TIMEOUT = 'DATABASE_TIMEOUT',
   DATABASE_TRANSACTION_FAILED = 'DATABASE_TRANSACTION_FAILED',
   DATABASE_CONSTRAINT_VIOLATION = 'DATABASE_CONSTRAINT_VIOLATION',
   UNEXPECTED_ERROR = 'UNEXPECTED_ERROR',

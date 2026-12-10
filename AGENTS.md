@@ -10,7 +10,12 @@
 Модульный монолит NestJS. PostgreSQL — источник истины, RabbitMQ — только доставка событий.
 
 - Consumer (`src/modules/events/consumers`) разбирает и проверяет сообщение и решает его
-  судьбу (ACK, retry, DLQ). Бизнес-правил в consumers нет.
+  судьбу (ACK, retry, DLQ). Бизнес-правил в consumers нет. Событие принимается в двух
+  форматах: расширенном и исходном формате задания (DEC-016).
+- `ConsumptionGuard` (`src/modules/events`) ставит consumers на паузу, пока недоступны
+  PostgreSQL или публикация в RabbitMQ, и снимает её после проверки (DEC-037).
+- `DeadLetterRedriveService` (`src/modules/events`) возвращает события из DLQ в их очереди:
+  команда `npm run dlq:redrive` (DEC-041).
 - Handler (`src/modules/events/handlers`) открывает транзакцию, регистрирует `eventId`
   в inbox `processed_events` и вызывает `BetsService`.
 - `BetsService` (`src/modules/bets`) меняет ставку, журнал `score_ledger` и агрегат
@@ -19,7 +24,8 @@
 - `ScoringService` (`src/modules/scoring`) — единственное место расчёта и округления очков.
 - `LeaderboardRepository` (`src/modules/leaderboard`) — SQL рейтинга, одна read-only
   транзакция `REPEATABLE READ` на ответ.
-- `src/infrastructure` — PostgreSQL (Prisma, `TransactionRunner`), RabbitMQ, логи, метрики.
+- `src/infrastructure` — PostgreSQL (Prisma, два пула соединений, `TransactionRunner`),
+  RabbitMQ, логи, метрики.
 
 Гарантия: at-least-once доставка, effectively-once бизнес-эффект для каждого `eventId`.
 Не заявляйте exactly-once доставку.
@@ -36,7 +42,7 @@
 | `src/modules/<module>`                                      | Бизнес-модули: `bets`, `scoring`, `events`, `leaderboard`                                                     |
 | `src/health`                                                | Liveness и readiness                                                                                          |
 | `prisma/schema.prisma`                                      | Схема БД                                                                                                      |
-| `scripts/`                                                  | CLI: публикация событий, seed                                                                                 |
+| `scripts/`                                                  | CLI: публикация событий, seed, возврат событий из DLQ                                                         |
 | `test/unit`, `test/integration`, `test/e2e`, `test/support` | Тесты и их инфраструктура                                                                                     |
 | `docker/`                                                   | Конфигурация PostgreSQL, RabbitMQ, Prometheus, Alertmanager, Grafana                                          |
 
@@ -117,6 +123,16 @@
   целиком — не повторяйте отдельные запросы.
 - Нарушение инварианта — исключение, которое откатывает всю транзакцию. Не «чините» данные
   молча.
+- Пулов два (DEC-036): `PrismaService` сам — пул `events` для транзакций обработки событий,
+  `prisma.api` — пул `api` только для чтения в HTTP API и readiness
+  (`TransactionRunner.readSnapshot`). Не пишите через `prisma.api` и не читайте рейтинг через
+  пул событий: иначе обработка событий снова сможет занять соединения API.
+- У каждого соединения есть `lock_timeout` и `statement_timeout`; сработавший таймаут —
+  `DATABASE_TIMEOUT`, временная ошибка. Новый SQLSTATE или код Prisma классифицируется
+  в `database-errors.ts` и покрывается тестом.
+- `DATABASE_POOL_MAX` не меньше 2 × `RABBITMQ_PREFETCH` (проверяется при старте): у каждого
+  сообщения в обработке своё соединение. Добавляя consumer, обновите `CONSUMER_COUNT`
+  в `validation.schema.ts`.
 
 ## Идемпотентность
 
@@ -124,7 +140,14 @@
 - Защита — ограничения БД (`processed_events.event_id`, `score_ledger.event_id`,
   `score_ledger (bet_id, type)`, `bets.bet_id`), а не проверки в TypeScript. Не заменяйте
   их проверкой «существует ли запись».
-- `betId` не является идентификатором события.
+- `betId` не является идентификатором события. В исходном формате задания идентификатор
+  события — свойство AMQP `messageId` (DEC-016).
+- Inbox хранит отпечаток содержимого (`payload_hash`, `event-fingerprint.ts`, DEC-040): повтор
+  `eventId` с другим содержимым — `EVENT_ID_CONFLICT`, а не дубликат. Новое бизнес-поле
+  события добавляется в отпечаток, иначе его изменение под тем же `eventId` сочтут
+  дубликатом. Время публикации (`occurredAt`) в отпечаток не входит.
+- UUID из внешних данных приводятся к нижнему регистру на границе (`@NormalizeUuid()` в DTO,
+  `PlayerIdHeaderPipe`, `messageId` в consumer'е): код сравнивает идентификаторы как строки.
 - Rollback списывает сохранённое `bets.score_awarded`, а не пересчитывает очки по курсу.
 - Новый тип события получает свой `eventType`, свою очередь, регистрацию в inbox и тест
   на повторную доставку.
@@ -134,15 +157,25 @@
 - Manual ACK. ACK — только после успешного COMMIT или для дубликата.
 - Ошибка до COMMIT — никогда не ACK как успех. Судьба сообщения определяется категорией
   ошибки (`EventProcessingError.category`, `classifyFailure`):
-  - временная — копия в retry exchange с `x-retry-attempt`; оригинал подтверждается только
-    после publisher confirm копии; попыток не больше `RABBITMQ_MAX_RETRIES`;
+  - временная — копия в retry exchange с `x-retry-attempt` и каноническим routing key типа
+    события (`ROUTING_KEY_BY_QUEUE`, не `message.fields.routingKey`, DEC-038); оригинал
+    подтверждается только после publisher confirm копии; попыток не больше
+    `RABBITMQ_MAX_RETRIES`;
   - постоянная и бизнес-конфликт — `nack` без requeue → DLQ;
-  - не удалось опубликовать копию — оригинал возвращается в очередь с задержкой.
-- `nack(requeue=true)` в цикле запрещён: это горячий цикл.
+  - `DATABASE_UNAVAILABLE` — не ошибка события: пауза consumers
+    (`ConsumptionGuard.pauseUntilDatabaseAvailable`) и возврат в очередь без расхода попытки
+    (DEC-037);
+  - не удалось опубликовать копию — пауза `publisher`
+    (`ConsumptionGuard.pauseUntilPublisherRecovers`) и возврат оригинала в очередь.
+- Возврат в очередь (`controls.requeue()`, `nack(requeue=true)`) — только вместе с паузой
+  consumers: без паузы это горячий цикл.
+- Публикация — только через `RabbitMQService.publish`/`publishEvent`: `mandatory`, publisher
+  confirm и `x-publish-id`. Немаршрутизируемая публикация завершается
+  `UnroutableMessageError`, а не успехом (DEC-038).
 - Новая ошибка получает код в `ErrorCode` и категорию; неизвестные ошибки считаются
   временными с ограниченным числом повторов.
-- Логи: дубликат — `info`, ожидание settlement и конфликт — `warn`, ошибка с действием
-  `retry` или `dead_letter` — `error`. Значения payload в лог не пишутся.
+- Логи: дубликат — `info`, ожидание settlement, конфликт и пауза consumers — `warn`, ошибка
+  с действием `retry` или `dead_letter` — `error`. Значения payload в лог не пишутся.
 
 ## Тесты
 
@@ -154,7 +187,9 @@
   блокировок и транзакций. Сбои на промежуточных шагах — через failpoints в тестовых
   подклассах репозиториев (`test/support/failpoints.ts`), не через production-код.
 - E2E (`test/e2e`) — полный путь Producer → RabbitMQ → Consumer → PostgreSQL → API.
-  Отказы зависимостей — через TCP-прокси (`test/support/tcp-proxy.ts`).
+  Отказы зависимостей — через TCP-прокси (`test/support/tcp-proxy.ts`); отказы брокера
+  (удалённая очередь, публикация в обход `bet.events`) — через служебное соединение
+  `test/support/broker.ts`.
 - Конкурентность доказывается удержанием блокировки (`LockHold`) и `pg_blocking_pids`,
   а не задержками `sleep`.
 - Тесты работают только с инфраструктурой `*_test` (профиль `test` Docker Compose,
@@ -177,6 +212,8 @@ npm run test:integration  # integration-тесты
 npm run test:e2e          # E2E-тесты
 npm run test:alerts       # тесты правил алертов
 npm run test:alert-routing
+npm run check:monitoring  # promtool check config и amtool check-config
+npm run dlq:redrive -- --dry-run   # какие события вернулись бы из DLQ
 ```
 
 Перед коммитом должны проходить lint, format:check, typecheck, build и все тесты.

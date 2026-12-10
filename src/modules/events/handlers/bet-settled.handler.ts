@@ -6,6 +6,7 @@ import { MetricsService } from '../../../infrastructure/metrics/metrics.service'
 import { BetsService, type SettlementResult } from '../../bets/bets.service';
 import type { BetSettledEvent } from '../interfaces/bet-event.interface';
 import type { BetEventHandler, HandlerResult } from '../interfaces/event-handler.interface';
+import { eventFingerprint } from '../event-fingerprint';
 import { ProcessedEventsRepository } from '../processed-events.repository';
 
 /**
@@ -26,7 +27,11 @@ export class BetSettledHandler implements BetEventHandler<BetSettledEvent> {
     const result = await this.transactions.run<SettlementResult | null>(
       'bet.settled',
       async (tx) => {
-        const claimed = await this.processedEvents.claim(tx, event.eventId, 'bet.settled');
+        const claimed = await this.processedEvents.claim(tx, {
+          eventId: event.eventId,
+          eventType: 'bet.settled',
+          fingerprint: eventFingerprint(event),
+        });
         if (!claimed) {
           return null; // Дубликат: бизнес-эффект уже зафиксирован.
         }

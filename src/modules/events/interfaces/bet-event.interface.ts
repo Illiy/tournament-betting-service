@@ -2,6 +2,18 @@
 export const BET_EVENT_TYPES = ['bet.settled', 'bet.rollback'] as const;
 export type BetEventType = (typeof BET_EVENT_TYPES)[number];
 
+/** Поля, которыми расширен исходный формат события из задания (§5.1, DEC-016). */
+export const ENVELOPE_FIELDS = ['eventId', 'eventType', 'eventVersion', 'occurredAt'] as const;
+
+/**
+ * Версия события в исходном формате, где нет eventVersion (DEC-016): место события
+ * в жизненном цикле ставки. Settlement — первое событие ставки, rollback — следующее.
+ */
+export const LIFECYCLE_EVENT_VERSION: Readonly<Record<BetEventType, number>> = {
+  'bet.settled': 1,
+  'bet.rollback': 2,
+};
+
 /** Метаданные, которыми расширен исходный контракт (§5.1). */
 export interface BetEventEnvelope {
   /** Уникальный идентификатор конкретного события. */
