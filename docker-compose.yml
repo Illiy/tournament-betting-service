@@ -5,7 +5,8 @@
 #   docker compose --profile test up -d postgres-test rabbitmq-test   # инфраструктура для тестов
 #
 # Значения по умолчанию подходят только для локальной разработки;
-# переопределяются через .env (см. .env.example).
+# переопределяются через .env (см. .env.example). Порты публикуются только на 127.0.0.1
+# (BIND_ADDRESS): с паролями по умолчанию сервисы недоступны из сети.
 
 name: tournament-betting
 
@@ -15,7 +16,8 @@ x-app-environment: &app-environment
   PORT: "3000"
   METRICS_PORT: "9464"
   LOG_LEVEL: ${LOG_LEVEL:-info}
-  DATABASE_URL: postgresql://${POSTGRES_USER:-tournament}:${POSTGRES_PASSWORD:-tournament}@postgres:5432/${POSTGRES_DB:-tournament_betting}?schema=public
+  # Приложение работает под пользователем с правами только на DML (DEC-042), не под владельцем.
+  DATABASE_URL: postgresql://${APP_DATABASE_USER:-tournament_app}:${APP_DATABASE_PASSWORD:-tournament_app}@postgres:5432/${POSTGRES_DB:-tournament_betting}?schema=public
   DATABASE_POOL_MAX: ${DATABASE_POOL_MAX:-20}
   DATABASE_API_POOL_MAX: ${DATABASE_API_POOL_MAX:-10}
   DATABASE_LOCK_TIMEOUT_MS: ${DATABASE_LOCK_TIMEOUT_MS:-5000}
@@ -27,6 +29,8 @@ x-app-environment: &app-environment
   RABBITMQ_RETRY_DELAY_MS: ${RABBITMQ_RETRY_DELAY_MS:-10000}
   CURRENCY_RATES_USD: ${CURRENCY_RATES_USD:-USD:1,EUR:1.08,THB:0.031,BTC:95000}
   SHUTDOWN_TIMEOUT_MS: ${SHUTDOWN_TIMEOUT_MS:-15000}
+  # Swagger в production-образе выключен по умолчанию; локальное окружение его включает.
+  SWAGGER_ENABLED: ${SWAGGER_ENABLED:-true}
 
 services:
   app:
@@ -42,8 +46,10 @@ services:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
+      db-users:
+        condition: service_completed_successfully
     ports:
-      - "${APP_PORT:-3000}:3000"
+      - "${BIND_ADDRESS:-127.0.0.1}:${APP_PORT:-3000}:3000"
     # Порт метрик 9464 не публикуется на хост: его читает только Prometheus во внутренней сети.
     expose:
       - "9464"
@@ -72,14 +78,34 @@ services:
     networks:
       - backend
 
+  # Пользователи приложения и postgres_exporter: создаются и обновляются при каждом запуске
+  # (DEC-042). Права приложения задаёт миграция, поэтому сервис ждёт migrate.
+  db-users:
+    image: postgres:18.7-alpine3.25
+    command: ["psql", "--no-psqlrc", "--quiet", "--file", "/scripts/db-users.sql"]
+    environment:
+      PGHOST: postgres
+      PGDATABASE: ${POSTGRES_DB:-tournament_betting}
+      PGUSER: ${POSTGRES_USER:-tournament}
+      PGPASSWORD: ${POSTGRES_PASSWORD:-tournament}
+      APP_DATABASE_USER: ${APP_DATABASE_USER:-tournament_app}
+      APP_DATABASE_PASSWORD: ${APP_DATABASE_PASSWORD:-tournament_app}
+      POSTGRES_EXPORTER_PASSWORD: ${POSTGRES_EXPORTER_PASSWORD:-exporter}
+    volumes:
+      - ./docker/postgres/db-users.sql:/scripts/db-users.sql:ro
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: "no"
+    networks:
+      - backend
+
   postgres:
     image: postgres:18.7-alpine3.25
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-tournament_betting}
       POSTGRES_USER: ${POSTGRES_USER:-tournament}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-tournament}
-      # Используется скриптом docker/init для роли мониторинга postgres_exporter.
-      POSTGRES_EXPORTER_PASSWORD: ${POSTGRES_EXPORTER_PASSWORD:-exporter}
     command:
       - postgres
       - -c
@@ -88,9 +114,8 @@ services:
       - deadlock_timeout=1s
     volumes:
       - postgres_data:/var/lib/postgresql
-      - ./docker/init:/docker-entrypoint-initdb.d:ro
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "${BIND_ADDRESS:-127.0.0.1}:${POSTGRES_PORT:-5432}:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s
@@ -112,8 +137,8 @@ services:
       - ./docker/rabbitmq/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
       - ./docker/rabbitmq/rabbitmq.conf:/etc/rabbitmq/conf.d/20-tournament.conf:ro
     ports:
-      - "${RABBITMQ_PORT:-5672}:5672"
-      - "${RABBITMQ_MANAGEMENT_PORT:-15672}:15672"
+      - "${BIND_ADDRESS:-127.0.0.1}:${RABBITMQ_PORT:-5672}:5672"
+      - "${BIND_ADDRESS:-127.0.0.1}:${RABBITMQ_MANAGEMENT_PORT:-15672}:15672"
     healthcheck:
       test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
       interval: 10s
@@ -136,8 +161,8 @@ services:
       DATA_SOURCE_USER: postgres_exporter
       DATA_SOURCE_PASS: ${POSTGRES_EXPORTER_PASSWORD:-exporter}
     depends_on:
-      postgres:
-        condition: service_healthy
+      db-users:
+        condition: service_completed_successfully
     restart: unless-stopped
     networks:
       - backend
@@ -148,13 +173,12 @@ services:
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.path=/prometheus
       - --storage.tsdb.retention.time=7d
-      - --web.enable-lifecycle
     volumes:
       # prometheus.yml, alerts.yml и alerts.test.yml (тесты правил для promtool).
       - ./docker/prometheus:/etc/prometheus:ro
       - prometheus_data:/prometheus
     ports:
-      - "${PROMETHEUS_PORT:-9090}:9090"
+      - "${BIND_ADDRESS:-127.0.0.1}:${PROMETHEUS_PORT:-9090}:9090"
     depends_on:
       - alertmanager
     restart: unless-stopped
@@ -178,7 +202,7 @@ services:
       - ./docker/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
       - alertmanager_data:/alertmanager
     ports:
-      - "${ALERTMANAGER_PORT:-9093}:9093"
+      - "${BIND_ADDRESS:-127.0.0.1}:${ALERTMANAGER_PORT:-9093}:9093"
     depends_on:
       - alert-receiver
     restart: unless-stopped
@@ -212,7 +236,7 @@ services:
       - ./docker/grafana/dashboards:/var/lib/grafana/dashboards:ro
       - grafana_data:/var/lib/grafana
     ports:
-      - "${GRAFANA_PORT:-3001}:3000"
+      - "${BIND_ADDRESS:-127.0.0.1}:${GRAFANA_PORT:-3001}:3000"
     depends_on:
       - prometheus
     restart: unless-stopped
@@ -232,7 +256,7 @@ services:
     tmpfs:
       - /var/lib/postgresql
     ports:
-      - "55432:5432"
+      - "127.0.0.1:55432:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U tournament_test -d tournament_betting_test"]
       interval: 3s
@@ -251,8 +275,9 @@ services:
     tmpfs:
       - /var/lib/rabbitmq
     ports:
-      - "55672:5672"
-      - "55673:15672"
+      - "127.0.0.1:55672:5672"
+      # Management UI тестового брокера: http://localhost:55673 (tournament_test / tournament_test).
+      - "127.0.0.1:55673:15672"
     healthcheck:
       test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
       interval: 5s

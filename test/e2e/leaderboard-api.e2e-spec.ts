@@ -150,6 +150,25 @@ describe('Leaderboard API', () => {
       });
     });
 
+    it('does not reveal the framework in X-Powered-By', async () => {
+      const response = await e2e.http.get('/health/live').expect(200);
+      expect(response.headers['x-powered-by']).toBeUndefined();
+    });
+
+    it('serves no Swagger when SWAGGER_ENABLED is false', async () => {
+      const closed = await createE2eApp({
+        env: { SWAGGER_ENABLED: 'false' },
+        waitForConsumers: false,
+      });
+      try {
+        await closed.http.get('/api/docs').expect(404);
+        await closed.http.get('/api/docs-json').expect(404);
+        await closed.http.get('/health/live').expect(200);
+      } finally {
+        await closed.close();
+      }
+    });
+
     it('documents the API and the event contracts in Swagger', async () => {
       await e2e.http.get('/api/docs').expect(200).expect('Content-Type', /html/);
       const response = await e2e.http.get('/api/docs-json').expect(200);

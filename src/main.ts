@@ -18,9 +18,13 @@ export const SWAGGER_PATH = 'api/docs';
  *
  *   GET /api/v1/leaderboard          — Leaderboard API
  *   GET /health/live, /health/ready  — health checks
- *   GET /api/docs (JSON: /api/docs-json) — Swagger
+ *   GET /api/docs (JSON: /api/docs-json) — Swagger, если SWAGGER_ENABLED
  */
 export function configureApp(app: INestApplication): void {
+  // Заголовок X-Powered-By сообщал бы клиентам, на чём написан сервис.
+  (app.getHttpAdapter().getInstance() as { disable(setting: string): void }).disable(
+    'x-powered-by',
+  );
   app.setGlobalPrefix('api', {
     exclude: [
       { path: 'health/live', method: RequestMethod.GET },
@@ -29,6 +33,9 @@ export function configureApp(app: INestApplication): void {
   });
   app.enableVersioning({ type: VersioningType.URI });
 
+  if (!app.get<AppConfig>(appConfig.KEY).swaggerEnabled) {
+    return;
+  }
   const document = SwaggerModule.createDocument(
     app,
     new DocumentBuilder()

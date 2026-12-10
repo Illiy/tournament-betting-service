@@ -17,6 +17,7 @@ export interface EnvironmentVariables {
   METRICS_PORT: number;
   LOG_LEVEL: LogLevel;
   SHUTDOWN_TIMEOUT_MS: number;
+  SWAGGER_ENABLED: boolean;
   DATABASE_URL: string;
   DATABASE_POOL_MAX: number;
   DATABASE_API_POOL_MAX: number;
@@ -43,6 +44,10 @@ export const validationSchema = Joi.object<EnvironmentVariables>({
     .valid(...LOG_LEVELS)
     .default('info'),
   SHUTDOWN_TIMEOUT_MS: Joi.number().integer().min(0).default(15000),
+  // Swagger UI и OpenAPI JSON: по умолчанию выключены при NODE_ENV=production.
+  SWAGGER_ENABLED: Joi.boolean().default(
+    (env: Partial<EnvironmentVariables>) => env.NODE_ENV !== 'production',
+  ),
 
   DATABASE_URL: Joi.string()
     .uri({ scheme: ['postgresql', 'postgres'] })

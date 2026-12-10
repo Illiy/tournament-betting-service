@@ -41,6 +41,7 @@ const CONNECTION_TIMEOUT_MS = 10_000;
 // объявлении модуля. Явно заданный LOG_LEVEL (LOG_LEVEL=info npm run ...) имеет приоритет.
 process.env.LOG_LEVEL ??= 'warn';
 const DATABASE_BATCH_SIZE = 50_000;
+const SEEDED_TABLES = ['bets', 'score_ledger', 'player_scores', 'processed_events'] as const;
 const SEED_TRANSACTION_MAX_WAIT_MS = 10_000;
 const SEED_TRANSACTION_TIMEOUT_MS = 10 * 60_000;
 
@@ -82,8 +83,19 @@ if (values.mode === 'database') {
       inserted += batch;
       process.stderr.write(`Inserted ${inserted}/${players} players\n`);
     }
-    await prisma.$executeRawUnsafe('ANALYZE bets, score_ledger, player_scores, processed_events');
-    print({ mode: 'database', players: inserted });
+    // ANALYZE — право владельца таблиц (привилегия MAINTAIN). Под ролью приложения (DEC-042)
+    // PostgreSQL пропустил бы таблицы, а его WARNING клиент не показывает: проверяем сами.
+    const analyzed = await canAnalyze(prisma);
+    if (analyzed) {
+      await prisma.$executeRawUnsafe(`ANALYZE ${SEEDED_TABLES.join(', ')}`);
+    } else {
+      process.stderr.write(
+        'Warning: ANALYZE skipped: only the owner of the tables may run it. ' +
+          'Autovacuum will update the statistics; to do it now, run ANALYZE as the owner ' +
+          '(README, section Seed).\n',
+      );
+    }
+    print({ mode: 'database', players: inserted, analyzed });
   });
 } else if (values.mode === 'rabbitmq') {
   @Module({
@@ -134,6 +146,17 @@ if (values.mode === 'database') {
 } else {
   process.stderr.write('Error: --mode must be "rabbitmq" or "database"\n');
   process.exitCode = 1;
+}
+
+/** Может ли текущий пользователь выполнить ANALYZE всех заполненных таблиц (MAINTAIN, PostgreSQL 17+). */
+async function canAnalyze(prisma: PrismaService): Promise<boolean> {
+  const rows = await prisma.$queryRaw<Array<{ allowed: boolean | null }>>`
+    SELECT bool_and(has_table_privilege(format('%I.%I', schemaname, tablename), 'MAINTAIN'))
+      AS allowed
+    FROM pg_tables
+    WHERE schemaname = current_schema() AND tablename = ANY(${[...SEEDED_TABLES]}::text[])
+  `;
+  return rows[0]?.allowed === true;
 }
 
 /**

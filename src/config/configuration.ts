@@ -12,6 +12,8 @@ export interface AppConfig {
   metricsPort: number;
   logLevel: LogLevel;
   shutdownTimeoutMs: number;
+  /** Публиковать Swagger UI (`/api/docs`) и OpenAPI JSON (`/api/docs-json`). */
+  swaggerEnabled: boolean;
   database: {
     url: string;
     /** Пул обработки событий. */
@@ -52,6 +54,7 @@ export function loadAppConfig(env: NodeJS.ProcessEnv): AppConfig {
     metricsPort: validated.METRICS_PORT,
     logLevel: validated.LOG_LEVEL,
     shutdownTimeoutMs: validated.SHUTDOWN_TIMEOUT_MS,
+    swaggerEnabled: validated.SWAGGER_ENABLED,
     database: {
       url: validated.DATABASE_URL,
       poolMax: validated.DATABASE_POOL_MAX,

@@ -18,6 +18,7 @@ describe('loadAppConfig', () => {
       metricsPort: 9464,
       logLevel: 'info',
       shutdownTimeoutMs: 15000,
+      swaggerEnabled: true,
       database: {
         url: REQUIRED.DATABASE_URL,
         poolMax: 20,
@@ -50,6 +51,23 @@ describe('loadAppConfig', () => {
     expect(config.database.statementTimeoutMs).toBe(30000);
     expect(config.rabbitmq.prefetch).toBe(50);
     expect(config.rabbitmq.retryDelayMs).toBe(2500);
+  });
+
+  it.each([
+    [{}, true],
+    [{ NODE_ENV: 'test' }, true],
+    // Production-образ не публикует Swagger, пока его не включат явно.
+    [{ NODE_ENV: 'production' }, false],
+    [{ NODE_ENV: 'production', SWAGGER_ENABLED: 'true' }, true],
+    [{ NODE_ENV: 'development', SWAGGER_ENABLED: 'false' }, false],
+  ])('derives SWAGGER_ENABLED for %j', (env, enabled) => {
+    expect(loadAppConfig({ ...REQUIRED, ...env }).swaggerEnabled).toBe(enabled);
+  });
+
+  it('rejects a SWAGGER_ENABLED value that is not a boolean', () => {
+    expect(() => loadAppConfig({ ...REQUIRED, SWAGGER_ENABLED: 'maybe' })).toThrow(
+      '"SWAGGER_ENABLED" must be a boolean',
+    );
   });
 
   // DEC-036: каждое сообщение в обработке держит соединение, consumers два.
