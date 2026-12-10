@@ -23,7 +23,7 @@ RabbitMQ и PostgreSQL и нарушение порядка событий од�
 - `README.md` — этот файл, справочник: что делает сервис, как его запустить и эксплуатировать,
   контракты, API, команды, таблицы ошибок, алертов и переменных;
 - [`DECISIONS.md`](DECISIONS.md) — почему сделано так: контекст, выбор, отвергнутые варианты,
-  последствия. Решения v1.4 — DEC-044 — DEC-064; решения, которые v1.4 отменила, помечены
+  последствия. Решения v1.4 — DEC-044 — DEC-068; решения, которые v1.4 отменила, помечены
   `Superseded by` и сохранены;
 - [`AGENTS.md`](AGENTS.md) — правила для разработчиков и AI coding agents.
 
@@ -41,7 +41,7 @@ pnpm install                       # зависимости и Prisma Client (po
 cp .env.example .env
 # секрет подписи JWT: заменить значение-заглушку случайным
 sed -i.bak "s|^JWT_SECRET=.*|JWT_SECRET=$(openssl rand -base64 48)|" .env && rm .env.bak
-docker compose up -d --wait postgres rabbitmq
+docker compose up -d --wait postgres rabbitmq rabbitmq-users
 pnpm db:migrate
 pnpm dev                           # API (:3000) и Worker в watch-режиме
 ```
@@ -62,16 +62,18 @@ pnpm publish:settled --player "$PLAYER_ID" --currency EUR --stake 50.00 --win 70
 curl -s http://localhost:3000/api/v1/leaderboard -H "Authorization: Bearer $TOKEN"
 ```
 
-| Адрес                                    | Что там                                              |
-| ---------------------------------------- | ---------------------------------------------------- |
-| http://localhost:3000/api/v1/leaderboard | Leaderboard API (нужен `Authorization: Bearer`)      |
-| http://localhost:3000/api/docs           | Swagger UI (JSON: `/api/docs-json`)                  |
-| http://localhost:3000/health/ready       | Readiness API                                        |
-| http://localhost:15672                   | RabbitMQ management UI (`tournament` / `tournament`) |
+| Адрес                                    | Что там                                                                             |
+| ---------------------------------------- | ----------------------------------------------------------------------------------- |
+| http://localhost:3000/api/v1/leaderboard | Leaderboard API (нужен `Authorization: Bearer`)                                     |
+| http://localhost:3000/api/docs           | Swagger UI (JSON: `/api/docs-json`)                                                 |
+| http://localhost:3000/health/ready       | Readiness API                                                                       |
+| http://localhost:15672                   | RabbitMQ management UI: администратор `tournament` / `tournament` из `.env.example` |
 
 Вариант «всё в Docker Compose», с мониторингом (Grafana, Prometheus, Alertmanager), — в
 [разделе 10](#10-local-development). Если на машине осталась база версии до v1.4, миграция
-v1.4 остановится: пересоздайте локальные данные `docker compose down -v` (DEC-063).
+v1.4 остановится (DEC-063). `docker compose down -v` удаляет volumes вместе со всеми данными:
+так можно только с локальным тестовым окружением. Базу с ценными данными сначала сохраните
+(`pnpm db:backup`) и переносите отдельной data migration — [раздел 11](#11-database-migrations).
 
 ## Содержание
 
@@ -180,7 +182,9 @@ v1.4 остановится: пересоздайте локальные дан�
 | CLI     | `pnpm publish:*`, `seed`, `dlq:redrive`, `create-admin`, `reconcile` | Публикация тестовых событий, наполнение, возврат из DLQ, создание администратора, сверка                                            | —                                             | по задаче команды          |
 
 Процессы независимы: остановка API не останавливает обработку событий, остановка Worker не
-мешает читать рейтинг (DEC-060). У каждого своя роль PostgreSQL без DDL (DEC-061).
+мешает читать рейтинг (DEC-060). У каждого своя роль PostgreSQL без DDL (DEC-061), а в Docker
+Compose — и свой пользователь RabbitMQ с минимальными правами (DEC-067,
+[раздел 7](#пользователи-и-права)).
 
 ### Модули
 
@@ -199,7 +203,7 @@ v1.4 остановится: пересоздайте локальные дан�
 | `reconciliation`          | `apps/api/src/modules/reconciliation`  | CLI              | Сверка `score_ledger` с `player_scores` и ставками, пересчёт проекции                                                                                      |
 | `audit`                   | `apps/api/src/modules/audit`           | API, Worker, CLI | Запись `admin_audit_log`: действия администратора, dev-tools, rebuild рейтинга                                                                             |
 | `infrastructure/database` | `apps/api/src/infrastructure/database` | все              | Prisma, пулы соединений с таймаутами, `TransactionRunner`, классификация ошибок БД                                                                         |
-| `infrastructure/rabbitmq` | `apps/api/src/infrastructure/rabbitmq` | API и Worker     | Подключение, топология, публикация с confirms и `mandatory`, consumer, пауза, retry и DLQ                                                                  |
+| `infrastructure/rabbitmq` | `apps/api/src/infrastructure/rabbitmq` | API, Worker, CLI | Подключение, топология (объявляет Worker, проверяют API и CLI), публикация с confirms и `mandatory`, consumer, пауза, retry и DLQ                          |
 | `infrastructure/logger`   | `apps/api/src/infrastructure/logger`   | все              | Pino: формат логов, request ID                                                                                                                             |
 | `infrastructure/metrics`  | `apps/api/src/infrastructure/metrics`  | API и Worker     | Метрики Prometheus и сервер `/metrics`                                                                                                                     |
 | `health`                  | `apps/api/src/health`                  | API и Worker     | Liveness и readiness своего процесса                                                                                                                       |
@@ -211,8 +215,9 @@ v1.4 остановится: пересоздайте локальные дан�
 
 ### Поток settlement
 
-1. Consumer получает сообщение из `bet.events.queue`. Активный consumer один, prefetch 1:
-   события обрабатываются по одному в порядке очереди (DEC-049). Consumer определяет формат
+1. Consumer получает сообщение из `bet.events.queue`. Активный consumer один, prefetch только 1,
+   и consumer сам выполняет доставленные сообщения строго по одному: события обрабатываются в
+   порядке очереди (DEC-049). Consumer определяет формат
    (расширенный или исходный), проверяет `schemaVersion`, тип события по routing key, поля,
    валюту и scale сумм.
 2. Одна транзакция READ COMMITTED:
@@ -270,7 +275,11 @@ v1.4 остановится: пересоздайте локальные дан�
 - **Метрики**: `GET /metrics` на внутренних портах 9464 (API) и 9465 (Worker); в Docker Compose
   на хост не публикуются. Prometheus собирает оба процесса одним job `tournament-betting`,
   процесс различает метка `component` (`api`, `worker`). Действующую версию набора курсов Worker
-  показывает метрикой `currency_rate_config_info{version="<sha256>"}`.
+  показывает метрикой `currency_rate_config_info{version="<sha256>"}`. IAM: `auth_login_*`,
+  `auth_refresh_*`, `auth_sessions_revoked_total`, `auth_rate_limit_hits_total`,
+  `auth_access_denied_total{reason}` (`unknown_session`, `session_revoked`, `session_expired`,
+  `account_blocked`, `role_changed`); отказ проверки сессии — warn-лог
+  `securityEvent: auth.access_denied` без токена.
 - **Prometheus** собирает приложение, RabbitMQ (`rabbitmq_prometheus`), PostgreSQL
   (postgres_exporter), себя и Alertmanager; 27 правил алертов, включая мета-алерты о самом
   мониторинге (`infrastructure/prometheus/alerts.yml`, [раздел 15](#алерты)).
@@ -294,7 +303,7 @@ v1.4 остановится: пересоздайте локальные дан�
 | ORM                   | Prisma 7.10.1, driver adapter `@prisma/adapter-pg`, `pg` 8.23.1                                |
 | Message broker        | RabbitMQ 4.3.8 (management и prometheus plugins); amqplib 2.4.3, amqp-connection-manager 5.0.1 |
 | Аутентификация        | jsonwebtoken 9.0.3 (HS256), @node-rs/argon2 2.2.2 (Argon2id), cookie-parser 1.4.7              |
-| Защита HTTP           | helmet 9.0.0, @nestjs/throttler 6.8.0                                                          |
+| Защита HTTP           | helmet 9.0.0, @nestjs/throttler 6.8.0 (счётчики в PostgreSQL)                                  |
 | Validation            | class-validator 0.15.1, class-transformer 0.5.1                                                |
 | Configuration         | @nestjs/config 4.0.4 + Joi 18.3.2                                                              |
 | Decimal arithmetic    | decimal.js 10.6.0                                                                              |
@@ -561,6 +570,13 @@ Producer обязан публиковать события одной став�
 | `auth_sessions`  | `id`, `user_id` FK → `users`, `created_at`, `last_used_at`, `expires_at`, `revoked_at`, `user_agent`, `ip_address`                                                     | Сессия входа; `logout` и блокировка заполняют `revoked_at`                                                                            |
 | `refresh_tokens` | `id`, `session_id` FK → `auth_sessions`, `token_hash` UNIQUE, `family_id`, `expires_at`, `used_at`, `revoked_at`, `replaced_by_id` FK → `refresh_tokens`, `created_at` | Только SHA-256 токена (`CHECK` на 64 hex); rotation связывает токены `replaced_by_id`, reuse detection отзывает `family_id` (DEC-053) |
 
+### `rate_limit_counters` и `login_attempts` — общие лимиты API
+
+Миграция `20261211000100_shared_rate_limits` (DEC-066). `rate_limit_counters` (PK `key`,
+`throttler`): счётчик фиксированного окна throttler. `login_attempts` (PK `email_hash`): неудачные
+входы; email только как SHA-256 нормализованного адреса (`CHECK` на 64 hex). Время — `NOW()`
+базы; истёкшие строки удаляет API не чаще раза в минуту пачками по 1000.
+
 ### `bets` — состояние ставки
 
 | Колонка                    | Тип                 | Описание                                              |
@@ -650,19 +666,21 @@ DEC-048).
 ### Роли PostgreSQL
 
 Миграции применяет владелец схемы. API и Worker работают под разными ролями без DDL (DEC-061),
-права выдаёт миграция `20261210170000_v1_4_users_rates_ordering`:
+права выдают миграции `20261210170000_v1_4_users_rates_ordering` и
+`20261211000100_shared_rate_limits`:
 
-| Роль                       | Права                                                                                                                                                                                                                                                  |
-| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `tournament_api_access`    | `users`, `auth_sessions`, `refresh_tokens` — `SELECT, INSERT, UPDATE`; `player_scores` — `SELECT, INSERT`; `bets`, `score_ledger`, `processed_events`, `currency_rate_snapshots` — `SELECT`; `event_diagnostics`, `admin_audit_log` — `SELECT, INSERT` |
-| `tournament_worker_access` | `users` — `SELECT`; `bets`, `player_scores` — `SELECT, INSERT, UPDATE`; `score_ledger`, `processed_events`, `currency_rate_snapshots`, `admin_audit_log` — `SELECT, INSERT`; `event_diagnostics` — `SELECT, INSERT, DELETE`                            |
+| Роль                       | Права                                                                                                                                                                                                                                                                                                                              |
+| -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `tournament_api_access`    | `users`, `auth_sessions`, `refresh_tokens` — `SELECT, INSERT, UPDATE`; `rate_limit_counters`, `login_attempts` — `SELECT, INSERT, UPDATE, DELETE`; `player_scores` — `SELECT, INSERT`; `bets`, `score_ledger`, `processed_events`, `currency_rate_snapshots` — `SELECT`; `event_diagnostics`, `admin_audit_log` — `SELECT, INSERT` |
+| `tournament_worker_access` | `users` — `SELECT`; `bets`, `player_scores` — `SELECT, INSERT, UPDATE`; `score_ledger`, `processed_events`, `currency_rate_snapshots`, `admin_audit_log` — `SELECT, INSERT`; `event_diagnostics` — `SELECT, INSERT, DELETE`                                                                                                        |
 
 Роль v1.0 `tournament_app_access` прав больше не имеет.
 
 ## 7. RabbitMQ Topology
 
-Топология объявляется приложением при каждом подключении к брокеру (операции идемпотентны,
-`apps/api/src/infrastructure/rabbitmq/rabbitmq.topology.ts`), устройство — DEC-049.
+Топологию объявляет Worker при каждом подключении к брокеру (операции идемпотентны,
+`apps/api/src/infrastructure/rabbitmq/rabbitmq.topology.ts`); API и CLI её только проверяют
+([пользователи и права](#пользователи-и-права)). Устройство — DEC-049.
 
 | Объект                | Тип                  | Параметры                                                              | Привязка                                      |
 | --------------------- | -------------------- | ---------------------------------------------------------------------- | --------------------------------------------- |
@@ -700,10 +718,13 @@ PostgreSQL или публикация недоступны
 - durable exchanges и очереди, persistent-сообщения, publisher confirms;
 - каждая публикация — с флагом `mandatory`: если ни одна очередь её не приняла, публикация
   завершается ошибкой, а не теряется молча (DEC-038);
-- manual ACK после COMMIT; `RABBITMQ_PREFETCH` = 1 и `x-single-active-consumer` — события
-  обрабатываются последовательно (DEC-049);
+- manual ACK после COMMIT; события обрабатываются строго последовательно, защита в двух местах
+  (DEC-049): `RABBITMQ_PREFETCH` принимает только 1 (другое значение — ошибка при старте), а
+  consumer сам выполняет сообщения подписки по одному в порядке доставки, даже если брокер передал
+  больше одного неподтверждённого (повторная доставка после переподключения).
+  `x-single-active-consumer` оставляет у очереди один активный consumer;
 - delayed retry: задержки `RABBITMQ_RETRY_DELAYS_MS` (по умолчанию 5 с, 30 с, 2 мин), их число —
-  лимит повторов; оригинал подтверждается только после подтверждения копии брокером;
+  лимит повторов, на каждую задержку — своя TTL-очередь `bet.retry.<метка>.queue`; оригинал подтверждается только после подтверждения копии брокером;
   бесконечного `nack(requeue=true)` нет;
 - DLQ: копия публикуется явно с метаданными и publisher confirm; если явная публикация не
   удалась, сообщение уходит через DLX очереди (`reject` без requeue);
@@ -732,6 +753,39 @@ PostgreSQL или публикация недоступны
 Масштабирование за пределы одного consumer'а — партиции по `betId` (consistent hash exchange, по
 consumer'у на партицию): события одной ставки остаются в одной партиции (DEC-049).
 
+### Пользователи и права
+
+У API, Worker и CLI свои пользователи RabbitMQ с минимальными правами (§31.4, DEC-067). Права на
+vhost `/` описаны только в `infrastructure/rabbitmq/permissions.json` (регулярные выражения имён с
+якорями `^…$`):
+
+| Пользователь (по умолчанию) | Процесс                                 | configure                                                                                    | write        | read                                  |
+| --------------------------- | --------------------------------------- | -------------------------------------------------------------------------------------------- | ------------ | ------------------------------------- |
+| `tournament_api`            | API                                     | —                                                                                            | `bet.events` | —                                     |
+| `tournament_worker`         | Worker                                  | `bet.events`, `bet.retry`, `bet.dlx`, `bet.events.queue`, `bet.retry.<метка>.queue`, обе DLQ | то же        | то же без DLQ                         |
+| `tournament_cli`            | CLI: `dlq:redrive`, `publish:*`, `seed` | —                                                                                            | `bet.events` | `bet.settled.dlq`, `bet.rollback.dlq` |
+
+- Пользователей и права создаёт и обновляет одноразовый сервис `rabbitmq-users`
+  (`infrastructure/rabbitmq/users.mjs`, management API) при каждом `docker compose up`, когда
+  брокер здоров. Пароли берутся из `.env`, значений по умолчанию у них нет. Пароль не задан,
+  пароль процесса короче 12 символов или содержит символы вне `[A-Za-z0-9._~-]` (он входит в
+  `amqp://`-адрес), имена пользователей совпадают — сервис завершается с ошибкой, и `api` и
+  `worker` не запускаются. Пароли в вывод не попадают.
+- Администратор брокера (`RABBITMQ_DEFAULT_USER`) нужен только management UI и `rabbitmq-users`;
+  приложение им не входит. Брокер создаёт его только при первом запуске с пустым томом
+  `rabbitmq_data`.
+- Топологию объявляет только Worker (`RabbitMQModule.forWorker()`, режим `declare`), и только он
+  потребляет сообщения. API и CLI (`forApi()`, `forCli()`, режим `verify`) пассивно проверяют
+  один exchange `bet.events`: RabbitMQ 4.3.8 отвечает 403 на пассивную проверку ресурса, на
+  который у пользователя нет прав. Пока Worker не объявил топологию, `GET /health/ready` API
+  отвечает 503 (причина — в логе API), а публикации ждут не дольше своего таймаута.
+- В Docker Compose `RABBITMQ_URL` у каждого процесса свой, команды с RabbitMQ запускает сервис
+  `cli` ([раздел 10](#вариант-2-всё-в-docker-compose)). С хоста API и Worker читают один `.env`: в
+  нём пользователь Worker-а, его прав хватает обоим; `dlq:redrive` с хоста — под пользователем
+  CLI ([раздел 15](#как-вернуть-события-из-dlq)).
+
+Ограничения прав — [раздел 16](#16-known-limitations).
+
 ## 8. API Documentation
 
 Swagger UI: http://localhost:3000/api/docs, OpenAPI JSON: http://localhost:3000/api/docs-json
@@ -742,9 +796,18 @@ Swagger UI: http://localhost:3000/api/docs, OpenAPI JSON: http://localhost:3000/
 
 - Identity пользователя — только из проверенного access token: claim `sub` = `users.id`
   (DEC-052). `playerId` в body, query или заголовке не доказывает владение.
-- Access token — `Authorization: Bearer <jwt>`, HS256, срок `JWT_ACCESS_TTL_SECONDS` (900 с).
-  Проверяются подпись, `iss`, `aud`, `exp`, `iat`, `sub` (UUID), `role`, `jti`; ошибки — `401
-AUTHENTICATION_REQUIRED` (токена нет), `INVALID_ACCESS_TOKEN`, `ACCESS_TOKEN_EXPIRED`.
+- Access token — `Authorization: Bearer <jwt>`, HS256, срок `JWT_ACCESS_TTL_SECONDS` (900 с),
+  claims `sub`, `role`, `sid` (id строки `auth_sessions`), `jti`, `iss`, `aud`, `iat`, `exp`.
+  Подпись и claims проверяются без БД: токена нет — `401 AUTHENTICATION_REQUIRED`, срок истёк —
+  `401 ACCESS_TOKEN_EXPIRED`, остальное (в том числе `sid` отсутствует, не UUID или nil-UUID) —
+  `401 INVALID_ACCESS_TOKEN`. Токены без `sid` недействительны: клиент делает refresh.
+- Затем глобальный `JwtAuthGuard` на каждом запросе проверяет сессию одним запросом по первичным
+  ключам `auth_sessions` JOIN `users`, без кеша (DEC-065). Отказы по порядку: сессии нет или она
+  чужая — `401 INVALID_ACCESS_TOKEN`; пользователь не `ACTIVE` — `403 ACCOUNT_BLOCKED`; сессия
+  отозвана или истекла — `401 SESSION_REVOKED`; роль в БД не та, что в токене, — `403 ROLE_CHANGED`.
+  `RolesGuard` берёт роль, сверенную с БД. Поэтому logout, logout-all, блокировка и смена роли
+  действуют сразу на все маршруты, включая лидерборд и dev-tools. БД недоступна — защищённые
+  маршруты отвечают `503` (fail closed).
 - Refresh token — 32 случайных байта в base64url, в БД только SHA-256; передаётся только в cookie
   `AUTH_COOKIE_NAME` (`refresh_token`): `HttpOnly`, `Secure` (`AUTH_COOKIE_SECURE`), `SameSite`
   (`AUTH_COOKIE_SAME_SITE`), `Path=/api/v1/auth`; в JSON не возвращается.
@@ -772,8 +835,9 @@ Email нормализуется (нижний регистр, без пробе
 токенами — `Cache-Control: no-store`. `register`, `login` и
 `refresh` ограничены `AUTH_RATE_LIMIT_MAX_ATTEMPTS` запросами за `AUTH_RATE_LIMIT_TTL_SECONDS`
 (`429`, заголовок `Retry-After`); после `AUTH_LOGIN_MAX_FAILURES` неудачных входов вход по email
-блокируется на `AUTH_LOGIN_LOCKOUT_SECONDS` (DEC-054). Повторное предъявление использованного
-refresh token отзывает всю его семью и сессию: нужен новый вход.
+блокируется на `AUTH_LOGIN_LOCKOUT_SECONDS` (DEC-054); успешный вход сбрасывает счётчик. Счётчики
+хранятся в PostgreSQL и общие для всех экземпляров API (DEC-066). Повторное предъявление
+использованного refresh token отзывает всю его семью и сессию: нужен новый вход.
 
 ### `GET /api/v1/leaderboard`
 
@@ -783,8 +847,8 @@ refresh token отзывает всю его семью и сессию: нуж�
 | Заголовок `X-Player-Id` | Необязателен; если передан — должен совпадать с `sub`, иначе `403 PLAYER_ID_MISMATCH`. При `LEADERBOARD_REQUIRE_PLAYER_HEADER=true` обязателен (совместимость с исходным контрактом) |
 | 200                     | `{ top, currentPlayer }`                                                                                                                                                             |
 | 400                     | `VALIDATION_ERROR`: `X-Player-Id` не UUID (`reason` `INVALID_UUID`) или отсутствует при `LEADERBOARD_REQUIRE_PLAYER_HEADER=true` (`REQUIRED`)                                        |
-| 401                     | `AUTHENTICATION_REQUIRED`, `INVALID_ACCESS_TOKEN`, `ACCESS_TOKEN_EXPIRED`                                                                                                            |
-| 403                     | `PLAYER_ID_MISMATCH`, в том числе для `ADMIN`                                                                                                                                        |
+| 401                     | `AUTHENTICATION_REQUIRED`, `INVALID_ACCESS_TOKEN`, `ACCESS_TOKEN_EXPIRED`, `SESSION_REVOKED`                                                                                         |
+| 403                     | `PLAYER_ID_MISMATCH` (в том числе для `ADMIN`), `ACCOUNT_BLOCKED`, `ROLE_CHANGED`                                                                                                    |
 | 500                     | `DATA_INTEGRITY_ERROR` — у игрока `PLAYER` нет строки `player_scores` (нарушен инвариант регистрации)                                                                                |
 | 503                     | `SERVICE_UNAVAILABLE` — PostgreSQL недоступен или запрос не уложился в таймаут базы                                                                                                  |
 
@@ -814,16 +878,16 @@ refresh token отзывает всю его семью и сессию: нуж�
 `reason` — 1–500 символов. Ответ `200` `{ user, changed, revokedSessions }`: `changed: false` —
 статус уже был таким, сессии не трогались. `PLAYER` получает `403 FORBIDDEN`, неизвестный
 пользователь — `404 USER_NOT_FOUND`, блокировка самого себя — `409 CONFLICT`. Администратор
-перепроверяется по базе (активный `ADMIN`) в той же транзакции. Уже выданный access token
-заблокированного пользователя действует до `exp` (DEC-053).
+перепроверяется по базе (активный `ADMIN`) в той же транзакции. Блокировка отзывает сессии:
+access token заблокированного пользователя не действует уже на следующем запросе (DEC-065).
 
 ### Dev-tools — `/api/v1/dev-tools`
 
 Только `ADMIN` и только при `DEV_TOOLS_ENABLED=true`. При `false` (по умолчанию при
 `NODE_ENV=production`) любой путь `/api/v1/dev-tools/*` отвечает `404 NOT_FOUND` ещё до проверки
 JWT, как несуществующий маршрут. Лимит — 60 запросов в минуту с одного IP (`429 RATE_LIMITED`).
-Публикация перепроверяет администратора по базе и пишется в `admin_audit_log`; запросы чтения
-проверяют роль по токену. Ответы не содержат паролей, хешей и токенов (DEC-058).
+Сессия и роль сверяются с БД на каждом запросе, как везде; публикация пишется в
+`admin_audit_log`. Ответы не содержат паролей, хешей и токенов (DEC-058).
 
 | Method | Endpoint                                     | Назначение                                                                                                                                                                                                                                                        |
 | ------ | -------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -848,7 +912,7 @@ SQL.
 | Endpoint            | Процесс и порт          | Назначение                                                                                                                                |
 | ------------------- | ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
 | `GET /health/live`  | API :3000, Worker :3002 | Процесс жив: `{"status":"ok"}`; зависимости не проверяются                                                                                |
-| `GET /health/ready` | API :3000               | 200, если PostgreSQL отвечает, соединение публикации RabbitMQ готово и остановка не идёт; иначе 503                                       |
+| `GET /health/ready` | API :3000               | 200, если PostgreSQL отвечает, соединение публикации RabbitMQ готово, Worker объявил топологию и остановка не идёт; иначе 503             |
 | `GET /health/ready` | Worker :3002            | 200, если PostgreSQL отвечает, RabbitMQ подключён, consumer подписан и остановка не идёт; иначе 503. Пауза из-за базы — `checks.database` |
 | `GET /metrics`      | API :9464, Worker :9465 | Метрики Prometheus; во внутренней сети Docker Compose, на хост не публикуются                                                             |
 
@@ -862,52 +926,53 @@ SQL.
 
 ### Общие для API и Worker
 
-| Переменная                         | По умолчанию               | Описание                                                                                                                                   |
-| ---------------------------------- | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| `NODE_ENV`                         | `development`              | `development`, `production` или `test`                                                                                                     |
-| `SERVICE_NAME`                     | `tournament-betting`       | Поле `service` в логах                                                                                                                     |
-| `LOG_LEVEL`                        | `info`                     | `trace`, `debug`, `info`, `warn`, `error`, `fatal`, `silent`                                                                               |
-| `SHUTDOWN_TIMEOUT_MS`              | `15000`                    | Сколько ждать завершения начатой обработки при остановке, мс                                                                               |
-| `DATABASE_URL`                     | — (обязательна)            | `postgresql://user:password@host:5432/db?schema=public`                                                                                    |
-| `DATABASE_POOL_MAX`                | `20`                       | Пул соединений обработки событий Worker (1–200)                                                                                            |
-| `DATABASE_API_POOL_MAX`            | `10`                       | Пул HTTP-запросов и readiness (1–200)                                                                                                      |
-| `DATABASE_LOCK_TIMEOUT_MS`         | `5000`                     | `lock_timeout` соединений, мс; 0 — без ограничения                                                                                         |
-| `DATABASE_STATEMENT_TIMEOUT_MS`    | `10000`                    | `statement_timeout` соединений, мс; 0 — без ограничения                                                                                    |
-| `DATABASE_TRANSACTION_MAX_RETRIES` | `3`                        | Повторы всей транзакции при deadlock и serialization failure (0–10)                                                                        |
-| `RABBITMQ_URL`                     | — (обязательна)            | `amqp://user:password@host:5672`                                                                                                           |
-| `RABBITMQ_PREFETCH`                | `1`                        | Сообщений в обработке у consumer (1–1000); больше 1 ломает последовательную обработку (DEC-049)                                            |
-| `RABBITMQ_RETRY_DELAYS_MS`         | `5000,30000,120000`        | Задержки delayed retry через запятую, мс; их число — лимит повторов                                                                        |
-| `RABBITMQ_MANAGEMENT_URL`          | —                          | URL management API RabbitMQ для диагностики очередей (необязательна)                                                                       |
-| `CURRENCY_RATES_USD`               | — (обязательна)            | Курсы `CODE:RATE` через запятую, например `USD:1,EUR:1.08,THB:0.031,BTC:95000`; USD обязателен и равен 1                                   |
-| `CURRENCY_SCALES`                  | `USD:2,EUR:2,THB:2,BTC:8`  | Допустимое число знаков после точки в суммах по валютам; должно покрывать все валюты курсов                                                |
-| `CURRENCY_RATES_EFFECTIVE_FROM`    | `2026-01-01T00:00:00.000Z` | Начало действия снимка `CURRENCY_RATES_USD` (ISO 8601 с `Z` или смещением); новый набор курсов — только с более поздним моментом (DEC-046) |
-| `CLI_LOG_LEVEL`                    | `warn`                     | Уровень логов CLI-скриптов; `LOG_LEVEL` на CLI не влияет                                                                                   |
+| Переменная                         | По умолчанию               | Описание                                                                                                                                                           |
+| ---------------------------------- | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `NODE_ENV`                         | `development`              | `development`, `production` или `test`                                                                                                                             |
+| `SERVICE_NAME`                     | `tournament-betting`       | Поле `service` в логах                                                                                                                                             |
+| `LOG_LEVEL`                        | `info`                     | `trace`, `debug`, `info`, `warn`, `error`, `fatal`, `silent`                                                                                                       |
+| `SHUTDOWN_TIMEOUT_MS`              | `15000`                    | Сколько ждать завершения начатой обработки при остановке, мс                                                                                                       |
+| `DATABASE_URL`                     | — (обязательна)            | `postgresql://user:password@host:5432/db?schema=public`                                                                                                            |
+| `DATABASE_POOL_MAX`                | `20`                       | Пул соединений обработки событий Worker (1–200)                                                                                                                    |
+| `DATABASE_API_POOL_MAX`            | `10`                       | Пул HTTP-запросов и readiness (1–200)                                                                                                                              |
+| `DATABASE_LOCK_TIMEOUT_MS`         | `5000`                     | `lock_timeout` соединений, мс; 0 — без ограничения                                                                                                                 |
+| `DATABASE_STATEMENT_TIMEOUT_MS`    | `10000`                    | `statement_timeout` соединений, мс; 0 — без ограничения                                                                                                            |
+| `DATABASE_TRANSACTION_MAX_RETRIES` | `3`                        | Повторы всей транзакции при deadlock и serialization failure (0–10)                                                                                                |
+| `RABBITMQ_URL`                     | — (обязательна)            | `amqp://user:password@host:5672`, пользователь процесса ([раздел 7](#пользователи-и-права)); с хоста API и Worker читают один `.env` — в нём пользователь Worker-а |
+| `RABBITMQ_PREFETCH`                | `1`                        | Только `1`: другое значение останавливает старт с ошибкой `"RABBITMQ_PREFETCH" must be 1: bet events are processed strictly one at a time` (DEC-049)               |
+| `RABBITMQ_RETRY_DELAYS_MS`         | `5000,30000,120000`        | Задержки delayed retry через запятую, мс; их число — лимит повторов, сумма — окно ожидания пропущенной версии (раздел 16)                                          |
+| `RABBITMQ_MANAGEMENT_URL`          | —                          | URL management API RabbitMQ (необязательна): конфигурация его принимает, приложение пока не вызывает; в Docker Compose процессам не передаётся                     |
+| `CURRENCY_RATES_USD`               | — (обязательна)            | Курсы `CODE:RATE` через запятую, например `USD:1,EUR:1.08,THB:0.031,BTC:95000`; USD обязателен и равен 1                                                           |
+| `CURRENCY_SCALES`                  | `USD:2,EUR:2,THB:2,BTC:8`  | Допустимое число знаков после точки в суммах по валютам; должно покрывать все валюты курсов                                                                        |
+| `CURRENCY_RATES_EFFECTIVE_FROM`    | `2026-01-01T00:00:00.000Z` | Начало действия снимка `CURRENCY_RATES_USD` (ISO 8601 с `Z` или смещением); новый набор курсов — только с более поздним моментом (DEC-046)                         |
+| `CLI_LOG_LEVEL`                    | `warn`                     | Уровень логов CLI-скриптов; `LOG_LEVEL` на CLI не влияет                                                                                                           |
 
 ### API
 
-| Переменная                          | По умолчанию                                  | Описание                                                                                                       |
-| ----------------------------------- | --------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
-| `PORT`                              | `3000`                                        | Порт HTTP API и health checks                                                                                  |
-| `METRICS_PORT`                      | `9464`                                        | Порт `GET /metrics` API                                                                                        |
-| `SWAGGER_ENABLED`                   | `true`; при `NODE_ENV=production` — `false`   | Публиковать Swagger UI (`/api/docs`) и OpenAPI JSON (`/api/docs-json`)                                         |
-| `JWT_SECRET`                        | — (обязательна для API, ≥ 32 символов)        | Секрет подписи HS256. В репозитории — только заглушка в `.env.example`; генерировать `openssl rand -base64 48` |
-| `JWT_ALGORITHM`                     | `HS256`                                       | Единственный разрешённый алгоритм                                                                              |
-| `JWT_ISSUER`                        | `tournament-betting`                          | Claim `iss`                                                                                                    |
-| `JWT_AUDIENCE`                      | `tournament-betting-api`                      | Claim `aud`                                                                                                    |
-| `JWT_ACCESS_TTL_SECONDS`            | `900`                                         | Срок access token, с (60–3600)                                                                                 |
-| `REFRESH_TOKEN_TTL_DAYS`            | `14`                                          | Срок refresh token и сессии, дни (1–90)                                                                        |
-| `AUTH_COOKIE_NAME`                  | `refresh_token`                               | Имя cookie refresh token                                                                                       |
-| `AUTH_COOKIE_SECURE`                | `true`                                        | Атрибут `Secure`; `false` — только для локального HTTP (curl без TLS, тесты)                                   |
-| `AUTH_COOKIE_SAME_SITE`             | `lax`                                         | Атрибут `SameSite`                                                                                             |
-| `AUTH_RATE_LIMIT_TTL_SECONDS`       | `60`                                          | Окно rate limit `register`, `login`, `refresh`, с                                                              |
-| `AUTH_RATE_LIMIT_MAX_ATTEMPTS`      | `10`                                          | Запросов за окно на клиента                                                                                    |
-| `AUTH_LOGIN_MAX_FAILURES`           | `5`                                           | Неудачных входов до временной блокировки входа                                                                 |
-| `AUTH_LOGIN_LOCKOUT_SECONDS`        | `900`                                         | Длительность временной блокировки входа, с                                                                     |
-| `CORS_ORIGINS`                      | `http://localhost:5173,http://localhost:5174` | Разрешённые origins через запятую (раздел 21)                                                                  |
-| `HTTP_BODY_LIMIT`                   | `100kb`                                       | Максимальный размер тела запроса                                                                               |
-| `DEV_TOOLS_ENABLED`                 | `true`; при `NODE_ENV=production` — `false`   | Включить `/api/v1/dev-tools`                                                                                   |
-| `DEV_TOOLS_BATCH_MAX`               | `100`                                         | Максимум событий в `POST /api/v1/dev-tools/events/batch` (1–1000)                                              |
-| `LEADERBOARD_REQUIRE_PLAYER_HEADER` | `false`                                       | Требовать `X-Player-Id` (должен совпадать с `sub`)                                                             |
+| Переменная                          | По умолчанию                                  | Описание                                                                                                                                                                                                                                                                                                                                     |
+| ----------------------------------- | --------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `PORT`                              | `3000`                                        | Порт HTTP API и health checks                                                                                                                                                                                                                                                                                                                |
+| `METRICS_PORT`                      | `9464`                                        | Порт `GET /metrics` API                                                                                                                                                                                                                                                                                                                      |
+| `SWAGGER_ENABLED`                   | `true`; при `NODE_ENV=production` — `false`   | Публиковать Swagger UI (`/api/docs`) и OpenAPI JSON (`/api/docs-json`)                                                                                                                                                                                                                                                                       |
+| `JWT_SECRET`                        | — (обязательна для API, ≥ 32 символов)        | Секрет подписи HS256. В репозитории — только заглушка в `.env.example`; генерировать `openssl rand -base64 48`                                                                                                                                                                                                                               |
+| `JWT_ALGORITHM`                     | `HS256`                                       | Единственный разрешённый алгоритм                                                                                                                                                                                                                                                                                                            |
+| `JWT_ISSUER`                        | `tournament-betting`                          | Claim `iss`                                                                                                                                                                                                                                                                                                                                  |
+| `JWT_AUDIENCE`                      | `tournament-betting-api`                      | Claim `aud`                                                                                                                                                                                                                                                                                                                                  |
+| `JWT_ACCESS_TTL_SECONDS`            | `900`                                         | Срок access token, с (60–3600)                                                                                                                                                                                                                                                                                                               |
+| `REFRESH_TOKEN_TTL_DAYS`            | `14`                                          | Срок refresh token и сессии, дни (1–90)                                                                                                                                                                                                                                                                                                      |
+| `AUTH_COOKIE_NAME`                  | `refresh_token`                               | Имя cookie refresh token                                                                                                                                                                                                                                                                                                                     |
+| `AUTH_COOKIE_SECURE`                | `true`                                        | Атрибут `Secure`; `false` — только для локального HTTP (curl без TLS, тесты)                                                                                                                                                                                                                                                                 |
+| `AUTH_COOKIE_SAME_SITE`             | `lax`                                         | Атрибут `SameSite`                                                                                                                                                                                                                                                                                                                           |
+| `AUTH_RATE_LIMIT_TTL_SECONDS`       | `60`                                          | Окно rate limit `register`, `login`, `refresh`, с                                                                                                                                                                                                                                                                                            |
+| `AUTH_RATE_LIMIT_MAX_ATTEMPTS`      | `10`                                          | Запросов за окно на клиента                                                                                                                                                                                                                                                                                                                  |
+| `AUTH_LOGIN_MAX_FAILURES`           | `5`                                           | Неудачных входов до временной блокировки входа                                                                                                                                                                                                                                                                                               |
+| `AUTH_LOGIN_LOCKOUT_SECONDS`        | `900`                                         | Длительность временной блокировки входа, с                                                                                                                                                                                                                                                                                                   |
+| `CORS_ORIGINS`                      | `http://localhost:5173,http://localhost:5174` | Разрешённые origins через запятую (раздел 21)                                                                                                                                                                                                                                                                                                |
+| `HTTP_BODY_LIMIT`                   | `100kb`                                       | Максимальный размер тела запроса                                                                                                                                                                                                                                                                                                             |
+| `TRUST_PROXY`                       | `false`                                       | Каким прокси доверять при определении IP клиента (`trust proxy` Express): `false`/`0`/пусто — никаким; число прокси 1–32; список IP, CIDR, `loopback`, `linklocal`, `uniquelocal` через запятую. `true` запрещено. От `req.ip` зависят лимиты, сессии и аудит: неверное значение даёт подмену IP или один счётчик на всех клиентов за прокси |
+| `DEV_TOOLS_ENABLED`                 | `true`; при `NODE_ENV=production` — `false`   | Включить `/api/v1/dev-tools`                                                                                                                                                                                                                                                                                                                 |
+| `DEV_TOOLS_BATCH_MAX`               | `100`                                         | Максимум событий в `POST /api/v1/dev-tools/events/batch` (1–1000)                                                                                                                                                                                                                                                                            |
+| `LEADERBOARD_REQUIRE_PLAYER_HEADER` | `false`                                       | Требовать `X-Player-Id` (должен совпадать с `sub`)                                                                                                                                                                                                                                                                                           |
 
 ### Worker
 
@@ -919,31 +984,40 @@ SQL.
 
 ### Только Docker Compose
 
-| Переменная                                             | По умолчанию                                     | Описание                                                                     |
-| ------------------------------------------------------ | ------------------------------------------------ | ---------------------------------------------------------------------------- |
-| `BIND_ADDRESS`                                         | `127.0.0.1`                                      | Адрес хоста, на котором публикуются все порты (DEC-042)                      |
-| `APP_PORT`                                             | `3000`                                           | Порт API на хосте                                                            |
-| `APP_STOP_GRACE_PERIOD`                                | `30s`                                            | Ожидание остановки `api` и `worker` до SIGKILL; больше `SHUTDOWN_TIMEOUT_MS` |
-| `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`    | `tournament_betting`, `tournament`, `tournament` | База и владелец схемы: применяет миграции (сервис `migrate`)                 |
-| `API_DATABASE_USER`, `API_DATABASE_PASSWORD`           | `tournament_api`, `tournament_api`               | Пользователь API, член роли `tournament_api_access` (DEC-061)                |
-| `WORKER_DATABASE_USER`, `WORKER_DATABASE_PASSWORD`     | `tournament_worker`, `tournament_worker`         | Пользователь Worker, член роли `tournament_worker_access` (DEC-061)          |
-| `POSTGRES_PORT`                                        | `5432`                                           | Порт PostgreSQL на хосте                                                     |
-| `POSTGRES_EXPORTER_PASSWORD`                           | `exporter`                                       | Пароль роли `postgres_exporter` (только чтение статистики)                   |
-| `RABBITMQ_DEFAULT_USER`, `RABBITMQ_DEFAULT_PASS`       | `tournament`, `tournament`                       | Пользователь RabbitMQ                                                        |
-| `RABBITMQ_PORT`, `RABBITMQ_MANAGEMENT_PORT`            | `5672`, `15672`                                  | AMQP и management UI на хосте                                                |
-| `PROMETHEUS_PORT`, `ALERTMANAGER_PORT`, `GRAFANA_PORT` | `9090`, `9093`, `3001`                           | Порты мониторинга на хосте                                                   |
-| `GRAFANA_ADMIN_USER`, `GRAFANA_ADMIN_PASSWORD`         | `admin`, `admin`                                 | Вход в Grafana                                                               |
-| `ALERT_WEBHOOK_URL`                                    | `http://alert-receiver:8080/alerts`              | Куда Alertmanager отправляет уведомления                                     |
-| `ALERT_HEARTBEAT_URL`                                  | `http://alert-receiver:8080/heartbeat`           | Куда отправляется сердцебиение `Watchdog` (dead man's switch)                |
-| `ALERT_HEARTBEAT_TIMEOUT_SECONDS`                      | `300`                                            | Через сколько секунд без сердцебиения `alert-receiver` пишет тревогу         |
+| Переменная                                             | По умолчанию                                     | Описание                                                                                                                                             |
+| ------------------------------------------------------ | ------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `BIND_ADDRESS`                                         | `127.0.0.1`                                      | Адрес хоста, на котором публикуются все порты (DEC-042)                                                                                              |
+| `APP_PORT`                                             | `3000`                                           | Порт API на хосте                                                                                                                                    |
+| `APP_STOP_GRACE_PERIOD`                                | `30s`                                            | Ожидание остановки `api` и `worker` до SIGKILL; больше `SHUTDOWN_TIMEOUT_MS`                                                                         |
+| `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`    | `tournament_betting`, `tournament`, `tournament` | База и владелец схемы: применяет миграции (сервис `migrate`)                                                                                         |
+| `API_DATABASE_USER`, `API_DATABASE_PASSWORD`           | `tournament_api`, `tournament_api`               | Пользователь API, член роли `tournament_api_access` (DEC-061)                                                                                        |
+| `WORKER_DATABASE_USER`, `WORKER_DATABASE_PASSWORD`     | `tournament_worker`, `tournament_worker`         | Пользователь Worker, член роли `tournament_worker_access` (DEC-061)                                                                                  |
+| `POSTGRES_PORT`                                        | `5432`                                           | Порт PostgreSQL на хосте                                                                                                                             |
+| `POSTGRES_EXPORTER_PASSWORD`                           | `exporter`                                       | Пароль роли `postgres_exporter` (только чтение статистики)                                                                                           |
+| `RABBITMQ_DEFAULT_USER`, `RABBITMQ_DEFAULT_PASS`       | `tournament`, —                                  | Администратор брокера: management UI и `rabbitmq-users`, приложение им не входит. Создаётся только при первом запуске с пустым томом `rabbitmq_data` |
+| `RABBITMQ_API_USER`, `RABBITMQ_API_PASSWORD`           | `tournament_api`, —                              | Пользователь RabbitMQ процесса `api` ([раздел 7](#пользователи-и-права))                                                                             |
+| `RABBITMQ_WORKER_USER`, `RABBITMQ_WORKER_PASSWORD`     | `tournament_worker`, —                           | Пользователь RabbitMQ процесса `worker`                                                                                                              |
+| `RABBITMQ_CLI_USER`, `RABBITMQ_CLI_PASSWORD`           | `tournament_cli`, —                              | Пользователь RabbitMQ сервиса `cli`                                                                                                                  |
+| `RABBITMQ_PORT`, `RABBITMQ_MANAGEMENT_PORT`            | `5672`, `15672`                                  | AMQP и management UI на хосте                                                                                                                        |
+| `PROMETHEUS_PORT`, `ALERTMANAGER_PORT`, `GRAFANA_PORT` | `9090`, `9093`, `3001`                           | Порты мониторинга на хосте                                                                                                                           |
+| `GRAFANA_ADMIN_USER`, `GRAFANA_ADMIN_PASSWORD`         | `admin`, `admin`                                 | Вход в Grafana                                                                                                                                       |
+| `ALERT_WEBHOOK_URL`                                    | `http://alert-receiver:8080/alerts`              | Куда Alertmanager отправляет уведомления                                                                                                             |
+| `ALERT_HEARTBEAT_URL`                                  | `http://alert-receiver:8080/heartbeat`           | Куда отправляется сердцебиение `Watchdog` (dead man's switch)                                                                                        |
+| `ALERT_HEARTBEAT_TIMEOUT_SECONDS`                      | `300`                                            | Через сколько секунд без сердцебиения `alert-receiver` пишет тревогу                                                                                 |
 
 В `.env.example` эти переменные — в блоке «Только для docker-compose». В контейнерах строки
-подключения собираются из них: `api` входит в PostgreSQL как `API_DATABASE_USER`, `worker` — как
-`WORKER_DATABASE_USER`. `SERVICE_NAME` у процессов свой (`tournament-betting-api`,
-`tournament-betting-worker`); `NODE_ENV=production`, `SWAGGER_ENABLED` и `DEV_TOOLS_ENABLED` по
-умолчанию включены явно, чтобы работали адреса и примеры README. Остальные параметры (курсы,
-retry, auth, CORS) берутся из `.env`. У `JWT_SECRET` в Compose значения по умолчанию нет: без него
-в `.env` контейнер `api` не запускается.
+подключения собираются из них: `api` входит в PostgreSQL как `API_DATABASE_USER` и в RabbitMQ как
+`RABBITMQ_API_USER`, `worker` — как `WORKER_DATABASE_USER` и `RABBITMQ_WORKER_USER`, `cli` — как
+`API_DATABASE_USER` и `RABBITMQ_CLI_USER`. Общего `RABBITMQ_URL` у контейнеров нет,
+`RABBITMQ_MANAGEMENT_URL` им не передаётся. `SERVICE_NAME` у процессов свой
+(`tournament-betting-api`, `tournament-betting-worker`, `tournament-betting-cli`);
+`NODE_ENV=production`, `SWAGGER_ENABLED` и `DEV_TOOLS_ENABLED` по умолчанию включены явно, чтобы
+работали адреса и примеры README. Остальные параметры (курсы, retry, auth, CORS) берутся из
+`.env`. У `JWT_SECRET` и паролей RabbitMQ в Compose значений по умолчанию нет: без `JWT_SECRET`
+не запускается `api`, без паролей RabbitMQ — `rabbitmq-users`, а за ним `api`, `worker` и `cli`.
+Пароль пользователя процесса — не короче 12 символов из `[A-Za-z0-9._~-]`, например
+`openssl rand -hex 24`; пароли `.env.example` (`dev_api_password`, `dev_worker_password`,
+`dev_cli_password`, у администратора `tournament`) — только для локальной разработки.
 Значения по умолчанию годятся только для локального окружения: порты опубликованы на 127.0.0.1,
 реальные секреты в репозиторий не попадают (`.env` в `.gitignore`). Чтобы открыть сервисы в сеть
 (`BIND_ADDRESS=0.0.0.0`), сначала смените все пароли и `JWT_SECRET` и выключите
@@ -959,7 +1033,7 @@ v2.
 ```bash
 pnpm install                                   # зависимости; postinstall — prisma generate
 cp .env.example .env                           # затем задать JWT_SECRET (Быстрый старт)
-docker compose up -d --wait postgres rabbitmq  # PostgreSQL и RabbitMQ
+docker compose up -d --wait postgres rabbitmq rabbitmq-users
 pnpm db:migrate                                # миграции владельцем схемы из DATABASE_URL
 pnpm dev                                       # API и Worker в watch-режиме (concurrently)
 ```
@@ -967,7 +1041,9 @@ pnpm dev                                       # API и Worker в watch-режи
 `pnpm dev` запускает два процесса с префиксами `API` и `WORKER`; по отдельности —
 `pnpm dev:api` и `pnpm dev:worker`. Нужен корневой `.env`: оба процесса читают его
 (`nest start --env-file ../../.env`). Локально они подключаются владельцем схемы из
-`DATABASE_URL`; раздельные роли действуют в Docker Compose.
+`DATABASE_URL`; раздельные роли действуют в Docker Compose. К RabbitMQ оба процесса подключаются
+пользователем Worker-а из `RABBITMQ_URL`; пользователей процессов создаёт сервис `rabbitmq-users`
+([раздел 7](#пользователи-и-права)).
 
 ### Вариант 2: всё в Docker Compose
 
@@ -976,41 +1052,60 @@ cp .env.example .env      # JWT_SECRET задать так же
 docker compose up --build -d --wait
 ```
 
-Поднимаются PostgreSQL, RabbitMQ, однократные `migrate` и `db-users`, `api`, `worker`,
-postgres_exporter, Prometheus, Alertmanager, `alert-receiver` и Grafana. Все порты опубликованы
-только на `BIND_ADDRESS` (127.0.0.1).
+Поднимаются PostgreSQL, RabbitMQ, однократные `migrate`, `db-users` и `rabbitmq-users`, `api`,
+`worker`, postgres_exporter, Prometheus, Alertmanager, `alert-receiver` и Grafana. Все порты
+опубликованы только на `BIND_ADDRESS` (127.0.0.1).
 
-| Сервис     | Образ                                                           | Что делает                                                                                                                                                                                                                                                                                                           |
-| ---------- | --------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `migrate`  | `tournament-betting-migrator:local` (стадия `migrator`)         | `prisma migrate deploy` владельцем схемы (`POSTGRES_USER`), один раз                                                                                                                                                                                                                                                 |
-| `db-users` | `postgres:18.7-alpine3.25`                                      | После `migrate`, при каждом `up`: пользователи `tournament_api` и `tournament_worker` (пароли из `.env`) с членством в ролях `tournament_api_access` и `tournament_worker_access`, роль `postgres_exporter`. Падает, если пользователи API и Worker совпадают; у пользователя до v1.4 `tournament_app` снимает LOGIN |
-| `api`      | `tournament-betting:local` (стадия `runtime`, CMD по умолчанию) | HTTP 3000 на `BIND_ADDRESS:APP_PORT`; `/metrics` 9464 — только во внутренней сети                                                                                                                                                                                                                                    |
-| `worker`   | тот же образ, `node apps/worker/dist/apps/worker/src/main.js`   | Наружу не публикуется: health 3002 читает Docker, `/metrics` 9465 — Prometheus                                                                                                                                                                                                                                       |
+| Сервис           | Образ                                                           | Что делает                                                                                                                                                                                                                                                                                                           |
+| ---------------- | --------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `migrate`        | `tournament-betting-migrator:local` (стадия `migrator`)         | `prisma migrate deploy` владельцем схемы (`POSTGRES_USER`), один раз                                                                                                                                                                                                                                                 |
+| `db-users`       | `postgres:18.7-alpine3.25`                                      | После `migrate`, при каждом `up`: пользователи `tournament_api` и `tournament_worker` (пароли из `.env`) с членством в ролях `tournament_api_access` и `tournament_worker_access`, роль `postgres_exporter`. Падает, если пользователи API и Worker совпадают; у пользователя до v1.4 `tournament_app` снимает LOGIN |
+| `rabbitmq-users` | `node:22.24.0-alpine3.25`                                       | Когда RabbitMQ здоров, при каждом `up`: пользователи `tournament_api`, `tournament_worker`, `tournament_cli` и их права из `infrastructure/rabbitmq/permissions.json` через management API, пароли из `.env` ([раздел 7](#пользователи-и-права))                                                                     |
+| `api`            | `tournament-betting:local` (стадия `runtime`, CMD по умолчанию) | HTTP 3000 на `BIND_ADDRESS:APP_PORT`; `/metrics` 9464 — только во внутренней сети                                                                                                                                                                                                                                    |
+| `worker`         | тот же образ, `node apps/worker/dist/apps/worker/src/main.js`   | Наружу не публикуется: health 3002 читает Docker, `/metrics` 9465 — Prometheus                                                                                                                                                                                                                                       |
+| `cli`            | тот же образ, `node apps/api/dist/scripts/redrive-dlq.js`       | Профиль `cli`, с `up` не запускается: `docker compose run --rm cli …`. PostgreSQL — пользователь API, RabbitMQ — пользователь CLI                                                                                                                                                                                    |
 
-`api` и `worker` стартуют, когда PostgreSQL и RabbitMQ здоровы, а `migrate` и `db-users`
-завершились успешно; их healthcheck — `/health/ready`. CLI-скрипты — в том же образе:
-`docker compose exec api|worker node apps/api/dist/scripts/<имя>.js`. Контейнер выбирается по
-правам роли БД: администратор — `api`, rebuild и `dlq:redrive` — `worker`
-([раздел 13](#13-publishing-test-events)).
+`api` и `worker` стартуют, когда PostgreSQL и RabbitMQ здоровы, а `migrate`, `db-users` и
+`rabbitmq-users` завершились успешно; их healthcheck — `/health/ready`. CLI-скрипты — в том же
+образе:
+
+- с RabbitMQ (`redrive-dlq`, `publish-settled`, `publish-rollback`, `seed`) — сервис `cli`:
+  `docker compose run --rm cli apps/api/dist/scripts/<имя>.js [опции]`
+  ([раздел 13](#13-publishing-test-events)). Опции идут после пути скрипта: команда сервиса
+  заменяется целиком. Без аргументов `docker compose run --rm cli` — dry-run `dlq:redrive`. Если
+  стек уже поднят, добавьте `--no-deps`: иначе `run` заново выполнит одноразовые `migrate`,
+  `db-users` и `rabbitmq-users` (безвредно, но медленнее);
+- только с PostgreSQL — `docker compose exec` в контейнере с нужной ролью БД: `create-admin` —
+  в `api` ([администратор](#администратор)), `reconcile` — в `worker`
+  ([раздел 11](#сверка-журнала-и-рейтинга)).
 
 Если раньше запускался вариант 2, перед вариантом 1 остановите контейнеры приложения:
 `docker compose stop api worker`.
 
+**`.env` до отдельных пользователей RabbitMQ.** Добавьте в него из `.env.example` шесть строк
+`RABBITMQ_API_USER`, `RABBITMQ_API_PASSWORD`, `RABBITMQ_WORKER_USER`, `RABBITMQ_WORKER_PASSWORD`,
+`RABBITMQ_CLI_USER`, `RABBITMQ_CLI_PASSWORD` (вне локальной машины — свои пароли). Без них
+`rabbitmq-users` завершается с ошибкой `RABBITMQ_API_PASSWORD is not set`, и `api` и `worker` не
+запускаются. Том брокера пересоздавать не нужно; `RABBITMQ_DEFAULT_PASS` должен совпадать с
+паролем, с которым том создан (прежнее значение по умолчанию — `tournament`, теперь его нет). Для
+варианта 1 замените и `RABBITMQ_URL` строкой из `.env.example` (пользователь Worker-а): со старой
+строкой процессы с хоста входят администратором.
+
 ### Адреса
 
-| Сервис              | Адрес                                                                 | Учётные данные                               |
-| ------------------- | --------------------------------------------------------------------- | -------------------------------------------- |
-| API                 | http://localhost:3000/api/v1                                          | регистрация или `pnpm create-admin`          |
-| Swagger             | http://localhost:3000/api/docs                                        | кнопка Authorize — access token              |
-| Health API          | http://localhost:3000/health/live, http://localhost:3000/health/ready | —                                            |
-| Health Worker       | http://localhost:3002/health/ready (только вариант 1)                 | —                                            |
-| PostgreSQL          | `localhost:5432`, база `tournament_betting`                           | `tournament` / `tournament` — владелец схемы |
-| RabbitMQ AMQP       | `localhost:5672`                                                      | `tournament` / `tournament`                  |
-| RabbitMQ management | http://localhost:15672                                                | `tournament` / `tournament`                  |
-| Grafana             | http://localhost:3001 (вариант 2)                                     | `admin` / `admin`                            |
-| Prometheus          | http://localhost:9090 (вариант 2)                                     | —                                            |
-| Alertmanager        | http://localhost:9093 (вариант 2)                                     | —                                            |
-| Уведомления алертов | `docker compose logs -f alert-receiver`                               | —                                            |
+| Сервис              | Адрес                                                                 | Учётные данные                                                       |
+| ------------------- | --------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| API                 | http://localhost:3000/api/v1                                          | регистрация или `pnpm create-admin`                                  |
+| Swagger             | http://localhost:3000/api/docs                                        | кнопка Authorize — access token                                      |
+| Health API          | http://localhost:3000/health/live, http://localhost:3000/health/ready | —                                                                    |
+| Health Worker       | http://localhost:3002/health/ready (только вариант 1)                 | —                                                                    |
+| PostgreSQL          | `localhost:5432`, база `tournament_betting`                           | `tournament` / `tournament` — владелец схемы                         |
+| RabbitMQ AMQP       | `localhost:5672`                                                      | пользователи процессов из `.env` ([раздел 7](#пользователи-и-права)) |
+| RabbitMQ management | http://localhost:15672                                                | администратор `tournament` / `tournament` (`.env.example`)           |
+| Grafana             | http://localhost:3001 (вариант 2)                                     | `admin` / `admin`                                                    |
+| Prometheus          | http://localhost:9090 (вариант 2)                                     | —                                                                    |
+| Alertmanager        | http://localhost:9093 (вариант 2)                                     | —                                                                    |
+| Уведомления алертов | `docker compose logs -f alert-receiver`                               | —                                                                    |
 
 ### Администратор
 
@@ -1074,7 +1169,13 @@ pnpm typecheck         # tsc --noEmit
 
 **Переход на v1.4.** Миграция `20261210170000_v1_4_users_rates_ordering` требует пустых таблиц
 `bets`, `player_scores`, `score_ledger`, `processed_events`: старые ставки ссылаются на игроков,
-которых нет в `users` (DEC-063). Локально — `docker compose down -v` и миграции заново.
+которых нет в `users` (DEC-063). Файл миграции не меняется: она уже могла быть применена.
+
+- Только локальное тестовое окружение: `docker compose down -v` (удаляет volumes со всеми
+  данными) и миграции заново.
+- База с ценными данными: сначала `pnpm db:backup`. Дальше нужна отдельная data migration:
+  сопоставить старые `playerId` с учётными записями `users`, перевести `winAmount` из gross в net,
+  заполнить новые `NOT NULL`-поля. В проекте её нет (раздел 16).
 
 ### Сверка журнала и рейтинга
 
@@ -1139,8 +1240,9 @@ pnpm test:cov          # с отчётом покрытия в coverage/unit
 снимка, конфигурация, валидация событий обоих форматов и `schemaVersion`/`betVersion`, переходы
 состояний и проверка версий ставки, политика ACK/retry/DLQ consumer'а, пауза consumer и проверка
 зависимостей, отпечаток события, классификация ошибок БД, повтор транзакций, RabbitMQService на
-заглушке amqp-connection-manager, возврат из DLQ, readiness обоих процессов, Producer, фильтр
-ошибок HTTP, метрики, очистка секретов.
+заглушке amqp-connection-manager, права пользователей RabbitMQ и режим топологии каждого
+процесса, возврат из DLQ, readiness обоих процессов, Producer, фильтр ошибок HTTP, метрики, очистка
+секретов.
 
 ### Integration и E2E
 
@@ -1166,11 +1268,18 @@ auth. Игроков тесты создают через `test/support/players.
   доставка, уникальность `eventId` и `betId`, повторно использованный `eventId`, проверка версий
   ставки, неизвестный игрок, снимки курсов, параллельная обработка одной ставки и одного игрока,
   повтор транзакции при deadlock, `lock_timeout` и `statement_timeout`, атомарность при сбоях на
-  промежуточных шагах, рейтинг с игроками без очков, сверка и rebuild (`reconciliation.spec.ts`).
+  промежуточных шагах, рейтинг с игроками без очков, сверка и rebuild (`reconciliation.spec.ts`),
+  права ролей БД (`database-privileges.spec.ts`), сессии и общие лимиты (`auth.spec.ts`,
+  `rate-limits.spec.ts`). `rabbitmq-permissions.spec.ts` проверяет на реальном брокере каждое
+  право и каждый отказ пользователей API, Worker и CLI: временных пользователей создаёт тот же
+  `users.mjs` через management API на `localhost:55673` (другой адрес — `RABBITMQ_MANAGEMENT_API`).
 - **E2E** (Producer → RabbitMQ → Worker → PostgreSQL → API): полный поток обоих событий в обоих
   форматах, delayed retry и DLQ по типам, нарушение порядка версий, регистрация, вход, refresh,
   лидерборд по JWT, dev-tools, observability, отказ и восстановление PostgreSQL и RabbitMQ,
   graceful shutdown.
+
+Остальные integration- и E2E-тесты подключаются к тестовому брокеру администратором
+(`tournament_test` из `.env.test`).
 
 Обязательные сценарии §12.4 — в `test/e2e/event-flow.e2e-spec.ts`,
 `test/integration/settlement.spec.ts`, `test/integration/atomicity.spec.ts`,
@@ -1223,6 +1332,14 @@ pnpm audit --audit-level=high              # всё дерево
 | `monitoring`      | `pnpm check:monitoring`, `test:alerts`, `test:alert-routing`, `test:alert-inhibition`                                                                                                      |
 | `docker`          | Сборка образов `runtime` и `migrator`, наличие точек входа API и Worker в runtime-образе                                                                                                   |
 
+pnpm ставится через corepack из Node по полю `packageManager` (`pnpm/action-setup` работал на
+снятом с поддержки Node.js 20): `actions/setup-node` без кеша → `corepack enable && corepack
+install` → `setup-node` с `cache: pnpm`. В `security` и `monitoring` зависимости не ставятся, кеш
+pnpm выключен (`package-manager-cache: false`). Отчёт о покрытии — `actions/upload-artifact@v7`.
+Все действия CI работают на Node.js 24: `actions/checkout@v5`, `actions/setup-node@v5`,
+`actions/upload-artifact@v7` (v5 ещё на Node.js 20); gitleaks запускается образом Docker
+`ghcr.io/gitleaks/gitleaks`, а не действием.
+
 ## 13. Publishing Test Events
 
 Producer — `BetEventProducer` (`apps/api/src/modules/events/producers`). CLI-скрипты и dev-tools
@@ -1243,12 +1360,14 @@ pnpm publish:settled --player <playerId> --currency EUR --stake 50.00 --win 70.5
 pnpm publish:rollback --bet <betId> --player <playerId>
 ```
 
-В контейнере (вариант 2 раздела 10). Флаг `-T` отключает псевдотерминал: без него Docker сливает
-stderr с stdout, и лог попал бы в JSON результата.
+В контейнере (вариант 2 раздела 10) — сервисом `cli` с пользователем RabbitMQ CLI. Опции идут
+после пути скрипта; `--no-deps` не перезапускает одноразовые сервисы уже поднятого стека. Флаг `-T`
+отключает псевдотерминал: без него Docker сливает stderr с stdout, и лог попал бы в JSON
+результата.
 
 ```bash
-docker compose exec -T api node apps/api/dist/scripts/publish-settled.js --player <playerId> --currency EUR --win 70.50
-docker compose exec -T api node apps/api/dist/scripts/publish-rollback.js --bet <betId> --player <playerId>
+docker compose run --rm --no-deps -T cli apps/api/dist/scripts/publish-settled.js --player <playerId> --currency EUR --win 70.50
+docker compose run --rm --no-deps -T cli apps/api/dist/scripts/publish-rollback.js --bet <betId> --player <playerId>
 ```
 
 Параметры `publish:settled`:
@@ -1321,8 +1440,9 @@ pnpm seed --mode database --players 100000
 ```
 
 Режим `rabbitmq` (по умолчанию) печатает в отчёте id игроков и демо-пароль: под ними можно войти
-и посмотреть рейтинг. В Docker Compose он запускается в контейнере `api` (игроков создаёт роль
-API): `docker compose exec -T api node apps/api/dist/scripts/seed.js [опции]`. Режим `database`
+и посмотреть рейтинг. В Docker Compose он запускается сервисом `cli`: игроков создаёт
+пользователь PostgreSQL API, события публикует пользователь RabbitMQ CLI —
+`docker compose run --rm --no-deps -T cli apps/api/dist/scripts/seed.js [опции]`. Режим `database`
 пишет и пользователей, и ставки в обход обработчиков, поэтому работает только под владельцем
 схемы (с хоста, `DATABASE_URL` из `.env`) и отказывается работать при `NODE_ENV=production`.
 
@@ -1388,6 +1508,7 @@ Access token — JWT HS256 с claims:
 {
   "sub": "550e8400-e29b-41d4-a716-446655440000",
   "role": "PLAYER",
+  "sid": "2b1e4c7a-9d3f-4e8b-a6c5-7f0d1e2a3b4c",
   "iss": "tournament-betting",
   "aud": "tournament-betting-api",
   "iat": 1781085600,
@@ -1548,28 +1669,50 @@ are still paused`, в метриках — `app_consumers_paused{reason="databas
 ### Как вернуть события из DLQ
 
 После устранения причины (игрок зарегистрирован, settlement опубликован, добавлен курс) события
-возвращаются в `bet.events` с исходным routing key (DEC-041):
+возвращаются в `bet.events` с исходным routing key (DEC-041, DEC-068). По умолчанию команда ничего
+не меняет (dry-run). Возврат — только с `--confirm`, `--reason` и `--actor`: запись
+`admin_audit_log` (`dlq.replay`: кто, почему, очереди, фильтры) делается до возврата первого
+сообщения. DLQ читает только пользователь RabbitMQ CLI ([раздел 7](#пользователи-и-права)).
 
 ```bash
-pnpm dlq:redrive --dry-run                     # что было бы возвращено, DLQ не меняется
-pnpm dlq:redrive                               # вернуть до 100 событий
-pnpm dlq:redrive --error-code PLAYER_NOT_FOUND # только с этим кодом ошибки
-pnpm dlq:redrive --queue rollback --limit 10   # только из bet.rollback.dlq, не больше 10
+# в отдельном терминале: адрес пользователя CLI (в .env — пользователь Worker-а, DLQ он не читает)
+export RABBITMQ_URL="amqp://tournament_cli:$(sed -n 's/^RABBITMQ_CLI_PASSWORD=//p' .env)@localhost:5672"
+pnpm dlq:redrive                                 # dry-run: что было бы возвращено
+pnpm dlq:redrive --error-code PLAYER_NOT_FOUND   # dry-run с фильтром
+pnpm dlq:redrive --error-code PLAYER_NOT_FOUND --confirm \
+  --reason "players registered, incident #12" --actor ops@example.com
 ```
 
-В контейнере: `docker compose exec -T worker node apps/api/dist/scripts/redrive-dlq.js [опции]`.
+В Docker Compose (стек поднят, поэтому `--no-deps`) — сервис `cli`: без аргументов он делает
+dry-run, опции идут после пути скрипта.
 
-| Параметр       | По умолчанию | Описание                                     |
-| -------------- | ------------ | -------------------------------------------- |
-| `--dry-run`    | —            | Только отчёт: сообщения остаются в DLQ       |
-| `--limit N`    | `100`        | Сколько событий вернуть, не больше           |
-| `--scan N`     | `10000`      | Сколько сообщений DLQ просмотреть, не больше |
-| `--queue`      | обе          | `settled` или `rollback` — какая DLQ         |
-| `--error-code` | все          | Код ошибки сообщения                         |
+```bash
+docker compose run --rm --no-deps -T cli
+docker compose run --rm --no-deps -T cli apps/api/dist/scripts/redrive-dlq.js --queue rollback \
+  --limit 10 --confirm --reason "rates fixed, incident #12" --actor ops@example.com
+```
 
-Событие удаляется из DLQ только после того, как брокер подтвердил его копию; копия снова получает
-все попытки, `x-redrive-count` увеличивается. Отчёт печатается в stdout в виде JSON. Повторный
-запуск безопасен: уже применённое событие распознаётся по `eventId` как дубликат.
+| Параметр              | По умолчанию | Описание                                                               |
+| --------------------- | ------------ | ---------------------------------------------------------------------- |
+| `--confirm`           | —            | Вернуть события; без него — dry-run. Нужны `--reason` и `--actor`      |
+| `--reason`, `--actor` | —            | Причина (до 500 символов) и исполнитель (до 320) для `admin_audit_log` |
+| `--limit N`           | `100`        | Сколько событий вернуть (в dry-run — показать), не больше              |
+| `--scan N`            | `10000`      | Сколько сообщений просмотреть в каждой DLQ, не больше                  |
+| `--queue`             | обе          | `settled` или `rollback` — какая DLQ                                   |
+| `--error-code`        | все          | Код ошибки: `x-error-code`, у старых копий — `x-last-error-code`       |
+| `--event-id`          | все          | Одно событие: `x-event-id` или `message_id`                            |
+| `--bet`               | все          | События одной ставки (`betId` из payload)                              |
+| `--dry-run`           | —            | Явный dry-run; вместе с `--confirm` — ошибка                           |
+
+Событие удаляется из DLQ только после того, как брокер подтвердил его копию. В копии сняты
+заголовки отказа (`x-retry-attempt`, `x-error-code`, `x-failed-at` и другие), поэтому событие снова
+получает все попытки; `x-redrive-count` увеличивается. Один запуск берёт из каждой DLQ не больше
+сообщений, чем в ней было в начале: событие, которое после возврата снова не прошло обработку,
+попадает в конец DLQ новой копией и ждёт следующего запуска. Сообщения, не подошедшие под фильтры,
+до конца команды не подтверждаются: в этом запуске они не выдаются повторно и остаются в DLQ на
+своих местах. Отчёт — JSON в stdout (`dryRun`, `scanned`, `redriven`, `wouldRedrive`, `skipped`,
+`unknownType`, `items` без payload). Повторный запуск безопасен: уже применённое событие
+распознаётся по `eventId` как дубликат.
 
 ### Ошибки HTTP
 
@@ -1585,20 +1728,20 @@ pnpm dlq:redrive --queue rollback --limit 10   # только из bet.rollback.
 }
 ```
 
-| Статус | `code`                                                                                                                                            | Когда                                                                                         |
-| ------ | ------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
-| 400    | `VALIDATION_ERROR`, `MALFORMED_JSON`                                                                                                              | DTO, заголовки, тело не JSON; `details` — поле и причина                                      |
-| 401    | `AUTHENTICATION_REQUIRED`, `INVALID_ACCESS_TOKEN`, `ACCESS_TOKEN_EXPIRED`, `INVALID_CREDENTIALS`, `INVALID_REFRESH_TOKEN`, `REFRESH_TOKEN_REUSED` | Нет или неверная аутентификация                                                               |
-| 403    | `FORBIDDEN`, `ACCOUNT_BLOCKED`, `PLAYER_ID_MISMATCH`, `CSRF_REJECTED`                                                                             | Нет прав, пользователь заблокирован, identity mismatch, нет CSRF-заголовка или чужой `Origin` |
-| 404    | `NOT_FOUND`, `USER_NOT_FOUND`, `EVENT_NOT_FOUND`                                                                                                  | Неизвестный путь или ресурс                                                                   |
-| 405    | `METHOD_NOT_ALLOWED`                                                                                                                              | Метод не поддерживается                                                                       |
-| 409    | `CONFLICT`, `EMAIL_ALREADY_REGISTERED`                                                                                                            | Конфликт состояния                                                                            |
-| 413    | `PAYLOAD_TOO_LARGE`                                                                                                                               | Тело больше `HTTP_BODY_LIMIT`                                                                 |
-| 415    | `UNSUPPORTED_MEDIA_TYPE`                                                                                                                          | Неподдерживаемая кодировка или charset тела                                                   |
-| 422    | `UNPROCESSABLE_ENTITY`                                                                                                                            | Формат допустим, значение семантически неприемлемо                                            |
-| 429    | `RATE_LIMITED`, `LOGIN_TEMPORARILY_LOCKED`                                                                                                        | Rate limit или временная блокировка входа; заголовок `Retry-After`                            |
-| 500    | `INTERNAL_ERROR`, `DATA_INTEGRITY_ERROR`                                                                                                          | Внутренняя ошибка или нарушение инварианта данных; детали только в логе                       |
-| 503    | `SERVICE_UNAVAILABLE`                                                                                                                             | PostgreSQL недоступен или запрос не уложился в таймаут базы                                   |
+| Статус | `code`                                                                                                                                                               | Когда                                                                                                                          |
+| ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| 400    | `VALIDATION_ERROR`, `MALFORMED_JSON`                                                                                                                                 | DTO, заголовки, тело не JSON; `details` — поле и причина                                                                       |
+| 401    | `AUTHENTICATION_REQUIRED`, `INVALID_ACCESS_TOKEN`, `ACCESS_TOKEN_EXPIRED`, `SESSION_REVOKED`, `INVALID_CREDENTIALS`, `INVALID_REFRESH_TOKEN`, `REFRESH_TOKEN_REUSED` | Нет или неверная аутентификация, сессия отозвана или истекла                                                                   |
+| 403    | `FORBIDDEN`, `ACCOUNT_BLOCKED`, `ROLE_CHANGED`, `PLAYER_ID_MISMATCH`, `CSRF_REJECTED`                                                                                | Нет прав, пользователь заблокирован, роль изменилась (нужен refresh), identity mismatch, нет CSRF-заголовка или чужой `Origin` |
+| 404    | `NOT_FOUND`, `USER_NOT_FOUND`, `EVENT_NOT_FOUND`                                                                                                                     | Неизвестный путь или ресурс                                                                                                    |
+| 405    | `METHOD_NOT_ALLOWED`                                                                                                                                                 | Метод не поддерживается                                                                                                        |
+| 409    | `CONFLICT`, `EMAIL_ALREADY_REGISTERED`                                                                                                                               | Конфликт состояния                                                                                                             |
+| 413    | `PAYLOAD_TOO_LARGE`                                                                                                                                                  | Тело больше `HTTP_BODY_LIMIT`                                                                                                  |
+| 415    | `UNSUPPORTED_MEDIA_TYPE`                                                                                                                                             | Неподдерживаемая кодировка или charset тела                                                                                    |
+| 422    | `UNPROCESSABLE_ENTITY`                                                                                                                                               | Формат допустим, значение семантически неприемлемо                                                                             |
+| 429    | `RATE_LIMITED`, `LOGIN_TEMPORARILY_LOCKED`                                                                                                                           | Rate limit или временная блокировка входа; заголовок `Retry-After`                                                             |
+| 500    | `INTERNAL_ERROR`, `DATA_INTEGRITY_ERROR`                                                                                                                             | Внутренняя ошибка или нарушение инварианта данных; детали только в логе                                                        |
+| 503    | `SERVICE_UNAVAILABLE`                                                                                                                                                | PostgreSQL недоступен (в том числе для проверки сессии) или запрос не уложился в таймаут базы                                  |
 
 Stack trace, SQL, строки подключения и claims JWT в ответ не попадают. `requestId` совпадает с
 заголовком `X-Request-Id` ответа и с полями `req.id` и `correlationId` в логе запроса.
@@ -1645,24 +1788,34 @@ Stack trace, SQL, строки подключения и claims JWT в отве�
 - **Последовательная обработка.** Один активный consumer и prefetch 1: пропускная способность
   ограничена одним событием в работе; длинная задержка одного события задерживает остальные.
   Путь масштабирования — партиции по `betId` (DEC-049).
-- **Окно ожидания версии ограничено.** Событие с пропуском версии или rollback раньше settlement
-  ждёт сумму `RABBITMQ_RETRY_DELAYS_MS` (по умолчанию 2 мин 35 с), затем уходит в DLQ; вернуть —
-  `pnpm dlq:redrive --error-code BET_VERSION_GAP` или `--error-code BET_NOT_FOUND`. Таблицы
-  ожидающих событий нет.
+- **Окно ожидания версии ограничено** (§9, §27.5). Событие с пропуском версии или rollback раньше
+  settlement исчерпывает повторы (5 с, 30 с, 2 мин — около 2 мин 35 с) и уходит в DLQ; вернуть —
+  `pnpm dlq:redrive --confirm` с `--error-code BET_VERSION_GAP` или `BET_NOT_FOUND`
+  ([раздел 15](#как-вернуть-события-из-dlq)). Окно задаёт `RABBITMQ_RETRY_DELAYS_MS`: на каждую
+  задержку создаётся своя TTL-очередь, например `5000,30000,120000,600000,1800000` даёт около
+  42 мин. Для production план — хранилище ожидающих событий (parking): событие с пропущенной
+  версией сохраняется и запускается автоматически после применения предыдущей версии. Не
+  реализовано (DEC-047).
+- **Нет data migration для данных до v1.4.** Миграция v1.4 требует пустых scoring-таблиц;
+  перенос старых данных (`playerId` → `users`, `winAmount` из gross в net, новые `NOT NULL`-поля)
+  не реализован (DEC-063).
 - **Регистрация раньше событий.** Событие игрока, который ещё не зарегистрирован, уходит в DLQ
   (`PLAYER_NOT_FOUND`) и требует ручного возврата (DEC-050).
-- **Access token действует до `exp`.** Logout и блокировка отзывают сессии и refresh tokens, но
-  выданный access token (до 15 минут) остаётся валидным: denylist нет (DEC-053). По базе
-  перепроверяются только действия администратора: блокировка и публикация через dev-tools.
+- **Проверка сессии на каждом запросе.** Мгновенный отзыв access token стоит одного запроса к
+  PostgreSQL по первичным ключам на каждый аутентифицированный запрос; при недоступной БД
+  защищённые маршруты отвечают `503` (DEC-065).
 - **Параллельный refresh.** Два одновременных refresh с одним токеном считаются повторным
   использованием: отзываются family и сессия, нужен новый вход (DEC-053).
-- **Rate limit в памяти процесса.** Счётчики `@nestjs/throttler` и блокировки входа живут в
-  памяти API: при нескольких репликах лимит действует на каждую отдельно (DEC-054). Лимиты
-  считаются по IP клиента; за обратным прокси нужен `trust proxy` Express (настройки нет), иначе
-  все клиенты делят один лимит.
+- **Общий rate limit в PostgreSQL** (DEC-066). Окно фиксированное: на стыке окон возможно до двух
+  лимитов подряд. Флуд с одного IP сериализуется на одной строке счётчика. Лимиты считаются по
+  `req.ip`: за обратным прокси нужен верный `TRUST_PROXY`, иначе возможна подмена IP или один
+  счётчик на всех клиентов.
 - **IAM без OAuth/SSO, 2FA, подтверждения email и восстановления пароля** (DEC-055).
-- **Один пользователь RabbitMQ.** API и Worker подключаются к брокеру одним пользователем
-  (`RABBITMQ_DEFAULT_USER`): раздельные права, как у ролей PostgreSQL, для RabbitMQ не настроены.
+- **Права RabbitMQ — по ресурсам, не по routing key** (DEC-067). Topic permissions не заданы: API
+  и CLI могут публиковать в `bet.events` с любым routing key, тип события проверяет consumer.
+  Чтение DLQ у CLI разрешает и consume, и purge: отдельного права только на `basic.get` в RabbitMQ
+  нет. Integration- и E2E-тесты подключаются к тестовому брокеру администратором; права
+  пользователей процессов проверяет `rabbitmq-permissions.spec.ts` на временных пользователях.
 - **Backup вручную.** Расписание, retention, шифрование дампов и PITR не автоматизированы;
   сообщения RabbitMQ (в том числе DLQ) в backup не входят (DEC-064).
 - **Стоимость запроса позиции.** Запрос позиции считает игроков выше текущего: для лидеров — по
@@ -1725,8 +1878,10 @@ tournament-betting/
 │   ├── e2e/                       # Producer → RabbitMQ → Worker → PostgreSQL → API
 │   └── support/                   # окружение, игроки, failpoints, TCP-прокси, чтение логов
 ├── infrastructure/
-│   ├── docker/                    # backend.Dockerfile, init PostgreSQL, alert-receiver
-│   ├── rabbitmq/, prometheus/, grafana/, alertmanager/
+│   ├── docker/                    # backend.Dockerfile, postgres/db-users.sql, alert-receiver,
+│   │                              # postgres-exporter
+│   ├── rabbitmq/                  # rabbitmq.conf, enabled_plugins, permissions.json, users.mjs
+│   ├── prometheus/, grafana/, alertmanager/
 ├── .github/workflows/ci.yml
 ├── docker-compose.yml, prisma.config.ts, tsconfig.json
 ├── package.json, pnpm-workspace.yaml, pnpm-lock.yaml, .npmrc
@@ -1740,20 +1895,20 @@ tournament-betting/
 | Пакет         | Имя      | Команды                                                         |
 | ------------- | -------- | --------------------------------------------------------------- |
 | корень        | —        | `pnpm dev`, `build`, `lint`, `typecheck`, `test:*`, `db:*`, CLI |
-| `apps/api`    | `api`    | `pnpm --filter api dev                                          | build | start` |
-| `apps/worker` | `worker` | `pnpm --filter worker dev                                       | build | start` |
+| `apps/api`    | `api`    | `pnpm --filter api dev`, `build`, `start`                       |
+| `apps/worker` | `worker` | `pnpm --filter worker dev`, `build`, `start`                    |
 
 ## 18. Starting API, Worker and both Frontends
 
-| Что                 | Команда                                         | Статус                  |
-| ------------------- | ----------------------------------------------- | ----------------------- |
-| Инфраструктура      | `docker compose up -d --wait postgres rabbitmq` | есть                    |
-| API и Worker вместе | `pnpm dev`                                      | есть                    |
-| Только API          | `pnpm dev:api`                                  | есть                    |
-| Только Worker       | `pnpm dev:worker`                               | есть                    |
-| Всё в Docker        | `docker compose up --build -d --wait`           | есть (раздел 10)        |
-| User Frontend       | —                                               | не реализован (DEC-059) |
-| Developer Console   | —                                               | не реализован (DEC-059) |
+| Что                 | Команда                                                        | Статус                  |
+| ------------------- | -------------------------------------------------------------- | ----------------------- |
+| Инфраструктура      | `docker compose up -d --wait postgres rabbitmq rabbitmq-users` | есть                    |
+| API и Worker вместе | `pnpm dev`                                                     | есть                    |
+| Только API          | `pnpm dev:api`                                                 | есть                    |
+| Только Worker       | `pnpm dev:worker`                                              | есть                    |
+| Всё в Docker        | `docker compose up --build -d --wait`                          | есть (раздел 10)        |
+| User Frontend       | —                                                              | не реализован (DEC-059) |
+| Developer Console   | —                                                              | не реализован (DEC-059) |
 
 По §24.7 `pnpm dev` должен запускать и оба фронтенда; так как их нет, он запускает API и Worker.
 Backend для фронтендов готов:
@@ -1793,7 +1948,7 @@ Developer Console не реализована (DEC-059). Её сценарии �
 | Event Explorer        | `GET /api/v1/dev-tools/events`, `/events/:eventId`                  | лог Worker по `eventId`                            |
 | Database Explorer     | `GET /api/v1/dev-tools/bets`, `/users`, `/players/:playerId/ledger` | `pnpm reconcile` (сверка)                          |
 | Leaderboard Inspector | `GET /api/v1/leaderboard` под токеном игрока                        | —                                                  |
-| DLQ                   | путь события в `/events/:eventId`                                   | `pnpm dlq:redrive --dry-run`, management UI        |
+| DLQ                   | путь события в `/events/:eventId`                                   | `pnpm dlq:redrive` (dry-run), management UI        |
 | System Health         | `GET /health/ready` API и Worker                                    | Grafana, Prometheus                                |
 | Блокировка            | `POST /api/v1/admin/users/:id/block`, `/unblock`                    | —                                                  |
 

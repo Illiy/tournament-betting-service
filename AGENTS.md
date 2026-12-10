@@ -28,7 +28,8 @@ PostgreSQL — источник истины, RabbitMQ — только дост
 - `ScoringService` (`apps/api/src/modules/scoring`) — единственное место расчёта и округления
   очков; курс берёт `CurrencyRateSnapshotService` по `settledAt` (DEC-046).
 - `ConsumptionGuard` ставит consumer на паузу, пока недоступны PostgreSQL или публикация
-  (DEC-037); `DeadLetterRedriveService` возвращает события из DLQ (`pnpm dlq:redrive`, DEC-041).
+  (DEC-037); `DeadLetterRedriveService` возвращает события из DLQ (`pnpm dlq:redrive`, DEC-041,
+  DEC-068).
 - `LeaderboardRepository` — SQL рейтинга, одна read-only транзакция `REPEATABLE READ` на ответ.
 - `apps/api/src/infrastructure` — PostgreSQL (Prisma, пулы соединений, `TransactionRunner`),
   RabbitMQ, логи, метрики.
@@ -39,21 +40,21 @@ PostgreSQL — источник истины, RabbitMQ — только дост
 
 ## Структура каталогов
 
-| Каталог                                                     | Что там                                                                                                   |
-| ----------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
-| `apps/api/src/config`                                       | Загрузка и проверка конфигурации (Joi): `appConfig` (API), `workerAppConfig` (Worker), CLI                |
-| `apps/api/src/common`                                       | Коды ошибок событий и API, исключения, фильтр ошибок HTTP, guards (JWT, роли, CSRF), декораторы, утилиты  |
-| `apps/api/src/infrastructure/database`                      | `PrismaService`, `TransactionRunner`, классификация ошибок БД, `generated/` (не редактировать)            |
-| `apps/api/src/infrastructure/rabbitmq`                      | Подключение, топология, публикация, consumer, retry и DLQ                                                 |
-| `apps/api/src/infrastructure/logger`, `…/metrics`           | Pino, Prometheus                                                                                          |
-| `apps/api/src/modules/<module>`                             | `auth`, `users`, `audit`, `bets`, `scoring`, `events`, `leaderboard`, `dev-tools`, `reconciliation`       |
-| `apps/api/src/health`                                       | Liveness и readiness (профили `api` и `worker`)                                                           |
-| `apps/worker/src`                                           | `main.ts`, `worker.module.ts`, `bootstrap.util.ts` — только процесс Worker                                |
-| `prisma/schema.prisma`, `prisma/migrations`                 | Схема БД и миграции                                                                                       |
-| `scripts/`                                                  | CLI: публикация событий, seed, возврат из DLQ, создание администратора, сверка; `backup.sh`, `restore.sh` |
-| `test/unit`, `test/integration`, `test/e2e`, `test/support` | Тесты и их инфраструктура                                                                                 |
-| `infrastructure/`                                           | `docker` (Dockerfile, `postgres/db-users.sql`), `rabbitmq`, `prometheus`, `alertmanager`, `grafana`       |
-| `.github/`                                                  | CI (`workflows/ci.yml`), правила gitleaks                                                                 |
+| Каталог                                                     | Что там                                                                                                                               |
+| ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `apps/api/src/config`                                       | Загрузка и проверка конфигурации (Joi): `appConfig` (API), `workerAppConfig` (Worker), CLI                                            |
+| `apps/api/src/common`                                       | Коды ошибок событий и API, исключения, фильтр ошибок HTTP, guards (JWT, роли, CSRF), декораторы, утилиты                              |
+| `apps/api/src/infrastructure/database`                      | `PrismaService`, `TransactionRunner`, классификация ошибок БД, `generated/` (не редактировать)                                        |
+| `apps/api/src/infrastructure/rabbitmq`                      | Подключение, топология, публикация, consumer, retry и DLQ                                                                             |
+| `apps/api/src/infrastructure/logger`, `…/metrics`           | Pino, Prometheus                                                                                                                      |
+| `apps/api/src/modules/<module>`                             | `auth`, `users`, `audit`, `bets`, `scoring`, `events`, `leaderboard`, `dev-tools`, `reconciliation`                                   |
+| `apps/api/src/health`                                       | Liveness и readiness (профили `api` и `worker`)                                                                                       |
+| `apps/worker/src`                                           | `main.ts`, `worker.module.ts`, `bootstrap.util.ts` — только процесс Worker                                                            |
+| `prisma/schema.prisma`, `prisma/migrations`                 | Схема БД и миграции                                                                                                                   |
+| `scripts/`                                                  | CLI: публикация событий, seed, возврат из DLQ, создание администратора, сверка; `backup.sh`, `restore.sh`                             |
+| `test/unit`, `test/integration`, `test/e2e`, `test/support` | Тесты и их инфраструктура                                                                                                             |
+| `infrastructure/`                                           | `docker` (Dockerfile, `postgres/db-users.sql`), `rabbitmq` (`permissions.json`, `users.mjs`), `prometheus`, `alertmanager`, `grafana` |
+| `.github/`                                                  | CI (`workflows/ci.yml`), правила gitleaks                                                                                             |
 
 ## Naming conventions
 
@@ -96,19 +97,23 @@ PostgreSQL — источник истины, RabbitMQ — только дост
 - Пользователь API определяется только проверенным access token: `sub` = `users.id`
   (`JwtAuthGuard`, `@CurrentUser()`). `playerId` из body, query или заголовка не доказывает
   владение: `X-Player-Id` лидерборда лишь сверяется с `sub` (`PLAYER_ID_MISMATCH`, DEC-052).
-- Права — `@Roles('ADMIN')` и `RolesGuard` на backend; скрытие в UI не защита. `RolesGuard`
-  берёт роль из токена: административное действие, которое что-то меняет, перепроверяет
-  администратора по базе (активный `ADMIN`) и пишет `admin_audit_log` (actor, action, target,
-  reason, requestId).
+- Аутентификация глобальная: каждый маршрут, кроме `@Public()` и health, проходит `JwtAuthGuard`,
+  который на каждом запросе сверяет сессию `sid`, статус и роль с БД (`AccessSessionVerifier`,
+  DEC-065). Не кешируйте это состояние: отзыв должен действовать сразу.
+- Права — `@Roles('ADMIN')` и `RolesGuard` на backend (роль, сверенная с БД); скрытие в UI не
+  защита. Административное действие, которое что-то меняет, пишет `admin_audit_log` (actor,
+  action, target, reason, requestId).
 - Endpoint, который аутентифицирует refresh cookie, защищается `CsrfGuard`
   (`X-CSRF-Protection: 1`, `Origin` из `CORS_ORIGINS`).
 - JWT подписывается и проверяется пакетом `jsonwebtoken` (`AccessTokenService`; `@nestjs/jwt`
   только ESM и не грузится в Jest) со строго заданным алгоритмом (`JWT_ALGORITHM`), `iss`, `aud`,
-  `exp`; в токен не кладутся пароль, refresh token и персональные данные. Refresh token в БД —
-  только SHA-256.
+  `exp`; `sid` обязателен. В токен не кладутся пароль, refresh token и персональные данные.
+  Refresh token в БД — только SHA-256.
+- Rate limit и блокировка входа — общие счётчики в PostgreSQL (`PostgresThrottlerStorage`,
+  `LoginAttemptsService`, DEC-066). IP клиента — только `req.ip` по `TRUST_PROXY`;
+  `X-Forwarded-For` сами не читайте.
 - Регистрация создаёт `users`, строку `player_scores` с нулём и первую сессию в одной транзакции
-  (DEC-045);
-  `ADMIN` — только `pnpm create-admin`, без строки рейтинга. Worker не создаёт пользователей:
+  (DEC-045); `ADMIN` — только `pnpm create-admin`, без строки рейтинга. Worker не создаёт пользователей:
   неизвестный игрок — `PLAYER_NOT_FOUND` (DEC-050).
 - Пароли, хеши, токены, cookie и заголовок `Authorization` не попадают в логи, ответы и тексты
   ошибок.
@@ -218,10 +223,18 @@ RETURNING`. Никаких «прочитать — посчитать в Node.j
     попытки (DEC-037); сбой публикации копии — пауза `publisher`.
 - Возврат в очередь (`nack(requeue=true)`) — только вместе с паузой consumer: без паузы это
   горячий цикл. Бесконечного requeue нет.
-- Обработка последовательная: `RABBITMQ_PREFETCH` = 1 и `x-single-active-consumer` (DEC-049).
-  Не добавляйте параллельных consumers без партиционирования по `betId`.
+- Обработка последовательная, защита в двух местах (DEC-049): `RABBITMQ_PREFETCH` принимает
+  только 1, а `RabbitMQService` выполняет сообщения подписки по одному (`registration.serial`);
+  у очереди — `x-single-active-consumer`. Не добавляйте параллельных consumers без
+  партиционирования по `betId`.
 - Публикация — только через `RabbitMQService`: `mandatory`, publisher confirm, `x-publish-id`.
   Немаршрутизируемая публикация завершается `UnroutableMessageError`, а не успехом (DEC-038).
+- У API, Worker и CLI свои пользователи RabbitMQ (DEC-067). Их права — только в
+  `infrastructure/rabbitmq/permissions.json`: новый exchange или очередь сначала добавляются туда
+  и в тесты `test/unit/rabbitmq/rabbitmq-permissions.spec.ts` и
+  `test/integration/rabbitmq-permissions.spec.ts`, иначе процесс получит `ACCESS_REFUSED` (403).
+  Топологию объявляет только Worker (`RabbitMQModule.forWorker()`) и только он вызывает
+  `consume`; API и CLI (`forApi()`, `forCli()`) пассивно проверяют exchange `bet.events`.
 - Новая ошибка получает код в `ErrorCode` и категорию; неизвестные ошибки считаются временными
   с ограниченным числом повторов.
 - Логи: дубликат — `info`, ожидание версии, конфликт и пауза consumer — `warn`, ошибка с
@@ -262,6 +275,7 @@ RETURNING`. Никаких «прочитать — посчитать в Node.j
 
 ```bash
 pnpm install              # зависимости и Prisma Client
+docker compose up -d --wait postgres rabbitmq rabbitmq-users   # инфраструктура для pnpm dev
 pnpm dev                  # API и Worker в watch-режиме (pnpm dev:api, pnpm dev:worker)
 pnpm lint                 # ESLint
 pnpm format:check         # Prettier
@@ -278,17 +292,21 @@ pnpm test:alerts          # тесты правил алертов
 pnpm test:alert-routing
 pnpm test:alert-inhibition
 pnpm check:monitoring     # promtool check config и amtool check-config
-pnpm dlq:redrive --dry-run   # какие события вернулись бы из DLQ
+pnpm dlq:redrive          # dry-run возврата из DLQ; RABBITMQ_URL — пользователь CLI
 pnpm reconcile            # сверка журнала и рейтинга (dry-run)
 pnpm db:backup            # дамп базы Docker Compose в backups/
 pnpm db:restore <файл>    # проверочное восстановление в новую базу
 ```
 
-Docker Compose: `api` и `worker` — один образ `runtime`, CLI в контейнере —
-`docker compose exec api|worker node apps/api/dist/scripts/<имя>.js`; миграции — сервис `migrate`
-(образ `migrator`), пользователи БД — сервис `db-users`. Новая переменная конфигурации
-добавляется в `.env.example` и в `environment` нужного сервиса `docker-compose.yml`: `.env` в
-контейнеры целиком не передаётся.
+Docker Compose: `api`, `worker` и `cli` — один образ `runtime`; миграции — сервис `migrate`
+(образ `migrator`), пользователи БД — `db-users`, пользователи RabbitMQ — `rabbitmq-users`.
+Скрипты с RabbitMQ (`redrive-dlq`, `publish-settled`, `publish-rollback`, `seed`) — сервисом
+`cli`: `docker compose run --rm cli apps/api/dist/scripts/<имя>.js [опции]` (`--no-deps`, если
+стек уже поднят; без аргументов — dry-run `dlq:redrive`). Скрипты только с PostgreSQL — в
+контейнере с нужной ролью БД: `create-admin` — в `api`, `reconcile` — в `worker`
+(`docker compose exec <сервис> node apps/api/dist/scripts/<имя>.js`). Новая переменная конфигурации добавляется в
+`.env.example` и в `environment` нужного сервиса `docker-compose.yml`: `.env` в контейнеры целиком
+не передаётся, `RABBITMQ_URL` у каждого процесса свой.
 
 Перед коммитом должны проходить lint, format:check, typecheck, build и все тесты.
 
@@ -296,7 +314,9 @@ Docker Compose: `api` и `worker` — один образ `runtime`, CLI в ко
 
 - Секреты не хранятся в репозитории. `.env` в `.gitignore`; `.env.example` и `.env.test`
   содержат только значения для локального и одноразового тестового окружения. `JWT_SECRET` в
-  `.env.example` — заглушка, её заменяют случайным значением.
+  `.env.example` — заглушка, её заменяют случайным значением. У `JWT_SECRET` и паролей RabbitMQ
+  (`RABBITMQ_DEFAULT_PASS`, `RABBITMQ_API_PASSWORD`, `RABBITMQ_WORKER_PASSWORD`,
+  `RABBITMQ_CLI_PASSWORD`) значений по умолчанию нет, в том числе в `docker-compose.yml`.
 - Учётные данные приходят через переменные окружения. Адрес получателя алертов
   (`ALERT_WEBHOOK_URL`) не пишется в конфигурацию Alertmanager.
 - Секреты, строки подключения, пароли, токены и полные payload не попадают в логи, метрики,

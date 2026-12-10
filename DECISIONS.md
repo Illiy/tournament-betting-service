@@ -60,74 +60,82 @@
 
 ### Заменённые решения
 
-| Запись  | Заменена           | Что изменилось                                               |
-| ------- | ------------------ | ------------------------------------------------------------ |
-| DEC-006 | DEC-046            | Курс по `settledAt` из snapshot, а не текущий курс обработки |
-| DEC-007 | DEC-049            | Одна очередь, три задержки retry, DLQ по типу события        |
-| DEC-009 | DEC-047            | Пропуск версии не применяется: delayed retry, затем DLQ      |
-| DEC-010 | DEC-052            | Таблица `users`, FK из scoring-таблиц                        |
-| DEC-012 | DEC-044            | `winAmount` — утверждённо net                                |
-| DEC-016 | DEC-048            | `betVersion` и `schemaVersion` вместо `eventVersion`         |
-| DEC-017 | DEC-047            | Окно ожидания — задержки `RABBITMQ_RETRY_DELAYS_MS`          |
-| DEC-018 | DEC-045            | Все `PLAYER` в рейтинге с регистрации                        |
-| DEC-026 | DEC-057, DEC-052   | Формат ошибок §26.5; identity из JWT                         |
-| DEC-042 | DEC-061 (частично) | Раздельные роли БД API и Worker                              |
+| Запись  | Заменена                    | Что изменилось                                               |
+| ------- | --------------------------- | ------------------------------------------------------------ |
+| DEC-006 | DEC-046                     | Курс по `settledAt` из snapshot, а не текущий курс обработки |
+| DEC-007 | DEC-049                     | Одна очередь, три задержки retry, DLQ по типу события        |
+| DEC-009 | DEC-047                     | Пропуск версии не применяется: delayed retry, затем DLQ      |
+| DEC-010 | DEC-052                     | Таблица `users`, FK из scoring-таблиц                        |
+| DEC-012 | DEC-044                     | `winAmount` — утверждённо net                                |
+| DEC-016 | DEC-048                     | `betVersion` и `schemaVersion` вместо `eventVersion`         |
+| DEC-017 | DEC-047                     | Окно ожидания — задержки `RABBITMQ_RETRY_DELAYS_MS`          |
+| DEC-018 | DEC-045                     | Все `PLAYER` в рейтинге с регистрации                        |
+| DEC-026 | DEC-057, DEC-052            | Формат ошибок §26.5; identity из JWT                         |
+| DEC-041 | DEC-068 (частично)          | Dry-run по умолчанию, replay с аудитом, один проход по DLQ   |
+| DEC-042 | DEC-061, DEC-067 (частично) | Раздельные роли БД и пользователи RabbitMQ                   |
+| DEC-053 | DEC-065 (частично)          | Access token сверяется с сессией на каждом запросе           |
+| DEC-054 | DEC-066 (частично)          | Счётчики лимитов — в PostgreSQL, общие для экземпляров API   |
+| DEC-061 | DEC-067 (частично)          | Свои пользователи RabbitMQ у API, Worker и CLI               |
 
 ### Решения, которых нет в технической документации
 
-| Запись                                                                            | Тема                                                        |
-| --------------------------------------------------------------------------------- | ----------------------------------------------------------- |
-| [DEC-019](#dec-019-nestjs-11-on-nodejs-22)                                        | NestJS 11 вместо 12 на Node.js 22                           |
-| [DEC-020](#dec-020-amqp-client-and-reconnection)                                  | Клиент RabbitMQ и переподключение                           |
-| [DEC-021](#dec-021-prisma-7-with-raw-sql-for-critical-statements)                 | Prisma 7 и SQL для критичных запросов                       |
-| [DEC-022](#dec-022-whole-transaction-retry-on-deadlock-and-serialization-failure) | Повтор всей транзакции при deadlock и serialization failure |
-| [DEC-023](#dec-023-event-validation-rules)                                        | Правила валидации событий                                   |
-| [DEC-024](#dec-024-business-conflicts-go-to-the-dlq)                              | Бизнес-конфликты уходят в DLQ                               |
-| [DEC-025](#dec-025-leaderboard-snapshot-and-query-plans)                          | Снимок лидерборда и планы запросов                          |
-| [DEC-026](#dec-026-http-errors-and-request-id)                                    | Ошибки HTTP и request ID (заменено DEC-057)                 |
-| [DEC-027](#dec-027-health-checks-and-graceful-shutdown)                           | Health checks и graceful shutdown                           |
-| [DEC-028](#dec-028-structured-logs-without-secrets)                               | Структурированные логи без секретов                         |
-| [DEC-029](#dec-029-metrics-on-a-separate-internal-port)                           | Метрики на отдельном внутреннем порту                       |
-| [DEC-030](#dec-030-monitoring-stack-and-alert-rules)                              | Стек мониторинга и правила алертов                          |
-| [DEC-031](#dec-031-observability-scope-limits)                                    | Границы observability                                       |
-| [DEC-032](#dec-032-docker-images-and-local-environment)                           | Docker-образы и локальное окружение                         |
-| [DEC-033](#dec-033-test-infrastructure)                                           | Тестовая инфраструктура                                     |
-| [DEC-034](#dec-034-producer-cli-and-seed-script)                                  | CLI Producer и seed-скрипт                                  |
-| [DEC-035](#dec-035-continuous-integration)                                        | Continuous Integration                                      |
-| [DEC-036](#dec-036-separate-connection-pools-and-database-timeouts)               | Раздельные пулы соединений и таймауты PostgreSQL            |
-| [DEC-037](#dec-037-consumer-pause-while-a-dependency-is-unavailable)              | Пауза consumers при недоступной базе или публикации         |
-| [DEC-038](#dec-038-mandatory-publishing-and-the-canonical-retry-routing-key)      | Публикация с mandatory и канонический routing key повтора   |
-| [DEC-039](#dec-039-resubscribe-after-the-broker-cancels-a-consumer)               | Повторная подписка после отмены брокером                    |
-| [DEC-040](#dec-040-event-identity-content-fingerprint-and-uuid-case)              | Идентичность события: отпечаток содержимого и регистр UUID  |
-| [DEC-041](#dec-041-returning-events-from-the-dlq)                                 | Возврат событий из DLQ                                      |
-| [DEC-042](#dec-042-least-privilege-environment)                                   | Минимальные права окружения (частично заменено DEC-061)     |
-| [DEC-043](#dec-043-dependency-audit-and-overrides)                                | Аудит зависимостей и overrides                              |
+| Запись                                                                            | Тема                                                             |
+| --------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| [DEC-019](#dec-019-nestjs-11-on-nodejs-22)                                        | NestJS 11 вместо 12 на Node.js 22                                |
+| [DEC-020](#dec-020-amqp-client-and-reconnection)                                  | Клиент RabbitMQ и переподключение                                |
+| [DEC-021](#dec-021-prisma-7-with-raw-sql-for-critical-statements)                 | Prisma 7 и SQL для критичных запросов                            |
+| [DEC-022](#dec-022-whole-transaction-retry-on-deadlock-and-serialization-failure) | Повтор всей транзакции при deadlock и serialization failure      |
+| [DEC-023](#dec-023-event-validation-rules)                                        | Правила валидации событий                                        |
+| [DEC-024](#dec-024-business-conflicts-go-to-the-dlq)                              | Бизнес-конфликты уходят в DLQ                                    |
+| [DEC-025](#dec-025-leaderboard-snapshot-and-query-plans)                          | Снимок лидерборда и планы запросов                               |
+| [DEC-026](#dec-026-http-errors-and-request-id)                                    | Ошибки HTTP и request ID (заменено DEC-057)                      |
+| [DEC-027](#dec-027-health-checks-and-graceful-shutdown)                           | Health checks и graceful shutdown                                |
+| [DEC-028](#dec-028-structured-logs-without-secrets)                               | Структурированные логи без секретов                              |
+| [DEC-029](#dec-029-metrics-on-a-separate-internal-port)                           | Метрики на отдельном внутреннем порту                            |
+| [DEC-030](#dec-030-monitoring-stack-and-alert-rules)                              | Стек мониторинга и правила алертов                               |
+| [DEC-031](#dec-031-observability-scope-limits)                                    | Границы observability                                            |
+| [DEC-032](#dec-032-docker-images-and-local-environment)                           | Docker-образы и локальное окружение                              |
+| [DEC-033](#dec-033-test-infrastructure)                                           | Тестовая инфраструктура                                          |
+| [DEC-034](#dec-034-producer-cli-and-seed-script)                                  | CLI Producer и seed-скрипт                                       |
+| [DEC-035](#dec-035-continuous-integration)                                        | Continuous Integration                                           |
+| [DEC-036](#dec-036-separate-connection-pools-and-database-timeouts)               | Раздельные пулы соединений и таймауты PostgreSQL                 |
+| [DEC-037](#dec-037-consumer-pause-while-a-dependency-is-unavailable)              | Пауза consumers при недоступной базе или публикации              |
+| [DEC-038](#dec-038-mandatory-publishing-and-the-canonical-retry-routing-key)      | Публикация с mandatory и канонический routing key повтора        |
+| [DEC-039](#dec-039-resubscribe-after-the-broker-cancels-a-consumer)               | Повторная подписка после отмены брокером                         |
+| [DEC-040](#dec-040-event-identity-content-fingerprint-and-uuid-case)              | Идентичность события: отпечаток содержимого и регистр UUID       |
+| [DEC-041](#dec-041-returning-events-from-the-dlq)                                 | Возврат событий из DLQ (частично заменено DEC-068)               |
+| [DEC-042](#dec-042-least-privilege-environment)                                   | Минимальные права окружения (частично заменено DEC-061, DEC-067) |
+| [DEC-043](#dec-043-dependency-audit-and-overrides)                                | Аудит зависимостей и overrides                                   |
 
 ### Решения v1.4
 
-| Запись                                                                       | Тема                                                                 |
-| ---------------------------------------------------------------------------- | -------------------------------------------------------------------- |
-| [DEC-044](#dec-044-net-winamount)                                            | `winAmount` — чистый выигрыш (P0)                                    |
-| [DEC-045](#dec-045-all-registered-players-are-ranked)                        | Все зарегистрированные `PLAYER` в рейтинге, в том числе с нулём (P0) |
-| [DEC-046](#dec-046-currency-rate-snapshots-selected-by-settledat)            | Snapshot курсов по `settledAt` (P0)                                  |
-| [DEC-047](#dec-047-producer-order-guarantee-and-strict-betversion)           | Порядок Producer'а и строгий `betVersion` (P0)                       |
-| [DEC-048](#dec-048-event-identity-and-versions)                              | `eventId`, `schemaVersion`, `betVersion` (P0)                        |
-| [DEC-049](#dec-049-rabbitmq-topology-ordered-queue-delayed-retry-typed-dlqs) | Топология RabbitMQ: одна очередь, delayed retry, DLQ по типу         |
-| [DEC-050](#dec-050-unknown-player-is-rejected)                               | Неизвестный игрок — `PLAYER_NOT_FOUND`                               |
-| [DEC-051](#dec-051-blocked-players-stay-in-processing-and-ranking)           | Заблокированные игроки                                               |
-| [DEC-052](#dec-052-iam-inside-the-modular-monolith-identity-from-jwt)        | IAM в монолите, identity из JWT                                      |
-| [DEC-053](#dec-053-access-and-refresh-tokens)                                | Access и refresh tokens                                              |
-| [DEC-054](#dec-054-passwords-login-protection-and-administrators)            | Пароли, защита входа, администраторы                                 |
-| [DEC-055](#dec-055-broker-trust-boundary-and-iam-scope)                      | Граница доверия брокера и scope IAM                                  |
-| [DEC-056](#dec-056-decimal-policy-and-currency-scale)                        | Decimal-политика и scale валют                                       |
-| [DEC-057](#dec-057-unified-api-error-format)                                 | Единый формат ошибок API                                             |
-| [DEC-058](#dec-058-dev-tools-and-truthful-event-lifecycle)                   | Dev-tools и правдивый жизненный цикл события                         |
-| [DEC-059](#dec-059-frontends-are-not-implemented)                            | Фронтенды не реализуются                                             |
-| [DEC-060](#dec-060-pnpm-monorepo-with-separate-api-and-worker-processes)     | Монорепо pnpm, отдельные процессы API и Worker                       |
-| [DEC-061](#dec-061-separate-database-roles-for-api-and-worker)               | Раздельные роли БД                                                   |
-| [DEC-062](#dec-062-reconciliation-and-score-projection-rebuild)              | Сверка и восстановление агрегата                                     |
-| [DEC-063](#dec-063-migration-v14-requires-empty-scoring-tables)              | Миграция v1.4 требует пустых scoring-таблиц                          |
-| [DEC-064](#dec-064-backup-and-restore-drill)                                 | Backup и проверочное восстановление                                  |
+| Запись                                                                        | Тема                                                                 |
+| ----------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| [DEC-044](#dec-044-net-winamount)                                             | `winAmount` — чистый выигрыш (P0)                                    |
+| [DEC-045](#dec-045-all-registered-players-are-ranked)                         | Все зарегистрированные `PLAYER` в рейтинге, в том числе с нулём (P0) |
+| [DEC-046](#dec-046-currency-rate-snapshots-selected-by-settledat)             | Snapshot курсов по `settledAt` (P0)                                  |
+| [DEC-047](#dec-047-producer-order-guarantee-and-strict-betversion)            | Порядок Producer'а и строгий `betVersion` (P0)                       |
+| [DEC-048](#dec-048-event-identity-and-versions)                               | `eventId`, `schemaVersion`, `betVersion` (P0)                        |
+| [DEC-049](#dec-049-rabbitmq-topology-ordered-queue-delayed-retry-typed-dlqs)  | Топология RabbitMQ: одна очередь, delayed retry, DLQ по типу         |
+| [DEC-050](#dec-050-unknown-player-is-rejected)                                | Неизвестный игрок — `PLAYER_NOT_FOUND`                               |
+| [DEC-051](#dec-051-blocked-players-stay-in-processing-and-ranking)            | Заблокированные игроки                                               |
+| [DEC-052](#dec-052-iam-inside-the-modular-monolith-identity-from-jwt)         | IAM в монолите, identity из JWT                                      |
+| [DEC-053](#dec-053-access-and-refresh-tokens)                                 | Access и refresh tokens (частично заменено DEC-065)                  |
+| [DEC-054](#dec-054-passwords-login-protection-and-administrators)             | Пароли, защита входа, администраторы (частично заменено DEC-066)     |
+| [DEC-055](#dec-055-broker-trust-boundary-and-iam-scope)                       | Граница доверия брокера и scope IAM                                  |
+| [DEC-056](#dec-056-decimal-policy-and-currency-scale)                         | Decimal-политика и scale валют                                       |
+| [DEC-057](#dec-057-unified-api-error-format)                                  | Единый формат ошибок API                                             |
+| [DEC-058](#dec-058-dev-tools-and-truthful-event-lifecycle)                    | Dev-tools и правдивый жизненный цикл события                         |
+| [DEC-059](#dec-059-frontends-are-not-implemented)                             | Фронтенды не реализуются                                             |
+| [DEC-060](#dec-060-pnpm-monorepo-with-separate-api-and-worker-processes)      | Монорепо pnpm, отдельные процессы API и Worker                       |
+| [DEC-061](#dec-061-separate-database-roles-for-api-and-worker)                | Раздельные роли БД (частично заменено DEC-067)                       |
+| [DEC-062](#dec-062-reconciliation-and-score-projection-rebuild)               | Сверка и восстановление агрегата                                     |
+| [DEC-063](#dec-063-migration-v14-requires-empty-scoring-tables)               | Миграция v1.4 требует пустых scoring-таблиц                          |
+| [DEC-064](#dec-064-backup-and-restore-drill)                                  | Backup и проверочное восстановление                                  |
+| [DEC-065](#dec-065-access-token-checked-against-its-session-on-every-request) | Мгновенный отзыв access token: проверка сессии на каждом запросе     |
+| [DEC-066](#dec-066-shared-rate-limits-in-postgresql)                          | Общие rate limit в PostgreSQL и `TRUST_PROXY`                        |
+| [DEC-067](#dec-067-separate-rabbitmq-users-for-api-worker-and-cli)            | Отдельные пользователи RabbitMQ для API, Worker и CLI                |
+| [DEC-068](#dec-068-audited-dlq-replay-limited-to-one-pass)                    | Replay из DLQ: dry-run, аудит, один проход                           |
 
 ---
 
@@ -1446,6 +1454,7 @@ Consequences:
 
 Status: Accepted
 Дополнено v1.4 (DEC-060): `infrastructure/docker/backend.Dockerfile` на pnpm. Один образ `runtime` для API (CMD по умолчанию), Worker (`command` сервиса `worker`) и CLI (`node apps/api/dist/scripts/<имя>.js`); `migrator` содержит только пакеты Prisma CLI; production-зависимости — `pnpm install --prod --frozen-lockfile --ignore-scripts` вместо `--omit=dev --omit=optional`. Пользователей процессов создаёт сервис `db-users` (DEC-061); вне Docker миграции применяет `pnpm db:migrate`.
+Дополнено v1.4 (DEC-067): пользователей RabbitMQ создаёт сервис `rabbitmq-users`; команды с RabbitMQ в контейнере — сервис `cli` (профиль `cli`, `docker compose run --rm cli …`).
 
 Context:
 §14: приложение, PostgreSQL и RabbitMQ в Docker Compose, именованные volumes, health checks,
@@ -1588,7 +1597,7 @@ Producer входит в приложение, но публичного API д�
 ## DEC-035: Continuous Integration
 
 Status: Accepted
-Дополнено v1.4 (DEC-060, §33.5): шаги — командами pnpm. Задачу `audit` заменила `security`: gitleaks по всей истории git и `pnpm audit` с той же политикой. Новая задача `migrations`: `prisma validate` и `prisma migrate diff --exit-code` на shadow database — миграции дают ровно `schema.prisma`. `monitoring` проверяет и подавление уведомлений, `docker` — точки входа API и Worker в runtime-образе. Список задач — README, раздел 12.
+Дополнено v1.4 (DEC-060, §33.5): шаги — командами pnpm. Задачу `audit` заменила `security`: gitleaks по всей истории git и `pnpm audit` с той же политикой. Новая задача `migrations`: `prisma validate` и `prisma migrate diff --exit-code` на shadow database — миграции дают ровно `schema.prisma`. `monitoring` проверяет и подавление уведомлений, `docker` — точки входа API и Worker в runtime-образе. pnpm ставится через corepack по полю `packageManager` (`pnpm/action-setup` работал на снятом с поддержки Node.js 20): `setup-node` без кеша → `corepack enable && corepack install` → `setup-node` с `cache: pnpm`; в `security` и `monitoring` кеш выключен. Все действия работают на Node.js 24: `actions/checkout@v5`, `actions/setup-node@v5`, `actions/upload-artifact@v7` (v5 ещё на Node.js 20); gitleaks запускается образом Docker, а не действием. Список задач — README, раздел 12.
 
 Context:
 §16 (этап 8): GitHub Actions CI.
@@ -1630,7 +1639,7 @@ Consequences:
 ## DEC-036: Separate connection pools and database timeouts
 
 Status: Accepted (10.12.2026)
-Дополнено v1.4 (DEC-049): один consumer общей очереди, `RABBITMQ_PREFETCH` по умолчанию 1.
+Дополнено v1.4 (DEC-049): один consumer общей очереди, `RABBITMQ_PREFETCH` принимает только 1.
 
 Context:
 Первая версия работала с одним пулом на 10 соединений без таймаутов на стороне PostgreSQL.
@@ -1922,7 +1931,9 @@ Consequences:
 
 ## DEC-041: Returning events from the DLQ
 
-Status: Accepted (10.12.2026)
+Status: Superseded in part by DEC-068 (v1.4)
+Что изменилось: по умолчанию команда — dry-run; возврат — с `--confirm`, `--reason` и `--actor` и записью в `admin_audit_log`; добавлены фильтры `--event-id` и `--bet`, код ошибки берётся из `x-error-code`; запуск берёт из DLQ не больше сообщений, чем было в ней на старте; DLQ читает пользователь RabbitMQ CLI (DEC-067). Перенос свойств AMQP, сброс счётчика повторов и подтверждение после publisher confirm действуют.
+Ранее: Accepted (10.12.2026)
 Дополнено v1.4 (DEC-049): DLQ две — `bet.settled.dlq` и `bet.rollback.dlq`; команда читает обе.
 
 Context:
@@ -1987,8 +1998,8 @@ Consequences:
 
 ## DEC-042: Least privilege environment
 
-Status: Superseded in part by DEC-061 (v1.4)
-Что изменилось: общая роль `tournament_app_access` заменена ролями `tournament_api_access` и `tournament_worker_access`, у пользователя `tournament_app` снят LOGIN (сервис `db-users`); `BIND_ADDRESS`, Prometheus без lifecycle API и выключенный в production Swagger действуют.
+Status: Superseded in part by DEC-061, DEC-067 (v1.4)
+Что изменилось: общая роль `tournament_app_access` заменена ролями `tournament_api_access` и `tournament_worker_access`, у пользователя `tournament_app` снят LOGIN (сервис `db-users`); у API, Worker и CLI свои пользователи RabbitMQ, а у паролей RabbitMQ нет значений по умолчанию (DEC-067); `BIND_ADDRESS`, Prometheus без lifecycle API и выключенный в production Swagger действуют.
 Ранее: Accepted (10.12.2026)
 
 Context:
@@ -2266,7 +2277,11 @@ Rationale:
 
 Consequences:
 Окно ожидания предыдущей версии — сумма `RABBITMQ_RETRY_DELAYS_MS` (по умолчанию
-5 с + 30 с + 2 мин); дольше — DLQ, возврат командой `pnpm dlq:redrive` (DEC-041).
+5 с + 30 с + 2 мин, около 2 мин 35 с); дольше — DLQ, возврат командой `pnpm dlq:redrive`
+(DEC-041). Это известное ограничение, его допускают §9 и §27.5. Окно настраивается: на каждую
+задержку создаётся своя TTL-очередь, `5000,30000,120000,600000,1800000` даёт около 42 мин. План
+для production — хранилище ожидающих событий (parking): событие с пропущенной версией
+сохраняется и запускается автоматически после применения предыдущей; не реализовано.
 
 ## DEC-048: Event identity and versions
 
@@ -2308,6 +2323,7 @@ Producer'а.
 ## DEC-049: RabbitMQ topology: ordered queue, delayed retry, typed DLQs
 
 Status: Accepted (§29.1, §29.3, §29.5, §27.5)
+Дополнено (замечание проверяющего): последовательная обработка защищена в двух местах. `RABBITMQ_PREFETCH` принимает только 1 (Joi, иначе процесс не стартует), а consumer выполняет сообщения подписки строго по одному в порядке доставки (цепочка `registration.serial` в `rabbitmq.service.ts`), даже если брокер передал больше одного неподтверждённого сообщения — например, при повторной доставке после переподключения.
 
 Context:
 Две очереди по типам (DEC-007) позволяли обработать rollback раньше settlement той же ставки,
@@ -2435,7 +2451,9 @@ Consequences:
 
 ## DEC-053: Access and refresh tokens
 
-Status: Accepted (§23.17, п. 3, 4; §23.6–23.8, §23.12)
+Status: Superseded in part by DEC-065 (v1.4)
+Что изменилось: access token содержит `sid` и на каждом запросе сверяется с сессией и пользователем в БД, поэтому logout, блокировка и смена роли действуют сразу, а не после `exp`; refresh, cookie и CSRF — как здесь.
+Ранее: Accepted (§23.17, п. 3, 4; §23.6–23.8, §23.12)
 
 Context:
 Нужны короткоживущий токен доступа, отзываемые сессии и защита от кражи refresh token.
@@ -2474,7 +2492,9 @@ Consequences:
 
 ## DEC-054: Passwords, login protection and administrators
 
-Status: Accepted (§23.17, п. 5; §23.9, §23.11)
+Status: Superseded in part by DEC-066 (v1.4)
+Что изменилось: счётчики throttler и блокировки входа хранятся в PostgreSQL и общие для всех экземпляров API (не в памяти процесса); доверенные прокси задаёт `TRUST_PROXY`.
+Ранее: Accepted (§23.17, п. 5; §23.9, §23.11)
 
 Context:
 Пароли, перебор входа и назначение администратора.
@@ -2509,6 +2529,7 @@ Express (настройки нет), иначе все клиенты делят
 ## DEC-055: Broker trust boundary and IAM scope
 
 Status: Accepted (§23.17, п. 7, 8)
+Дополнено v1.4 (DEC-067): у API, Worker и CLI свои пользователи брокера с минимальными правами; routing key при публикации в `bet.events` не ограничен (topic permissions не заданы), тип события сверяет consumer.
 
 Context:
 Нужно определить, как пользовательская identity связана с событиями и что из IAM не делается.
@@ -2688,7 +2709,9 @@ Hoisted-установка нужна Prisma Client и Jest, которые ищ
 
 ## DEC-061: Separate database roles for API and Worker
 
-Status: Accepted (§31.1, §31.4)
+Status: Superseded in part by DEC-067 (v1.4)
+Что изменилось: в RabbitMQ у API, Worker и CLI тоже свои пользователи с минимальными правами (DEC-067); фраза Consequences «RabbitMQ — один пользователь на оба процесса» больше не верна. Роли PostgreSQL действуют.
+Ранее: Accepted (§31.1, §31.4)
 
 Context:
 DEC-042 давал одну роль приложения. API и Worker делают разное: API — IAM и чтение,
@@ -2699,7 +2722,9 @@ Decision:
 пользователи `tournament_api` и `tournament_worker` входят в них. Миграции применяет владелец
 схемы. У runtime-ролей нет DDL. API: `users`, `auth_sessions`, `refresh_tokens` — SELECT,
 INSERT, UPDATE; `player_scores` — SELECT, INSERT; scoring-таблицы и снимки — SELECT;
-`event_diagnostics`, `admin_audit_log` — SELECT, INSERT. Worker: `bets`, `player_scores` —
+`event_diagnostics`, `admin_audit_log` — SELECT, INSERT; `rate_limit_counters`,
+`login_attempts` — SELECT, INSERT, UPDATE, DELETE без TRUNCATE (DEC-066), у Worker к ним доступа
+нет. Worker: `bets`, `player_scores` —
 SELECT, INSERT, UPDATE; `score_ledger`, `processed_events`, `currency_rate_snapshots`,
 `admin_audit_log` — только SELECT, INSERT; `event_diagnostics` — DELETE только для retention.
 
@@ -2769,7 +2794,12 @@ Rationale:
 Данных до v1.4 — только локальные тестовые; честная ошибка лучше синтетических пользователей.
 
 Consequences:
-Локальное окружение пересоздаётся: `docker compose down -v`, затем миграции заново.
+Локальное окружение пересоздаётся: `docker compose down -v`, затем миграции заново. Команда
+удаляет volumes вместе со всеми данными — это допустимо только для локального тестового
+окружения. Базу с ценными данными сначала сохраняют (`pnpm db:backup`, DEC-064) и переносят
+отдельной data migration: сопоставить старые `playerId` с учётными записями `users`, перевести
+`winAmount` из gross в net (DEC-044), заполнить новые `NOT NULL`-поля. В проекте её нет —
+известное ограничение. Файл миграции v1.4 не меняется: она уже могла быть применена.
 
 ## DEC-064: Backup and restore drill
 
@@ -2804,3 +2834,182 @@ Consequences:
 и сессии — хранится зашифрованным с ограниченным доступом. Сообщения RabbitMQ в backup не
 входят: топологию объявляет приложение при старте, конфигурация брокера — в
 `infrastructure/rabbitmq`. Команды и шаги — README, раздел 11.
+
+## DEC-065: Access token checked against its session on every request
+
+Status: Accepted (§23.12; замечание проверяющего)
+
+Context:
+DEC-053 оставлял выданный access token действующим до `exp` (до 15 минут) после logout,
+logout-all, блокировки и смены роли. Проверяющий не принял этот компромисс.
+
+Decision:
+
+- Access token содержит `sid` — id строки `auth_sessions`, в которой он выпущен. Токен без `sid`,
+  с не-UUID или nil-UUID в нём — `401 INVALID_ACCESS_TOKEN` без обращения к БД; токены старого
+  формата недействительны, клиент делает refresh.
+- Глобальный `JwtAuthGuard` после проверки подписи на каждом запросе делает один запрос по
+  первичным ключам `auth_sessions` JOIN `users` (`AccessSessionVerifier`), без кеша; сроки
+  сравниваются с `NOW()` базы. Отказы по порядку: сессии нет или она чужая — `401
+INVALID_ACCESS_TOKEN`; пользователь не `ACTIVE` — `403 ACCOUNT_BLOCKED`; сессия отозвана или
+  истекла — `401 SESSION_REVOKED`; роль в БД не равна роли токена — `403 ROLE_CHANGED`.
+  `RolesGuard` берёт сверенную роль.
+- Каждый отказ — `auth_access_denied_total{reason}` и warn-лог `securityEvent: auth.access_denied`
+  без токена. БД недоступна — `503` (fail closed).
+
+Alternatives:
+
+- Denylist `jti` (Redis или таблица): ещё одна структура, а отзыв всех сессий пользователя и
+  смену роли всё равно пришлось бы искать по сессиям.
+- Кеш состояния сессии на секунды: окно, в котором отозванный токен ещё работает.
+- Укоротить TTL access token: окно меньше, но остаётся.
+
+Rationale:
+Сессия уже хранится в БД; запрос по первичным ключам дешёвый, а отзыв становится мгновенным на
+всех экземплярах API.
+
+Consequences:
+logout, logout-all, блокировка и смена роли действуют на следующем запросе на всех маршрутах,
+включая лидерборд и dev-tools. Цена — один запрос к PostgreSQL на каждый аутентифицированный
+запрос; без БД защищённые маршруты недоступны.
+
+## DEC-066: Shared rate limits in PostgreSQL
+
+Status: Accepted (§23.11; замечание проверяющего)
+
+Context:
+Счётчики `@nestjs/throttler` и блокировки входа жили в памяти процесса (DEC-054): у каждого
+экземпляра API свой лимит. За обратным прокси без `trust proxy` все клиенты получали адрес
+прокси и один общий счётчик.
+
+Decision:
+
+- Миграция `20261211000100_shared_rate_limits`. `rate_limit_counters` — фиксированное окно,
+  атомарный UPSERT (`PostgresThrottlerStorage`), время — `NOW()` базы; превышение — `429
+RATE_LIMITED` с `Retry-After`. `login_attempts` (`LoginAttemptsService`) — email только как
+  SHA-256 нормализованного адреса; блокировка на `AUTH_LOGIN_MAX_FAILURES`-й неудаче, успешный
+  вход сбрасывает счётчик.
+- Права только у `tournament_api_access` (SELECT, INSERT, UPDATE, DELETE, без TRUNCATE); у Worker
+  доступа нет. Истёкшие строки удаляет API не чаще раза в минуту пачками по 1000.
+- `TRUST_PROXY` задаёт доверенные прокси для `req.ip` (`trust proxy` Express, `configureApp`):
+  `false`/`0`/пусто (по умолчанию), число прокси 1–32 или список IP/CIDR/`loopback`/`linklocal`/
+  `uniquelocal`; `true` запрещено — клиент подставил бы любой адрес.
+
+Alternatives:
+
+- Redis: §23.11 допускает любой общий storage, а PostgreSQL уже есть; ещё одна система ради
+  счётчиков не нужна.
+
+Rationale:
+Один лимит на все экземпляры API без новой инфраструктуры.
+
+Consequences:
+На стыке окон возможно до двух лимитов подряд; флуд с одного IP сериализуется на одной строке
+счётчика. От `TRUST_PROXY` зависят лимиты, IP сессий и аудит: неверное значение даёт подмену IP
+или один счётчик на всех клиентов за прокси.
+
+## DEC-067: Separate RabbitMQ users for API, Worker and CLI
+
+Status: Accepted (§31.4)
+
+Context:
+API и Worker входили в брокер одним пользователем — администратором `RABBITMQ_DEFAULT_USER` с
+полными правами (DEC-061). Компрометация API давала бы чтение и очистку очередей, публикацию в
+retry и DLQ, изменение топологии. §31.4 требует минимальных прав каждого процесса.
+
+Decision:
+
+- У API, Worker и CLI свои пользователи (`tournament_api`, `tournament_worker`,
+  `tournament_cli`). Права на vhost `/` — только в `infrastructure/rabbitmq/permissions.json`,
+  регулярные выражения с якорями `^…$`: API — write `bet.events`; Worker — configure и write на
+  свою топологию (три exchange, `bet.events.queue`, `bet.retry.<метка>.queue`, обе DLQ), read — та
+  же топология без DLQ; CLI — write `bet.events`, read `bet.settled.dlq` и `bet.rollback.dlq`.
+  Таблица — README, раздел 7.
+- Топологию объявляет только Worker (`RabbitMQModule.forWorker()`, режим `declare`), и только он
+  вызывает `consume`. API и CLI (`forApi()`, `forCli()`, режим `verify`) пассивно проверяют только
+  exchange `bet.events`: RabbitMQ 4.3.8 отвечает 403 на пассивную проверку ресурса без прав. Пока
+  топологии нет, публикации ждут, readiness API — 503.
+- Пользователей создаёт и обновляет одноразовый сервис `rabbitmq-users`
+  (`infrastructure/rabbitmq/users.mjs`, management API, учётные данные администратора) при каждом
+  `docker compose up`; `api`, `worker` и `cli` ждут его успешного завершения. У паролей процессов
+  и `RABBITMQ_DEFAULT_PASS` нет значений по умолчанию; пароль процесса — не короче 12 символов из
+  `[A-Za-z0-9._~-]`; одинаковые имена, в том числе с администратором, останавливают запуск.
+  Администратор нужен только management UI и `rabbitmq-users`.
+- `RABBITMQ_URL` у каждого контейнера свой, `RABBITMQ_MANAGEMENT_URL` им не передаётся. Команды с
+  RabbitMQ в Docker запускает сервис `cli` (профиль `cli`): PostgreSQL — пользователь API,
+  RabbitMQ — пользователь CLI. С хоста API и Worker читают один `.env` с пользователем Worker-а:
+  его прав хватает обоим.
+
+Alternatives:
+
+- Один пользователь, как раньше: любой процесс мог бы читать и очищать DLQ и менять топологию.
+- Топологию объявляет каждый процесс: API и CLI получили бы configure, то есть право удалять и
+  пересоздавать очереди.
+
+Rationale:
+Каждый процесс может только своё: API — опубликовать событие, Worker — обработать его, CLI —
+прочитать DLQ и вернуть событие. Права описаны в одном файле, который применяет `rabbitmq-users`
+и читают тесты, как права ролей БД в миграции (DEC-061).
+
+Consequences:
+
+- Новый exchange или очередь требует прав в `permissions.json`, иначе процесс получит
+  `ACCESS_REFUSED` (403).
+- Topic permissions не заданы: API и CLI могут публиковать в `bet.events` с любым routing key;
+  `eventType` с ним сверяет consumer (DEC-023).
+- Read на DLQ у CLI разрешает и `basic.consume`, и purge: отдельного права только на `basic.get`
+  нет.
+- Integration- и E2E-тесты подключаются к тестовому брокеру администратором. Права проверяют
+  `test/unit/rabbitmq/rabbitmq-permissions.spec.ts` и
+  `test/integration/rabbitmq-permissions.spec.ts`: второй создаёт временных пользователей тем же
+  `users.mjs` через management API (`localhost:55673`, `RABBITMQ_MANAGEMENT_API`) и проверяет на
+  реальном брокере каждое право и каждый отказ.
+- Существующему `.env` нужны шесть строк `RABBITMQ_API_*`, `RABBITMQ_WORKER_*`, `RABBITMQ_CLI_*`
+  из `.env.example`, иначе `rabbitmq-users` завершается с ошибкой и `api` и `worker` не
+  запускаются; том брокера пересоздавать не нужно (README, раздел 10).
+
+## DEC-068: Audited DLQ replay limited to one pass
+
+Status: Accepted (§29.4, §31.2)
+
+Context:
+`dlq:redrive` (DEC-041) возвращал события сразу, без записи о том, кто и зачем. §29.4 требует
+безопасного replay с аудитом. Кроме того, событие, которое после возврата снова не прошло
+обработку, Worker кладёт в конец DLQ новой копией, и тот же запуск забирал её снова, пока не
+упирался в `--limit`: в отчёте встречался `redriveCount` 99.
+
+Decision:
+
+- По умолчанию — dry-run. Возврат — только с `--confirm`, `--reason` (до 500 символов) и
+  `--actor` (до 320): запись `admin_audit_log` (action `dlq.replay`, очереди, лимиты, фильтры)
+  делается до возврата первого сообщения, без неё возврата нет. `--dry-run` оставлен для
+  совместимости, вместе с `--confirm` — ошибка.
+- Фильтры: `--queue`, `--error-code` (`x-error-code`, у старых копий `x-last-error-code`),
+  `--event-id`, `--bet`.
+- Один запуск берёт из каждой DLQ не больше сообщений, чем в ней было в начале: граница —
+  `messageCount` первого `basic.get-ok` плюс 1. Новая копия вернувшегося в DLQ события ждёт
+  следующего запуска. Не подошедшие под фильтры сообщения, как и раньше, до конца команды не
+  подтверждаются и в этом запуске повторно не выдаются.
+- DLQ читает пользователь RabbitMQ CLI (DEC-067); в Docker — сервис `cli`.
+
+Alternatives:
+
+- Возврат по умолчанию и dry-run по флагу (DEC-041): запуск без фильтров по ошибке вернул бы всю
+  DLQ без записи в аудите.
+- Запоминать `eventId`, возвращённые в этом запуске, и пропускать их копии: копии других событий,
+  попавших в DLQ во время запуска, команда всё равно брала бы.
+
+Rationale:
+Возврат меняет рейтинг: без исполнителя и причины его не разобрать после инцидента. Граница по
+содержимому DLQ на старте даёт каждому событию не больше одной попытки за запуск.
+
+Consequences:
+
+- Сообщения, попавшие в DLQ во время запуска, ждут следующего.
+- HTTP API для replay не сделан: §29.4 его допускает («могут предоставлять»), но не требует.
+  Вернуть события может только оператор с доступом к сервису `cli` (DEC-067); исполнитель и
+  причина обязательны и пишутся в `admin_audit_log` до первого возврата.
+- Проверено unit-тестами (`test/unit/events/dead-letter-redrive.spec.ts`: вернувшееся во время
+  запуска событие не берётся снова, всё, что было в DLQ на старте, берётся) и E2E
+  (`test/e2e/recovery.e2e-spec.ts`: событие с неизвестной валютой за запуск возвращается один раз,
+  его копия в DLQ — с `x-redrive-count` 1).
